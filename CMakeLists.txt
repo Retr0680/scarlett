@@ -19,7 +19,7 @@ add_library(scarlett_core STATIC
     src/vmem/unified_memory_linux.cpp
     src/xstorage/virtual_volume_router.cpp
     src/xstorage/xstorage_queue.cpp
-    src/diag/thunk_tracer.cpp
+    src/diag/thunk_tracer_v2.cpp
     src/diag/crash_handler.cpp
     src/diag/guard_page_recovery.cpp
     src/kernelx/kernelx_mvp.cpp
