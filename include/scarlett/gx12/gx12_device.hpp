@@ -1,0 +1,102 @@
+#pragma once
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+#include <cstdint>
+#include <array>
+#include <mutex>
+#include <vector>
+
+namespace scarlett::gx12 {
+
+using Microsoft::WRL::ComPtr;
+
+// Clean-room layout of D3D12XBOX_CREATE_DEVICE_PARAMETERS (derived from symbol/ABI analysis)
+struct D3D12XBOX_CREATE_DEVICE_PARAMETERS {
+    uint32_t Version;                       // +0x00 (Typically 7..12 on GDK)
+    uint32_t ProcessDebugFlags;             // +0x04
+    uint32_t GraphicsCommandQueueRingSizeBytes; // +0x08
+    uint32_t GraphicsScratchMemorySizeBytes;// +0x0C
+    uint32_t ComputeScratchMemorySizeBytes; // +0x10
+    void*    pGraphicsPreallocatedMemory;   // +0x18
+    void*    pComputePreallocatedMemory;    // +0x20
+    uint32_t AmplifyShaderRingSizeBytes;    // +0x28
+    uint32_t Flags;                         // +0x2C
+};
+static_assert(sizeof(D3D12XBOX_CREATE_DEVICE_PARAMETERS) == 0x30,
+              "D3D12XBOX_CREATE_DEVICE_PARAMETERS ABI layout mismatch");
+
+// Clean-room RDNA2 64-byte Image Resource Descriptor (SQ_IMG_RSRC_WORD0..7 + Xbox Software Metadata)
+struct Rdna2TextureDescriptor {
+    uint64_t base_address_256b : 40; // [39:0]  256-byte aligned physical/virtual address
+    uint64_t min_lod_hi        : 8;  // [47:40]
+    uint64_t data_format       : 6;  // [53:48] IMG_FMT
+    uint64_t num_format        : 4;  // [57:54] NUM_FMT
+    uint64_t meta_pipe_aligned : 1;  // [58]
+    uint64_t compression_en    : 1;  // [59] DCC enabled
+    uint64_t                   : 4;  // [63:60]
+    uint32_t word2;                  // Width / Height bitfields
+    uint32_t word3;                  // Swizzle (DST_SEL_X/Y/Z/W), BaseLevel, LastLevel, SwizzleMode
+    uint32_t word4;                  // Depth / Pitch / Array slices
+    uint32_t word5;
+    uint64_t meta_data_address;      // DCC / HTILE GPU VA
+    uint64_t xbox_ext_qword[4];      // Extra 32 bytes in 64-byte extended descriptor mode
+};
+static_assert(sizeof(Rdna2TextureDescriptor) == 64, "Rdna2TextureDescriptor must be 64 bytes");
+
+// O(1) radix/flat page table mapping Guest Unified VA -> Host D3D12 Resource + GPU VA
+struct GpuPageMapping {
+    ID3D12Heap*                host_heap   = nullptr;
+    ID3D12Resource*            placed_buf  = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS  host_gpu_va = 0;
+    uintptr_t                  guest_base  = 0;
+};
+
+class Gx12Context {
+public:
+    static constexpr size_t kArenaPages64K = (64ULL * 1024 * 1024 * 1024) / (64ULL * 1024); // 1,048,576 entries
+
+    Gx12Context() = default;
+    ~Gx12Context() = default;
+
+    HRESULT Initialize(uintptr_t vmem_arena_base, const D3D12XBOX_CREATE_DEVICE_PARAMETERS* params);
+
+    // Imports a 64KB-aligned MEM_GRAPHICS region into D3D12 via OpenExistingHeapFromAddress
+    HRESULT RegisterGraphicsMemoryRange(void* guest_cpu_va, size_t size_bytes);
+
+    // Translates a Guest CPU/GPU unified address into a Host D3D12_GPU_VIRTUAL_ADDRESS in O(1)
+    [[nodiscard]] D3D12_GPU_VIRTUAL_ADDRESS TranslateGpuVa(uint64_t guest_va) const noexcept {
+        if (guest_va < vmem_arena_base_) return guest_va;
+        const size_t page_idx = (guest_va - vmem_arena_base_) >> 16; // Divide by 64 KB
+        if (page_idx >= kArenaPages64K) return guest_va;
+
+        const auto& entry = page_table_[page_idx];
+        if (!entry.host_gpu_va) return guest_va;
+        return entry.host_gpu_va + (guest_va - entry.guest_base);
+    }
+
+    // Allocates a slot in the global 1M SM 6.6 Bindless Resource Heap and returns the heap index
+    uint32_t AllocateBindlessSrvSlot(D3D12_CPU_DESCRIPTOR_HANDLE* out_cpu_handle);
+
+    [[nodiscard]] ID3D12Device10* GetHostDevice() const noexcept { return device_.Get(); }
+    [[nodiscard]] ID3D12DescriptorHeap* GetGlobalResourceHeap() const noexcept { return global_srv_uav_heap_.Get(); }
+
+private:
+    uintptr_t                        vmem_arena_base_ = 0;
+    ComPtr<IDXGIFactory7>            dxgi_factory_;
+    ComPtr<IDXGIAdapter4>            adapter_;
+    ComPtr<ID3D12Device10>           device_;
+    ComPtr<ID3D12CommandQueue>       direct_queue_;
+    ComPtr<ID3D12DescriptorHeap>     global_srv_uav_heap_;
+    ComPtr<ID3D12DescriptorHeap>     global_sampler_heap_;
+    uint32_t                         srv_descriptor_size_ = 0;
+    std::atomic<uint32_t>            next_bindless_idx_{1};
+    std::mutex                       heap_mutex_;
+    std::vector<ComPtr<ID3D12Heap>>  imported_heaps_;
+    std::vector<ComPtr<ID3D12Resource>> placed_buffers_;
+    std::unique_ptr<GpuPageMapping[]> page_table_;
+};
+
+}

@@ -1,0 +1,117 @@
+#include "scarlett/gx12/gx12_device.hpp"
+#include <cstdio>
+
+namespace scarlett::gx12 {
+
+HRESULT Gx12Context::Initialize(
+    uintptr_t vmem_arena_base, const D3D12XBOX_CREATE_DEVICE_PARAMETERS* params) {
+    vmem_arena_base_ = vmem_arena_base;
+    page_table_      = std::make_unique<GpuPageMapping[]>(kArenaPages64K);
+
+    UINT dxgi_flags = 0;
+    if (params && (params->ProcessDebugFlags & 1)) {
+        ComPtr<ID3D12Debug1> debug_ctrl;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug_ctrl)))) {
+            debug_ctrl->EnableDebugLayer();
+            dxgi_flags |= DXGI_CREATE_FACTORY_DEBUG;
+        }
+    }
+
+    HRESULT hr = CreateDXGIFactory2(dxgi_flags, IID_PPV_ARGS(&dxgi_factory_));
+    if (FAILED(hr)) return hr;
+
+    hr = dxgi_factory_->EnumAdapterByGpuPreference(
+        0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter_));
+    if (FAILED(hr)) return hr;
+
+    // Require D3D_FEATURE_LEVEL_12_2 (Ultimate / RDNA2 / Ampere+) for SM 6.6, Mesh Shaders & Raytracing
+    hr = D3D12CreateDevice(adapter_.Get(), D3D_FEATURE_LEVEL_12_2, IID_PPV_ARGS(&device_));
+    if (FAILED(hr)) return hr;
+
+    // Allocate the global 1,000,000-descriptor SM 6.6 ResourceDescriptorHeap
+    D3D12_DESCRIPTOR_HEAP_DESC srv_heap_desc{
+        .Type           = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        .NumDescriptors = 1'000'000,
+        .Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        .NodeMask       = 0
+    };
+    hr = device_->CreateDescriptorHeap(&srv_heap_desc, IID_PPV_ARGS(&global_srv_uav_heap_));
+    if (FAILED(hr)) return hr;
+
+    srv_descriptor_size_ = device_->GetDescriptorHandleIncrementSize(
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    std::fprintf(stdout,
+        "[GX12] Initialized Host D3D12Device10 (Feature Level 12_2) + 1M Bindless Descriptor Heap.\n");
+    return S_OK;
+}
+
+HRESULT Gx12Context::RegisterGraphicsMemoryRange(void* guest_cpu_va, size_t size_bytes) {
+    std::scoped_lock lock(heap_mutex_);
+
+    ComPtr<ID3D12Heap> host_heap;
+    HRESULT hr = device_->OpenExistingHeapFromAddress(guest_cpu_va, IID_PPV_ARGS(&host_heap));
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "[GX12] OpenExistingHeapFromAddress(%p, %zu) failed: 0x%08lX\n",
+                     guest_cpu_va, size_bytes, hr);
+        return hr;
+    }
+
+    D3D12_RESOURCE_DESC buf_desc{
+        .Dimension          = D3D12_RESOURCE_DIMENSION_BUFFER,
+        .Alignment          = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+        .Width              = size_bytes,
+        .Height             = 1,
+        .DepthOrArraySize   = 1,
+        .MipLevels          = 1,
+        .Format             = DXGI_FORMAT_UNKNOWN,
+        .SampleDesc         = {1, 0},
+        .Layout             = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        .Flags              = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+                              D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER
+    };
+
+    ComPtr<ID3D12Resource> placed_buf;
+    hr = device_->CreatePlacedResource(
+        host_heap.Get(),
+        0,
+        &buf_desc,
+        D3D12_RESOURCE_STATE_COMMON,
+        nullptr,
+        IID_PPV_ARGS(&placed_buf));
+    if (FAILED(hr)) return hr;
+
+    const D3D12_GPU_VIRTUAL_ADDRESS gpu_va = placed_buf->GetGPUVirtualAddress();
+    const uintptr_t guest_base = reinterpret_cast<uintptr_t>(guest_cpu_va);
+    const size_t start_page    = (guest_base - vmem_arena_base_) >> 16;
+    const size_t num_pages     = size_bytes >> 16;
+
+    for (size_t i = 0; i < num_pages && (start_page + i) < kArenaPages64K; ++i) {
+        page_table_[start_page + i] = GpuPageMapping{
+            .host_heap   = host_heap.Get(),
+            .placed_buf  = placed_buf.Get(),
+            .host_gpu_va = gpu_va,
+            .guest_base  = guest_base
+        };
+    }
+
+    imported_heaps_.push_back(std::move(host_heap));
+    placed_buffers_.push_back(std::move(placed_buf));
+
+    std::fprintf(stdout,
+        "[GX12] Zero-Copy Alias: Guest CPU VA 0x%016llX -> Host GPU VA 0x%016llX (%zu KB)\n",
+        static_cast<unsigned long long>(guest_base),
+        static_cast<unsigned long long>(gpu_va),
+        size_bytes / 1024);
+    return S_OK;
+}
+
+uint32_t Gx12Context::AllocateBindlessSrvSlot(D3D12_CPU_DESCRIPTOR_HANDLE* out_cpu_handle) {
+    const uint32_t idx = next_bindless_idx_.fetch_add(1, std::memory_order_relaxed);
+    D3D12_CPU_DESCRIPTOR_HANDLE base = global_srv_uav_heap_->GetCPUDescriptorHandleForHeapStart();
+    base.ptr += static_cast<SIZE_T>(idx) * srv_descriptor_size_;
+    if (out_cpu_handle) *out_cpu_handle = base;
+    return idx;
+}
+
+}
