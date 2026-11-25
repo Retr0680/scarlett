@@ -595,3 +595,109 @@ inline BOOL GetFileAttributesExW(
     }
     return TRUE;
 }
+
+// -----------------------------------------------------------------------------
+// 6. PE32+ Directory, TLS, Rtl Unwind, and DbgHelp Shims for Linux
+// -----------------------------------------------------------------------------
+inline constexpr DWORD DLL_PROCESS_ATTACH       = 1;
+inline constexpr DWORD IMAGE_FILE_MACHINE_AMD64 = 0x8664;
+inline constexpr DWORD MAX_SYM_NAME             = 2000;
+
+#pragma pack(push, 1)
+struct IMAGE_DATA_DIRECTORY {
+    DWORD VirtualAddress;
+    DWORD Size;
+};
+
+struct IMAGE_TLS_DIRECTORY64 {
+    ULONGLONG StartAddressOfRawData;
+    ULONGLONG EndAddressOfRawData;
+    ULONGLONG AddressOfIndex;
+    ULONGLONG AddressOfCallBacks;
+    DWORD     SizeOfZeroFill;
+    DWORD     Characteristics;
+};
+
+struct RUNTIME_FUNCTION {
+    DWORD BeginAddress;
+    DWORD EndAddress;
+    DWORD UnwindInfoAddress;
+};
+#pragma pack(pop)
+
+using PRUNTIME_FUNCTION   = RUNTIME_FUNCTION*;
+using PIMAGE_TLS_CALLBACK = void (SCARLETT_MS_ABI *)(void* DllHandle, DWORD Reason, void* Reserved);
+
+inline BOOLEAN RtlAddFunctionTable(PRUNTIME_FUNCTION /*FunctionTable*/, DWORD /*EntryCount*/, DWORD64 /*BaseAddress*/) noexcept {
+    return TRUE;
+}
+
+inline BOOLEAN RtlDeleteFunctionTable(PRUNTIME_FUNCTION /*FunctionTable*/) noexcept {
+    return TRUE;
+}
+
+inline PRUNTIME_FUNCTION RtlLookupFunctionEntry(DWORD64 /*ControlPc*/, DWORD64* ImageBase, void* /*HistoryTable*/) noexcept {
+    if (ImageBase) *ImageBase = 0;
+    return nullptr;
+}
+
+// --- DbgHelp StackWalk64 & Symbol Shims ---
+enum ADDRESS_MODE : uint32_t {
+    AddrMode1616 = 0,
+    AddrMode1632 = 1,
+    AddrModeReal = 2,
+    AddrModeFlat = 3
+};
+
+struct ADDRESS64 {
+    DWORD64      Offset;
+    WORD         Segment;
+    ADDRESS_MODE Mode;
+};
+
+struct STACKFRAME64 {
+    ADDRESS64 AddrPC;
+    ADDRESS64 AddrReturn;
+    ADDRESS64 AddrFrame;
+    ADDRESS64 AddrStack;
+    ADDRESS64 AddrBStore;
+    void*     FuncTableEntry;
+    DWORD64   Params[4];
+    BOOL      Far;
+    BOOL      Virtual;
+    DWORD64   Reserved[3];
+};
+
+struct SYMBOL_INFO {
+    ULONG   SizeOfStruct;
+    ULONG   TypeIndex;
+    ULONG64 Reserved[2];
+    ULONG   Index;
+    ULONG   Size;
+    ULONG64 ModBase;
+    ULONG   Flags;
+    ULONG64 Value;
+    ULONG64 Address;
+    ULONG   Register;
+    ULONG   Scope;
+    ULONG   Tag;
+    ULONG   NameLen;
+    ULONG   MaxNameLen;
+    char    Name[1];
+};
+
+inline BOOL SymInitialize(HANDLE /*hProcess*/, LPCSTR /*UserSearchPath*/, BOOL /*fInvadeProcess*/) noexcept { return TRUE; }
+inline BOOL SymCleanup(HANDLE /*hProcess*/) noexcept { return TRUE; }
+inline void* SymFunctionTableAccess64(HANDLE, DWORD64) noexcept { return nullptr; }
+inline DWORD64 SymGetModuleBase64(HANDLE, DWORD64) noexcept { return 0; }
+
+inline BOOL StackWalk64(
+    DWORD /*MachineType*/, HANDLE /*hProcess*/, HANDLE /*hThread*/,
+    STACKFRAME64* /*StackFrame*/, void* /*ContextRecord*/, void* /*ReadMemoryRoutine*/,
+    void* /*FunctionTableAccessRoutine*/, void* /*GetModuleBaseRoutine*/, void* /*TranslateAddress*/) noexcept {
+    return FALSE;
+}
+
+inline BOOL SymFromAddr(HANDLE /*hProcess*/, DWORD64 /*Address*/, DWORD64* /*Displacement*/, SYMBOL_INFO* /*Symbol*/) noexcept {
+    return FALSE;
+}

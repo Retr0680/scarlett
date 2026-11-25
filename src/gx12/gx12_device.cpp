@@ -51,9 +51,9 @@ HRESULT Gx12Context::RegisterGraphicsMemoryRange(void* guest_cpu_va, size_t size
 
     ComPtr<ID3D12Heap> host_heap;
     HRESULT hr = device_->OpenExistingHeapFromAddress(guest_cpu_va, IID_PPV_ARGS(&host_heap));
-    if (FAILED(hr)) {
-        std::fprintf(stderr, "[GX12] OpenExistingHeapFromAddress(%p, %zu) failed: 0x%08lX\n",
-                     guest_cpu_va, size_bytes, hr);
+        if (FAILED(hr)) {
+        std::fprintf(stderr, "[GX12] OpenExistingHeapFromAddress(%p, %zu) failed: 0x%08X\n",
+                     guest_cpu_va, size_bytes, static_cast<unsigned int>(hr));
         return hr;
     }
 
