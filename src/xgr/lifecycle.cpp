@@ -38,7 +38,7 @@ HRESULT __stdcall HLE_XPackageGetCurrentProcessPackageIdentifier(
         return E_NOT_SUFFICIENT_BUFFER;
     }
 
-    std::std::memcpy(buffer, fake_pkg_id, len);
+    std::memcpy(buffer, fake_pkg_id, len);
     return S_OK;
 }
 

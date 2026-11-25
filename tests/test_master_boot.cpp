@@ -46,7 +46,7 @@ int main() {
     size_t used_bytes = 0;
     hr = scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Result(&token_async, buffer.size(), buffer.data(), &token_data, &used_bytes);
     assert(SUCCEEDED(hr));
-    std::fprintf(stdout, "[TEST] Successfully Brokered Token: %ws\n", token_data->token);
+    std::fprintf(stdout, "[TEST] Successfully Brokered Token: %ls\n", token_data->token);
 
     // 5. Initialize transactional Save Game Providers
     scarlett::xgr::XAsyncBlock save_async{};

@@ -1,3 +1,4 @@
+#include <atomic>
 #include "scarlett/xgr/networking.hpp"
 #include <cstring>
 #include <cstdio>

@@ -7,7 +7,7 @@
 
 namespace scarlett::xgr {
 
-HRESULT __stdcall HLE_XGameSaveCreateUpdate(
+HRESULT SCARLETT_MS_ABI HLE_XGameSaveCreateUpdate(
     XboxGameSaveProviderHandle provider,
     const char* containerName,
     XboxGameSaveUpdateHandle* update) noexcept {
@@ -15,12 +15,10 @@ HRESULT __stdcall HLE_XGameSaveCreateUpdate(
     if (!provider || !containerName || !update) return E_INVALIDARG;
 
     auto* obj = new XboxGameSaveUpdateObject();
-    
-    // Convert container name to wide string
+
     int len = MultiByteToWideChar(CP_UTF8, 0, containerName, -1, nullptr, 0);
-    std::wstring w_container(len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, containerName, -1, &w_container[0], len);
-    // Pop trailing null from std::wstring sizing behavior
+    std::wstring w_container(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, containerName, -1, w_container.data(), len);
     if (!w_container.empty() && w_container.back() == L'\0') {
         w_container.pop_back();
     }
@@ -32,7 +30,7 @@ HRESULT __stdcall HLE_XGameSaveCreateUpdate(
     return S_OK;
 }
 
-HRESULT __stdcall HLE_XGameSaveSubmitBlobWrite(
+HRESULT SCARLETT_MS_ABI HLE_XGameSaveSubmitBlobWrite(
     XboxGameSaveUpdateHandle update,
     const char* blobName,
     const uint8_t* data,
@@ -45,12 +43,12 @@ HRESULT __stdcall HLE_XGameSaveSubmitBlobWrite(
     if (dataSize > 0) {
         blob.data.assign(data, data + dataSize);
     }
-    
+
     update->staged_writes.push_back(std::move(blob));
     return S_OK;
 }
 
-HRESULT __stdcall HLE_XGameSaveSubmitBlobDelete(
+HRESULT SCARLETT_MS_ABI HLE_XGameSaveSubmitBlobDelete(
     XboxGameSaveUpdateHandle update,
     const char* blobName) noexcept {
 
@@ -60,7 +58,7 @@ HRESULT __stdcall HLE_XGameSaveSubmitBlobDelete(
     return S_OK;
 }
 
-HRESULT __stdcall HLE_XGameSaveSubmitUpdateAsync(
+HRESULT SCARLETT_MS_ABI HLE_XGameSaveSubmitUpdateAsync(
     XboxGameSaveUpdateHandle update,
     XAsyncBlock* async) noexcept {
 
@@ -73,7 +71,6 @@ HRESULT __stdcall HLE_XGameSaveSubmitUpdateAsync(
     try {
         fs::create_directories(container_path);
 
-        // 1. Process Deletions
         for (const auto& blob_name : update->staged_deletes) {
             fs::path file_path = container_path / blob_name;
             if (fs::exists(file_path)) {
@@ -81,7 +78,6 @@ HRESULT __stdcall HLE_XGameSaveSubmitUpdateAsync(
             }
         }
 
-        // 2. Process Atomic Writes (Write to a temporary file first, then swap to prevent half-written files)
         for (const auto& blob : update->staged_writes) {
             fs::path file_path = container_path / blob.name;
             fs::path temp_path = container_path / (blob.name + ".tmp");
@@ -93,23 +89,25 @@ HRESULT __stdcall HLE_XGameSaveSubmitUpdateAsync(
             }
 
             if (!blob.data.empty()) {
-                out.write(reinterpret_cast<const char*>(blob.data.data()), blob.data.size());
+                out.write(reinterpret_cast<const char*>(blob.data.data()),
+                          static_cast<std::streamsize>(blob.data.size()));
             }
             out.close();
 
-            // Perform atomic rename replacement
             if (fs::exists(file_path)) {
                 fs::remove(file_path);
             }
             fs::rename(temp_path, file_path);
         }
 
-        std::fprintf(stdout, "[XGAMESAVE] Transaction committed atomically for container '%ws' (%zu writes, %zu deletes).\n",
-                     update->container_name.c_str(), update->staged_writes.size(), update->staged_deletes.size());
+        std::fprintf(stdout,
+                     "[XGAMESAVE] Transaction committed atomically for container '%ls' (%zu writes, %zu deletes).\n",
+                     update->container_name.c_str(),
+                     update->staged_writes.size(),
+                     update->staged_deletes.size());
 
         CompleteAsyncBlock(async, S_OK);
-    }
-    catch (const std::exception& e) {
+    } catch (const std::exception& e) {
         std::fprintf(stderr, "[XGAMESAVE] Failed to commit transaction: %s\n", e.what());
         CompleteAsyncBlock(async, E_FAIL);
     }
@@ -117,11 +115,11 @@ HRESULT __stdcall HLE_XGameSaveSubmitUpdateAsync(
     return S_OK;
 }
 
-HRESULT __stdcall HLE_XGameSaveSubmitUpdateResult(XAsyncBlock* async) noexcept {
+HRESULT SCARLETT_MS_ABI HLE_XGameSaveSubmitUpdateResult(XAsyncBlock* async) noexcept {
     return HLE_XAsyncGetStatus(async, true);
 }
 
-void __stdcall HLE_XGameSaveCloseUpdate(XboxGameSaveUpdateHandle update) noexcept {
+void SCARLETT_MS_ABI HLE_XGameSaveCloseUpdate(XboxGameSaveUpdateHandle update) noexcept {
     if (!update) return;
     if (update->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         delete update;

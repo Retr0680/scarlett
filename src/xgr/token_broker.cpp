@@ -17,7 +17,7 @@ HRESULT __stdcall HLE_XUserGetTokenAndSignatureUtf16Async(
     if (!async) return E_INVALIDARG;
     std::atomic_ref<uintptr_t>(async->internal_state).store(0, std::memory_order_relaxed);
 
-    std::fprintf(stdout, "[XTOKEN_BROKER] Generating secure GDK token for URL: %ws\n", url ? url : L"Global");
+    std::fprintf(stdout, "[XTOKEN_BROKER] Generating secure GDK token for URL: %ls\n", url ? url : L"Global");
 
     // Synthesize a dummy JWT token payload
     const std::wstring dummy_token = L"eyJhbGciOiJSUzI1NiIsImtpZCI6IjEifQ.eyJhZGRyZXNzIjoiSHJpdGh2aWsuMjkxNjlAc3R1LnVwZXMuYWMuaW4iLCJpc3MiOiJTY2FybGV0dEhMRSIsInN1YiI6IjB4MTY5In0";

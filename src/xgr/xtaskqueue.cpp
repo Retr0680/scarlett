@@ -1,22 +1,22 @@
 #include "scarlett/xgr/xtaskqueue.hpp"
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
 namespace scarlett::xgr {
 
-static XTaskQueueObject g_default_process_queue{
-    .work_mode       = XTaskQueueDispatchMode::ThreadPool,
-    .completion_mode = XTaskQueueDispatchMode::Manual
-};
+static XTaskQueueObject g_default_process_queue = [] {
+    return XTaskQueueObject{};
+}();
 
-static void __stdcall AsyncCompletionTrampoline(void* context, bool /*canceled*/) {
+static void SCARLETT_MS_ABI AsyncCompletionTrampoline(void* context, bool /*canceled*/) {
     auto* async = static_cast<XAsyncBlock*>(context);
     if (async && async->callback) {
         async->callback(async);
     }
 }
 
-HRESULT __stdcall HLE_XTaskQueueCreate(
+HRESULT SCARLETT_MS_ABI HLE_XTaskQueueCreate(
     XTaskQueueDispatchMode workDispatchMode,
     XTaskQueueDispatchMode completionDispatchMode,
     XTaskQueueHandle* queue) {
@@ -29,14 +29,14 @@ HRESULT __stdcall HLE_XTaskQueueCreate(
     return S_OK;
 }
 
-void __stdcall HLE_XTaskQueueCloseHandle(XTaskQueueHandle queue) {
+void SCARLETT_MS_ABI HLE_XTaskQueueCloseHandle(XTaskQueueHandle queue) {
     if (!queue || queue == &g_default_process_queue) return;
     if (queue->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         delete queue;
     }
 }
 
-HRESULT __stdcall HLE_XTaskQueueSubmitCallback(
+HRESULT SCARLETT_MS_ABI HLE_XTaskQueueSubmitCallback(
     XTaskQueueHandle queue,
     XTaskQueuePort port,
     void* callbackContext,
@@ -44,7 +44,6 @@ HRESULT __stdcall HLE_XTaskQueueSubmitCallback(
     if (!callback) return E_INVALIDARG;
     XTaskQueueHandle target = queue ? queue : &g_default_process_queue;
 
-    // If Immediate mode is requested, fire synchronously
     const auto mode = (port == XTaskQueuePort::Work) ? target->work_mode : target->completion_mode;
     if (mode == XTaskQueueDispatchMode::Immediate) {
         callback(callbackContext, false);
@@ -64,7 +63,7 @@ HRESULT __stdcall HLE_XTaskQueueSubmitCallback(
     return S_OK;
 }
 
-bool __stdcall HLE_XTaskQueueDispatch(
+bool SCARLETT_MS_ABI HLE_XTaskQueueDispatch(
     XTaskQueueHandle queue,
     XTaskQueuePort port,
     uint32_t timeoutInMs) {
@@ -103,7 +102,6 @@ void CompleteAsyncBlock(
         async->internal_payload = nullptr;
     }
 
-    // Mark completed before queueing callback so polling threads see S_OK immediately
     std::atomic_ref<uintptr_t>(async->internal_state).store(1, std::memory_order_release);
 
     if (async->callback) {
@@ -112,7 +110,7 @@ void CompleteAsyncBlock(
     }
 }
 
-HRESULT __stdcall HLE_XAsyncGetStatus(XAsyncBlock* asyncBlock, bool wait) {
+HRESULT SCARLETT_MS_ABI HLE_XAsyncGetStatus(XAsyncBlock* asyncBlock, bool wait) {
     if (!asyncBlock) return E_INVALIDARG;
 
     if (wait) {
@@ -128,7 +126,7 @@ HRESULT __stdcall HLE_XAsyncGetStatus(XAsyncBlock* asyncBlock, bool wait) {
     return asyncBlock->internal_status;
 }
 
-HRESULT __stdcall HLE_XAsyncGetResult(
+HRESULT SCARLETT_MS_ABI HLE_XAsyncGetResult(
     XAsyncBlock* asyncBlock,
     const void* /*identity*/,
     size_t bufferSize,
@@ -152,17 +150,16 @@ HRESULT __stdcall HLE_XAsyncGetResult(
     return S_OK;
 }
 
-HRESULT __stdcall HLE_XUserAddAsync(uint32_t /*options*/, XAsyncBlock* async) {
+HRESULT SCARLETT_MS_ABI HLE_XUserAddAsync(uint32_t /*options*/, XAsyncBlock* async) {
     if (!async) return E_INVALIDARG;
     std::atomic_ref<uintptr_t>(async->internal_state).store(0, std::memory_order_relaxed);
 
-    // Synthesize persistent local signed-in Xbox Live User Handle (0x10000001ULL)
     const uint64_t synthetic_user_handle = 0x0000000100000001ULL;
     CompleteAsyncBlock(async, S_OK, &synthetic_user_handle, sizeof(synthetic_user_handle));
     return S_OK;
 }
 
-HRESULT __stdcall HLE_XUserAddResult(XAsyncBlock* async, uint64_t* newUserHandle) {
+HRESULT SCARLETT_MS_ABI HLE_XUserAddResult(XAsyncBlock* async, uint64_t* newUserHandle) {
     return HLE_XAsyncGetResult(async, nullptr, sizeof(uint64_t), newUserHandle, nullptr);
 }
 

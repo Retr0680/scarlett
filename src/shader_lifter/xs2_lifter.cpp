@@ -54,7 +54,7 @@ std::expected<std::vector<DecodedRdna2Inst>, LifterError> Xs2ShaderLifter::Decod
             inst.encoding  = Rdna2Encoding::EXP;
             inst.opcode    = 0;
             inst.dword_len = 2;
-        } else if ((w0 & 0xCC000000) == 0xD4000000) {
+        } else if ((w0 & 0xFC000000) == 0xD4000000) {
             // VOP3 (64-bit: v_mad_f32, v_fma_f32, v_mbcnt_lo_u32_b32)
             inst.encoding  = Rdna2Encoding::VOP3;
             inst.opcode    = static_cast<uint16_t>((w0 >> 16) & 0x3FF);

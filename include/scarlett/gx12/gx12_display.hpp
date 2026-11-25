@@ -61,7 +61,7 @@ public:
     // Emulates ID3D12Device::ScheduleFrameEventX
     HRESULT ScheduleFrameEventX(
         uint32_t Type,
-        uint64_tMicrosecondsOffset,
+        uint64_t MicrosecondsOffset,
         HANDLE hEventToSignal,
         uint32_t Flags);
 

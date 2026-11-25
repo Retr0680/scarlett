@@ -4,14 +4,13 @@
 
 namespace scarlett::kernelx {
 
-// Internal dummy handle value for our spoofed GameCore key
-static constexpr HKEY kFakeGameCoreHkey = reinterpret_cast<HKEY>(static_cast<uintptr_t>(0xDEADBEEF00000001ULL));
+static const HKEY kFakeGameCoreHkey = reinterpret_cast<HKEY>(static_cast<uintptr_t>(0xDEADBEEF00000001ULL));
 
-LSTATUS __stdcall HLE_RegOpenKeyExW(
-    HKEY hKey,
+LSTATUS SCARLETT_MS_ABI HLE_RegOpenKeyExW(
+    HKEY /*hKey*/,
     LPCWSTR lpSubKey,
-    DWORD ulOptions,
-    REGSAM samDesired,
+    DWORD /*ulOptions*/,
+    REGSAM /*samDesired*/,
     PHKEY phkResult) noexcept {
 
     if (lpSubKey && std::wcsstr(lpSubKey, L"Software\\Microsoft\\GameCore") != nullptr) {
@@ -21,14 +20,13 @@ LSTATUS __stdcall HLE_RegOpenKeyExW(
         }
     }
 
-    // Fall back to actual OS registry querying if it's not a GameCore query
-    return ::RegOpenKeyExW(hKey, lpSubKey, ulOptions, samDesired, phkResult);
+    return ERROR_FILE_NOT_FOUND;
 }
 
-LSTATUS __stdcall HLE_RegQueryValueExW(
+LSTATUS SCARLETT_MS_ABI HLE_RegQueryValueExW(
     HKEY hKey,
     LPCWSTR lpValueName,
-    LPDWORD lpReserved,
+    LPDWORD /*lpReserved*/,
     LPDWORD lpType,
     LPBYTE lpData,
     LPDWORD lpcbData) noexcept {
@@ -37,7 +35,7 @@ LSTATUS __stdcall HLE_RegQueryValueExW(
         if (std::wcscmp(lpValueName, L"ConsoleOSVersionMajor") == 0) {
             if (lpType) *lpType = REG_DWORD;
             if (lpData && lpcbData && *lpcbData >= sizeof(DWORD)) {
-                *reinterpret_cast<DWORD*>(lpData) = 10; // Xbox Series X OS matches Win10/Win11 base
+                *reinterpret_cast<DWORD*>(lpData) = 10;
                 *lpcbData = sizeof(DWORD);
                 return ERROR_SUCCESS;
             }
@@ -48,8 +46,7 @@ LSTATUS __stdcall HLE_RegQueryValueExW(
         } else if (std::wcscmp(lpValueName, L"ConsoleHardwareRevision") == 0) {
             if (lpType) *lpType = REG_DWORD;
             if (lpData && lpcbData && *lpcbData >= sizeof(DWORD)) {
-                // Anaconda / Xbox Series X Hardware Revision Tag
-                *reinterpret_cast<DWORD*>(lpData) = 0x00000007; 
+                *reinterpret_cast<DWORD*>(lpData) = 0x00000007;
                 *lpcbData = sizeof(DWORD);
                 return ERROR_SUCCESS;
             }
@@ -60,8 +57,7 @@ LSTATUS __stdcall HLE_RegQueryValueExW(
         }
     }
 
-    // Pass-through to original Win32 registry query
-    return ::RegQueryValueExW(hKey, lpValueName, lpReserved, lpType, lpData, lpcbData);
+    return ERROR_FILE_NOT_FOUND;
 }
 
 }

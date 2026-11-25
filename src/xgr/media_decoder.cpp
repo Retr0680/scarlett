@@ -38,7 +38,7 @@ void __stdcall HLE_XMemFreeVideoPool(void* pAddress) noexcept {
     if (!pAddress || !g_vmem) return;
     
     // Unmapping and clean-up of the video physical allocation
-    g_vmem->UnmapVirtualPages(pAddress, vmem::UnifiedMemoryManager::kGranularity64K); // Simple baseline unmap
+    (void)g_vmem->UnmapVirtualPages(pAddress, vmem::UnifiedMemoryManager::kGranularity64K); // Simple baseline unmap
     std::fprintf(stdout, "[XMEM_VIDEO] Released video memory pool at 0x%p\n", pAddress);
 }
 
