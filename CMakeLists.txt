@@ -3,56 +3,32 @@ project(ScarlettHLE VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Configure compiler flags targeting fast, AVX2-accelerated native execution
-if(MSVC)
-    add_compile_options(/W4 /WX /permissive- /Zc:__cplusplus /arch:AVX2 /EHsc /O2 /Oi /Gy)
-    add_link_options(/DYNAMICBASE /HIGHENTROPYVA /OPT:REF /OPT:ICF)
+# Force Clang or GCC with native optimization flags on CachyOS
+if(NOT MSVC)
+    add_compile_options(-Wall -Wextra -Werror -O3 -march=native -fPIC -pthread)
 endif()
 
-# Find host DirectX12 components
-find_package(DirectX12 REQUIRED)
-
-add_executable(scarlett_boot
-    # Core Bootstrapper & PE Loader
-    src/boot/launcher.cpp
+# -----------------------------------------------------------------------------
+# 1. scarlett_core Static Library (System runtime, loader, VFS, and diag)
+# -----------------------------------------------------------------------------
+add_library(scarlett_core STATIC
     src/loader/pe_mapper.cpp
     src/loader/seh_translator.cpp
     src/loader/tls_orchestrator.cpp
+    src/vmem/unified_memory_linux.cpp
+    src/xstorage/virtual_volume_router.cpp
+    src/xstorage/xstorage_queue.cpp
     src/diag/thunk_tracer.cpp
     src/diag/crash_handler.cpp
     src/diag/guard_page_recovery.cpp
-
-    # KernelX & System Identity
     src/kernelx/kernelx_mvp.cpp
     src/kernelx/sync_primitives.cpp
     src/kernelx/registry_spoof.cpp
     src/kernelx/topology.cpp
     src/kernelx/memory_tracker.cpp
     src/kernelx/plm_lifecycle.cpp
-    src/kernelx/master_export_table_complete.cpp
-
-    # Unified Memory & Virtual File System
-    src/vmem/unified_memory_win32.cpp
-    src/xstorage/virtual_volume_router.cpp
-    src/xstorage/xstorage_queue.cpp
-
-    # Monolithic Graphics & Shader Translation
-    src/gx12/gx12_device.cpp
-    src/gx12/d3d12x_vtable.cpp
-    src/gx12/d3d12x_pso_routing.cpp
-    src/gx12/gx12_queue.cpp
-    src/gx12/gx12_display.cpp
-    src/gx12/gx12_mecs_bypass.cpp
-    src/gx12/gx12_indirect_patcher.cpp
-    src/gx12/rdna2_descriptor.cpp
-    src/gx12/rdna2_detiler.cpp
-    src/shader_lifter/xs2_lifter.cpp
-    src/shader_lifter/rdna2_ssa_compiler.cpp
-    src/shader_lifter/rdna2_cfg_bvh_lifter.cpp
-
-    # XGR (Xbox Game Runtime) Modules
+    src/kernelx/master_export_table_final_v5.cpp
     src/xgr/xtaskqueue.cpp
     src/xgr/gameinput_hle.cpp
     src/xgr/security.cpp
@@ -65,14 +41,42 @@ add_executable(scarlett_boot
     src/xgr/session.cpp
     src/xgr/media_decoder.cpp
 )
+target_include_directories(scarlett_core PUBLIC include)
+target_link_libraries(scarlett_core PRIVATE pthread dl)
 
-target_include_directories(scarlett_boot PRIVATE include)
-
-# Link native host system libraries
-target_link_libraries(scarlett_boot PRIVATE 
-    mincore.lib 
-    d3d12.lib 
-    dxgi.lib 
-    dbghelp.lib 
-    xinput.lib
+# -----------------------------------------------------------------------------
+# 2. scarlett_gx12 Static Library (Graphics and lifted RDNA2 pipeline)
+# -----------------------------------------------------------------------------
+add_library(scarlett_gx12 STATIC
+    src/gx12/gx12_device.cpp
+    src/gx12/d3d12x_vtable.cpp
+    src/gx12/d3d12x_pso_routing.cpp
+    src/gx12/gx12_queue.cpp
+    src/gx12/gx12_display.cpp
+    src/gx12/gx12_mecs_bypass.cpp
+    src/gx12/gx12_indirect_patcher.cpp
+    src/gx12/rdna2_descriptor.cpp
+    src/gx12/rdna2_detiler.cpp
+    src/shader_lifter/xs2_lifter.cpp
+    src/shader_lifter/rdna2_ssa_compiler.cpp
+    src/shader_lifter/rdna2_cfg_bvh_lifter.cpp
 )
+target_include_directories(scarlett_gx12 PUBLIC include)
+target_link_libraries(scarlett_gx12 PUBLIC scarlett_core)
+
+# -----------------------------------------------------------------------------
+# 3. scarlett_boot Executable (HLE launcher)
+# -----------------------------------------------------------------------------
+add_executable(scarlett_boot
+    src/boot/main.cpp
+    src/boot/launcher.cpp
+)
+target_link_libraries(scarlett_boot PRIVATE scarlett_gx12)
+
+# -----------------------------------------------------------------------------
+# 4. test_master_boot Executable (System integration test verification)
+# -----------------------------------------------------------------------------
+add_executable(test_master_boot
+    tests/test_master_boot.cpp
+)
+target_link_libraries(test_master_boot PRIVATE scarlett_gx12)
