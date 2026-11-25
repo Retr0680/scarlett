@@ -5,6 +5,7 @@
 #include <asm/prctl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -15,20 +16,15 @@ namespace scarlett::loader {
 
 namespace {
 
-// -----------------------------------------------------------------------------
-// Clean-Room PE32+ (x86-64) Format Definitions for Linux Host
-// -----------------------------------------------------------------------------
-constexpr uint16_t kImageDosSignature        = 0x5A4D;     // "MZ"
-constexpr uint32_t kImageNtSignature         = 0x00004550; // "PE\0\0"
-constexpr uint16_t kImageNtOptionalHdr64Magic = 0x020B;    // PE32+
+constexpr uint16_t kImageDosSignature         = 0x5A4D;     // "MZ"
+constexpr uint32_t kImageNtSignature          = 0x00004550; // "PE\0\0"
+constexpr uint16_t kImageNtOptionalHdr64Magic = 0x020B;     // PE32+
 
-constexpr uint32_t kImageDirectoryEntryExport    = 0;
 constexpr uint32_t kImageDirectoryEntryImport    = 1;
 constexpr uint32_t kImageDirectoryEntryException = 3;
 constexpr uint32_t kImageDirectoryEntryBaseReloc = 5;
 constexpr uint32_t kImageDirectoryEntryTls       = 9;
 
-constexpr uint16_t kImageRelBasedAbsolute = 0;
 constexpr uint16_t kImageRelBasedDir64    = 10;
 
 constexpr uint32_t kImageScnMemExecute = 0x20000000;
@@ -189,31 +185,33 @@ static_assert(sizeof(PeRuntimeFunction) == 12, "PeRuntimeFunction size mismatch"
 
 #pragma pack(pop)
 
-// Windows x86-64 ABI function pointer types
-using MsAbiGenericFn     = void* (__attribute__((ms_abi)) *)();
-using MsAbiTlsCallbackFn = void  (__attribute__((ms_abi)) *)(void* DllHandle, uint32_t Reason, void* Reserved);
+using MsAbiGenericFn     = void* (SCARLETT_MS_ABI *)();
+using MsAbiTlsCallbackFn = void  (SCARLETT_MS_ABI *)(void* DllHandle, uint32_t Reason, void* Reserved);
 
-// Synthetic Windows 64-bit TEB layout for Linux GS-base spoofing
-// Relevant offsets accessed directly by MSVC/Clang-cl generated x86-64 guest code:
-//   gs:[0x00] -> ExceptionList
-//   gs:[0x08] -> StackBase
-//   gs:[0x10] -> StackLimit
-//   gs:[0x30] -> Self (Linear address of TEB)
-//   gs:[0x48] -> ClientId.UniqueThread
-//   gs:[0x58] -> ThreadLocalStoragePointer (void** array of module TLS blocks)
+// Exact Windows 64-bit NT_TIB64 + TEB64 layout:
+//   +0x00: ExceptionList (8 bytes)
+//   +0x08: StackBase     (8 bytes)
+//   +0x10: StackLimit    (8 bytes)
+//   +0x18: SubSystemTib / FiberData / ArbitraryUserPointer (24 bytes)
+//   +0x30: Self          (8 bytes -> gs:[0x30])
+//   +0x38: EnvironmentPointer (8 bytes)
+//   +0x40: ClientId.UniqueProcess (8 bytes)
+//   +0x48: ClientId.UniqueThread  (8 bytes)
+//   +0x50: ActiveRpcHandle        (8 bytes)
+//   +0x58: ThreadLocalStoragePointer (8 bytes -> gs:[0x58])
 struct alignas(64) SyntheticWin64Teb {
-    uint8_t  tib_pad_00[0x08];       // +0x00
+    uint64_t exception_list;         // +0x00
     void*    stack_base;             // +0x08
     void*    stack_limit;            // +0x10
-    uint8_t  tib_pad_18[0x18];       // +0x18
-    void*    self_linear_ptr;        // +0x30 (gs:[0x30] -> NtCurrentTeb())
-    uint8_t  tib_pad_38[0x10];       // +0x38
+    uint8_t  tib_pad_18[0x18];       // +0x18..+0x2F (24 bytes)
+    void*    self_linear_ptr;        // +0x30
+    uint64_t environment_ptr;        // +0x38 (8 bytes -> reaches +0x40)
     uint64_t process_id;             // +0x40
     uint64_t thread_id;              // +0x48
     uint64_t active_rpc_handle;      // +0x50
-    void**   tls_array_ptr;          // +0x58 (gs:[0x58] -> ThreadLocalStoragePointer)
-    uint8_t  reserved_teb[0x200];    // Padding for PEB pointer (+0x60) & Scratch TLS slots
-    void*    tls_slots[64];          // Backing array pointed to by tls_array_ptr
+    void**   tls_array_ptr;          // +0x58
+    uint8_t  reserved_teb[0x200];    // +0x60..+0x25F
+    void*    tls_slots[64];          // +0x260
 };
 static_assert(offsetof(SyntheticWin64Teb, self_linear_ptr) == 0x30, "TEB self pointer must be at +0x30");
 static_assert(offsetof(SyntheticWin64Teb, tls_array_ptr)   == 0x58, "TEB TLS pointer must be at +0x58");
@@ -236,12 +234,10 @@ SyntheticWin64Teb* EnsureLinuxThreadTebInitialized() noexcept {
     teb->thread_id       = static_cast<uint64_t>(syscall(SYS_gettid));
     teb->tls_array_ptr   = teb->tls_slots;
 
-    // Approximate current pthread stack bounds for guest stack probes
     uint64_t rsp_approx = reinterpret_cast<uint64_t>(&mem);
     teb->stack_base     = reinterpret_cast<void*>((rsp_approx + 0xFFFFFULL) & ~0xFFFFFULL);
     teb->stack_limit    = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(teb->stack_base) - (8ULL * 1024 * 1024));
 
-    // Bind Linux x86-64 GS segment base to our synthetic Windows TEB
     if (syscall(SYS_arch_prctl, ARCH_SET_GS, reinterpret_cast<uintptr_t>(teb)) != 0) {
         std::fprintf(stderr, "[LOADER] Warning: arch_prctl(ARCH_SET_GS) failed for tid %llu\n",
                      static_cast<unsigned long long>(teb->thread_id));
@@ -252,10 +248,6 @@ SyntheticWin64Teb* EnsureLinuxThreadTebInitialized() noexcept {
 }
 
 } // namespace
-
-// -----------------------------------------------------------------------------
-// PeMapper Implementation
-// -----------------------------------------------------------------------------
 
 std::expected<LoadedModule, LoadError> PeMapper::MapImage(const std::filesystem::path& exe_path) {
     std::ifstream file(exe_path, std::ios::binary | std::ios::ate);
@@ -287,7 +279,6 @@ std::expected<LoadedModule, LoadError> PeMapper::MapImage(const std::filesystem:
     const size_t image_size = (nt->OptionalHeader.SizeOfImage + 0xFFFULL) & ~0xFFFULL;
     void* preferred_base    = reinterpret_cast<void*>(nt->OptionalHeader.ImageBase);
 
-    // Map executable image in Linux VA space (try preferred ImageBase first)
     void* mapped_ptr = mmap(
         preferred_base,
         image_size,
@@ -310,10 +301,8 @@ std::expected<LoadedModule, LoadError> PeMapper::MapImage(const std::filesystem:
     auto* base = static_cast<uint8_t*>(mapped_ptr);
     std::memset(base, 0, image_size);
 
-    // 1. Copy PE Headers
     std::memcpy(base, raw_pe.data(), nt->OptionalHeader.SizeOfHeaders);
 
-    // 2. Map All Sections
     const auto* sec_base = reinterpret_cast<const PeSectionHeader*>(
         reinterpret_cast<const uint8_t*>(&nt->OptionalHeader) + nt->FileHeader.SizeOfOptionalHeader);
 
@@ -327,7 +316,6 @@ std::expected<LoadedModule, LoadError> PeMapper::MapImage(const std::filesystem:
         }
     }
 
-    // 3. Apply Base Relocations (IMAGE_REL_BASED_DIR64) if image moved from preferred ImageBase
     const intptr_t delta = reinterpret_cast<intptr_t>(base) -
                            static_cast<intptr_t>(nt->OptionalHeader.ImageBase);
     if (delta != 0) {
@@ -358,7 +346,6 @@ std::expected<LoadedModule, LoadError> PeMapper::MapImage(const std::filesystem:
         }
     }
 
-    // 4. Resolve Imports and Patch IAT with ms_abi Shims / Diagnostic Thunks
     const auto& import_dir = nt->OptionalHeader.DataDirectory[kImageDirectoryEntryImport];
     if (import_dir.Size > 0) {
         const auto* desc = reinterpret_cast<const PeImportDescriptor*>(base + import_dir.VirtualAddress);
@@ -383,10 +370,7 @@ std::expected<LoadedModule, LoadError> PeMapper::MapImage(const std::filesystem:
                     func_name_str = reinterpret_cast<const char*>(by_name->Name);
                 }
 
-                // Query our clean-room HLE export table (functions compiled with __attribute__((ms_abi)))
                 void* resolved = hle_resolver_(dll_name, func_name_str);
-
-                // Fallback to JIT ms_abi diagnostic trampoline if unimplemented
                 if (!resolved) {
                     resolved = tracer_.CreateDiagnosticStub(dll_name, func_name_str, ordinal);
                 }
@@ -397,7 +381,6 @@ std::expected<LoadedModule, LoadError> PeMapper::MapImage(const std::filesystem:
         }
     }
 
-    // 5. Log Exception Directory (.pdata) Bounds for Linux Signal/Unwind Handler
     const auto& exc_dir = nt->OptionalHeader.DataDirectory[kImageDirectoryEntryException];
     if (exc_dir.Size > 0) {
         const size_t fn_count = exc_dir.Size / sizeof(PeRuntimeFunction);
@@ -405,14 +388,12 @@ std::expected<LoadedModule, LoadError> PeMapper::MapImage(const std::filesystem:
                      fn_count, exc_dir.VirtualAddress);
     }
 
-    // 6. Initialize Static TLS & Spoof Linux GS Register -> SyntheticWin64Teb
     LoadedModule mod{
         .image_base  = base,
         .image_size  = image_size,
         .entry_point = base + nt->OptionalHeader.AddressOfEntryPoint
     };
 
-    // Always initialize main thread TEB so gs:[0x30] and gs:[0x58] are valid even if no TLS dir exists
     EnsureLinuxThreadTebInitialized();
 
     const auto& tls_dir_entry = nt->OptionalHeader.DataDirectory[kImageDirectoryEntryTls];
@@ -436,7 +417,6 @@ std::expected<LoadedModule, LoadError> PeMapper::MapImage(const std::filesystem:
 
         InitializeThreadTls(mod);
 
-        // Execute PE TLS Callbacks using Windows x86-64 ms_abi calling convention
         if (tls->AddressOfCallBacks != 0) {
             auto* callbacks = reinterpret_cast<MsAbiTlsCallbackFn*>(tls->AddressOfCallBacks);
             for (; *callbacks != nullptr; ++callbacks) {
@@ -445,7 +425,6 @@ std::expected<LoadedModule, LoadError> PeMapper::MapImage(const std::filesystem:
         }
     }
 
-    // 7. Apply Final Section Page Protections via mprotect()
     const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     for (uint16_t i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         const auto& sec = sec_base[i];
@@ -481,7 +460,6 @@ void PeMapper::InitializeThreadTls(const LoadedModule& mod) {
         std::memcpy(tls_block, mod.tls_raw_start, mod.tls_raw_size);
     }
 
-    // Populate gs:[0x58][tls_slot] so guest thread_local accesses resolve natively
     teb->tls_slots[mod.tls_slot] = tls_block;
 }
 

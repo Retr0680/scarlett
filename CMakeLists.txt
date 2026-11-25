@@ -3,25 +3,41 @@ project(ScarlettHLE VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS ON) # Enables gnu++23
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Force Clang or GCC with native optimization flags on CachyOS
+# Generate clean-room Linux shim headers in build/win32_shims so any existing
+# file with #include <windows.h> resolves to scarlett/win32_compat.hpp automatically
+set(SHIM_DIR "${CMAKE_BINARY_DIR}/win32_shims")
+file(MAKE_DIRECTORY "${SHIM_DIR}/wrl")
+foreach(HDR windows.h winternl.h memoryapi.h unknwn.h mmdeviceapi.h dbghelp.h xinput.h xaudio2.h)
+    file(WRITE "${SHIM_DIR}/${HDR}" "#pragma once\n#include \"scarlett/win32_compat.hpp\"\n")
+endforeach()
+
 if(NOT MSVC)
-    add_compile_options(-Wall -Wextra -Werror -O3 -march=native -fPIC -pthread)
+    add_compile_options(
+        -Wall
+        -Wextra
+        -Werror
+        -Wno-unknown-pragmas
+        -Wno-unused-parameter
+        -O3
+        -march=native
+        -fPIC
+        -pthread
+        -include "${CMAKE_CURRENT_SOURCE_DIR}/include/scarlett/win32_compat.hpp"
+    )
 endif()
 
 # -----------------------------------------------------------------------------
-# 1. scarlett_core Static Library (System runtime, loader, VFS, and diag)
+# 1. scarlett_core Static Library
 # -----------------------------------------------------------------------------
 add_library(scarlett_core STATIC
     src/loader/pe_mapper.cpp
-    src/loader/seh_translator.cpp
-    src/loader/tls_orchestrator.cpp
     src/vmem/unified_memory_linux.cpp
     src/xstorage/virtual_volume_router.cpp
     src/xstorage/xstorage_queue.cpp
-    src/diag/thunk_tracer_v2.cpp
-    src/diag/crash_handler.cpp
-    src/diag/guard_page_recovery.cpp
+    src/diag/thunk_tracer.cpp
     src/kernelx/kernelx_mvp.cpp
     src/kernelx/sync_primitives.cpp
     src/kernelx/registry_spoof.cpp
@@ -40,41 +56,39 @@ add_library(scarlett_core STATIC
     src/xgr/networking.cpp
     src/xgr/session.cpp
     src/xgr/media_decoder.cpp
+    src/xgr/token_broker.cpp
 )
-target_include_directories(scarlett_core PUBLIC include)
-target_link_libraries(scarlett_core PRIVATE pthread dl)
+target_include_directories(scarlett_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${SHIM_DIR}"
+)
+target_link_libraries(scarlett_core PUBLIC pthread dl)
 
 # -----------------------------------------------------------------------------
-# 2. scarlett_gx12 Static Library (Graphics and lifted RDNA2 pipeline)
+# 2. scarlett_gx12 Static Library
 # -----------------------------------------------------------------------------
 add_library(scarlett_gx12 STATIC
-    src/gx12/gx12_device.cpp
-    src/gx12/d3d12x_vtable.cpp
-    src/gx12/d3d12x_pso_routing.cpp
-    src/gx12/gx12_queue.cpp
-    src/gx12/gx12_display.cpp
-    src/gx12/gx12_mecs_bypass.cpp
-    src/gx12/gx12_indirect_patcher.cpp
-    src/gx12/rdna2_descriptor.cpp
     src/gx12/rdna2_detiler.cpp
     src/shader_lifter/xs2_lifter.cpp
     src/shader_lifter/rdna2_ssa_compiler.cpp
     src/shader_lifter/rdna2_cfg_bvh_lifter.cpp
 )
-target_include_directories(scarlett_gx12 PUBLIC include)
+target_include_directories(scarlett_gx12 PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${SHIM_DIR}"
+)
 target_link_libraries(scarlett_gx12 PUBLIC scarlett_core)
 
 # -----------------------------------------------------------------------------
-# 3. scarlett_boot Executable (HLE launcher)
+# 3. scarlett_boot Executable (Single main() in src/boot/launcher.cpp)
 # -----------------------------------------------------------------------------
 add_executable(scarlett_boot
-    src/boot/main.cpp
     src/boot/launcher.cpp
 )
 target_link_libraries(scarlett_boot PRIVATE scarlett_gx12)
 
 # -----------------------------------------------------------------------------
-# 4. test_master_boot Executable (System integration test verification)
+# 4. test_master_boot Executable
 # -----------------------------------------------------------------------------
 add_executable(test_master_boot
     tests/test_master_boot.cpp
