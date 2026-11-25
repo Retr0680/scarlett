@@ -35,4 +35,8 @@ private:
     static SyscallTracer* instance_;
     std::mutex mutex_;
     uint8_t*   jit_page_      = nullptr;
-    size_t
+    size_t     jit_offset_    = 0;
+    std::vector<UnimplementedImportRecord> records_;
+};
+
+}
