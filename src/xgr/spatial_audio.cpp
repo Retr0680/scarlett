@@ -65,4 +65,10 @@ HRESULT STDMETHODCALLTYPE HleSpatialAudioClient::ActivateSpatialAudioStream(
     return S_OK;
 }
 
+HRESULT SCARLETT_MS_ABI HLE_XSpatialAudioCreateClient(REFIID riid, void** ppClient) {
+    if (!ppClient) return E_POINTER;
+    auto* client = new xgr::HleSpatialAudioClient();
+    return client->QueryInterface(riid, ppClient);
+}
+
 }
