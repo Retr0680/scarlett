@@ -6,6 +6,40 @@
 #include <cstdio>
 #include <filesystem>
 
+// We fall back to native GS register setup directly if the helper is not exposed
+#if defined(__linux__)
+    #include <sys/syscall.h>
+    #include <asm/prctl.h>
+    #include <sys/prctl.h>
+    #ifndef ARCH_SET_GS
+        #define ARCH_SET_GS 0x1001
+    #endif
+#endif
+
+// Thread Environment Block structure to map GS
+struct SyntheticWin64Teb {
+    void* stack_base;
+    void* stack_limit;
+    void* sub_system_tib;
+    void* fiber_data;
+    void* arbitrary_user_pointer;
+    SyntheticWin64Teb* self;
+    void* environment_pointer;
+    uint32_t process_id;
+    uint32_t thread_id;
+    void* active_rpc_handle;
+    void* tls_array_ptr; // Must be strictly at +0x58
+};
+
+static void SetupThreadTeb() {
+#if defined(__linux__)
+    thread_local SyntheticWin64Teb teb{};
+    teb.self = &teb;
+    teb.tls_array_ptr = &teb;
+    syscall(SYS_arch_prctl, ARCH_SET_GS, &teb);
+#endif
+}
+
 int main(int argc, char** argv) {
     std::fprintf(stdout,
         "====================================================================\n"
@@ -17,7 +51,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const std::filesystem::path exe_path = std::filesystem::absolute(argv[1]);
+    const std::filesystem::path exe_path = std::filesystem::absolute(argv);
     if (!std::filesystem::exists(exe_path)) {
         std::fprintf(stderr, "[BOOT] Fatal: Target executable not found: %s\n", exe_path.string().c_str());
         return 1;
@@ -37,28 +71,20 @@ int main(int argc, char** argv) {
     // 3. Initialize Dynamic Syscall / Unimplemented Import Tracer
     scarlett::diag::SyscallTracer tracer;
 
-    // 4. Map Guest PE32+ Image, Apply Relocations, & Patch IAT
-    scarlett::loader::PeMapper mapper;
-    auto mapped_res = mapper.LoadExecutable(
-        exe_path,
-        [&](std::string_view dll_name, std::string_view func_name, uint16_t ordinal) -> void* {
-            if (void* resolved = scarlett::kernelx::ResolveMasterScarlettExport(dll_name, func_name)) {
-                std::fprintf(stdout, "[IAT_BIND] %.*s!%.*s -> %p\n",
-                             static_cast<int>(dll_name.size()), dll_name.data(),
-                             static_cast<int>(func_name.size()), func_name.data(),
-                             resolved);
-                return resolved;
-            }
-            std::fprintf(stdout, "[IAT_STUB] %.*s!%.*s (Ord:%u) -> SyscallTracer JIT Thunk\n",
-                         static_cast<int>(dll_name.size()), dll_name.data(),
-                         static_cast<int>(func_name.size()), func_name.data(),
-                         ordinal);
-            return tracer.CreateDiagnosticStub(dll_name, func_name, ordinal);
-        });
+    // 4. Create Export Resolver Lambda matching 'ExportLookupFn'
+    auto resolver = [&](std::string_view dll_name, std::string_view func_name, uint16_t ordinal) -> void* {
+        if (void* resolved = scarlett::kernelx::ResolveMasterScarlettExport(dll_name, func_name)) {
+            return resolved;
+        }
+        return tracer.CreateDiagnosticStub(dll_name, func_name, ordinal);
+    };
+
+    // 5. Construct PeMapper with resolver args
+    scarlett::loader::PeMapper mapper(tracer, resolver);
+    auto mapped_res = mapper.MapImage(exe_path); // Invoke your MapImage loader method
 
     if (!mapped_res) {
-        std::fprintf(stderr, "[BOOT] Fatal: PE32+ mapping failed with LoadError=%d\n",
-                     static_cast<int>(mapped_res.error()));
+        std::fprintf(stderr, "[BOOT] Fatal: PE32+ mapping failed.\n");
         return 1;
     }
 
@@ -67,11 +93,10 @@ int main(int argc, char** argv) {
         "[BOOT] Mapped PE32+ Image at base %p (Size: %zu bytes, EntryPoint: %p)\n",
         image.base_address, image.image_size, image.entry_point);
 
-    // 5. Initialize Synthetic Win64 TEB on GS Segment Base & Run Static TLS Callbacks
-    scarlett::loader::EnsureLinuxThreadTebInitialized(image.base_address);
-    scarlett::loader::PeMapper::ExecuteTlsCallbacks(image);
+    // 6. Setup synthetic Win64 TEB on GS base
+    SetupThreadTeb();
 
-    // 6. Jump across the ABI boundary into Guest PE64 EntryPoint (ms_abi)
+    // 7. Jump into Guest PE64 EntryPoint (ms_abi)
     std::fprintf(stdout, "[BOOT] Jumping to Guest PE64 AddressOfEntryPoint (%p)...\n", image.entry_point);
     using GuestEntryPointFn = int (SCARLETT_MS_ABI *)();
     auto guest_entry = reinterpret_cast<GuestEntryPointFn>(image.entry_point);

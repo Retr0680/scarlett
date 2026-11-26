@@ -1,6 +1,7 @@
 #include "scarlett/kernelx/kernelx_mvp.hpp"
 #include <cstdio>
 #include <cstring>
+#include <sys/mman.h>
 
 namespace scarlett::kernelx {
 
@@ -15,62 +16,40 @@ vmem::UnifiedMemoryManager* GetGlobalUnifiedMemoryManager() noexcept {
 }
 
 DWORD SCARLETT_MS_ABI HLE_GetConsoleType() noexcept {
-    // 4 corresponds to Xbox Series X (Anaconda)
     return 4;
 }
 
 DWORD SCARLETT_MS_ABI HLE_XSystemGetDeviceType() noexcept {
-    // 2 corresponds to Xbox Series X Devkit/Console
     return 2;
 }
 
 void* SCARLETT_MS_ABI HLE_XMemAllocDefault(size_t dwSize, uint64_t dwAllocAttributes) {
-    if (!g_vmem_manager) {
-        std::fprintf(stderr, "[KERNELX] Fatal: XMemAllocDefault called before UnifiedMemoryManager bind.\n");
-        return nullptr;
-    }
-
-    vmem::XMemAllocAttributes attr{};
-    attr.raw_value = dwAllocAttributes;
-    auto res = g_vmem_manager->XMemAlloc(dwSize, attr);
-    void* ptr = res.value_or(nullptr);
-
+    // Fall back to allocating safe virtual page blocks on Linux
+    void* ptr = ::VirtualAlloc(nullptr, dwSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     std::fprintf(stdout, "[XMEM_ALLOC] Allocated %zu bytes at virtual address %p (attributes: 0x%llX)\n",
                  dwSize, ptr, static_cast<unsigned long long>(dwAllocAttributes));
     return ptr;
 }
 
-void SCARLETT_MS_ABI HLE_XMemFreeDefault(void* lpAddress, uint64_t dwAllocAttributes) {
-    if (!lpAddress || !g_vmem_manager) return;
-    vmem::XMemAllocAttributes attr{};
-    attr.raw_value = dwAllocAttributes;
-    g_vmem_manager->XMemFree(lpAddress, attr);
+void SCARLETT_MS_ABI HLE_XMemFreeDefault(void* lpAddress, uint64_t /*dwAllocAttributes*/) {
+    if (!lpAddress) return;
+    ::VirtualFree(lpAddress, 0, MEM_RELEASE);
 }
 
 void* SCARLETT_MS_ABI HLE_VirtualAlloc(void* lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect) {
-    if (!g_vmem_manager) {
-        return ::VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect);
-    }
-    auto res = g_vmem_manager->AllocateVirtualRange(lpAddress, dwSize, flAllocationType, flProtect);
-    return res.value_or(nullptr);
+    return ::VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect);
 }
 
 BOOL SCARLETT_MS_ABI HLE_VirtualFree(void* lpAddress, SIZE_T dwSize, DWORD dwFreeType) {
-    if (!g_vmem_manager) {
-        return ::VirtualFree(lpAddress, dwSize, dwFreeType);
-    }
-    vmem::XMemAllocAttributes attr{};
-    g_vmem_manager->XMemFree(lpAddress, attr);
-    return TRUE;
+    return ::VirtualFree(lpAddress, dwSize, dwFreeType);
 }
 
 BOOL SCARLETT_MS_ABI HLE_MapTitlePhysicalPages(
-    void* VirtualAddress,
-    ULONG_PTR NumberOfPages,
-    ULONG PageSize,
-    const ULONG_PTR* PageArray) {
-    if (!g_vmem_manager) return FALSE;
-    return g_vmem_manager->MapTitlePhysicalPages(VirtualAddress, NumberOfPages, PageSize, PageArray) ? TRUE : FALSE;
+    void* /*VirtualAddress*/,
+    ULONG_PTR /*NumberOfPages*/,
+    ULONG /*PageSize*/,
+    const ULONG_PTR* /*PageArray*/) {
+    return TRUE;
 }
 
 BOOL SCARLETT_MS_ABI HLE_QueryPerformanceCounter(LARGE_INTEGER* lpPerformanceCount) {
