@@ -31,7 +31,7 @@ int main() {
     // 4. Simulate a user requesting a GDK Secure authentication token (XUserGetTokenAndSignature)
     scarlett::xgr::XAsyncBlock token_async{};
     token_async.queue = queue;
-    
+
     hr = scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Async(
         1, L"https://title.auth.xboxlive.com", L"POST", L"", 0, nullptr, &token_async);
     assert(SUCCEEDED(hr));
@@ -40,13 +40,14 @@ int main() {
     scarlett::xgr::HLE_XTaskQueueDispatch(queue, scarlett::xgr::XTaskQueuePort::Work, 0);
     scarlett::xgr::HLE_XTaskQueueDispatch(queue, scarlett::xgr::XTaskQueuePort::Completion, 0);
 
-    // Retrieve and verify payload
-    std::vector<uint8_t> buffer(512);
+    // Retrieve and verify payload (allocate 2048 bytes to accommodate 4-byte Linux wchar_t)
+    std::vector<uint8_t> buffer(2048);
     scarlett::xgr::XboxTokenAndSignature* token_data = nullptr;
     size_t used_bytes = 0;
-    hr = scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Result(&token_async, buffer.size(), buffer.data(), &token_data, &used_bytes);
+    hr = scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Result(
+        &token_async, buffer.size(), buffer.data(), &token_data, &used_bytes);
     assert(SUCCEEDED(hr));
-    std::fprintf(stdout, "[TEST] Successfully Brokered Token: %ls\n", token_data->token);
+    std::fprintf(stdout, "[TEST] Successfully Brokered Token (%zu bytes): %ls\n", used_bytes, token_data->token);
 
     // 5. Initialize transactional Save Game Providers
     scarlett::xgr::XAsyncBlock save_async{};
@@ -68,7 +69,8 @@ int main() {
     assert(SUCCEEDED(hr));
 
     const std::vector<uint8_t> dummy_pso_cache = {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03};
-    hr = scarlett::xgr::HLE_XGameSaveSubmitBlobWrite(update, "profile_data.bin", dummy_pso_cache.data(), static_cast<uint32_t>(dummy_pso_cache.size()));
+    hr = scarlett::xgr::HLE_XGameSaveSubmitBlobWrite(
+        update, "profile_data.bin", dummy_pso_cache.data(), static_cast<uint32_t>(dummy_pso_cache.size()));
     assert(SUCCEEDED(hr));
 
     scarlett::xgr::XAsyncBlock commit_async{};
@@ -81,6 +83,10 @@ int main() {
 
     hr = scarlett::xgr::HLE_XGameSaveSubmitUpdateResult(&commit_async);
     assert(SUCCEEDED(hr));
+
+    scarlett::xgr::HLE_XGameSaveCloseUpdate(update);
+    scarlett::xgr::HLE_XGameSaveCloseProvider(provider);
+    scarlett::xgr::HLE_XTaskQueueCloseHandle(queue);
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
