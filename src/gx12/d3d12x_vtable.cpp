@@ -31,6 +31,9 @@ static ULONG SCARLETT_MS_ABI Dev_Release(XboxDeviceImpl* impl) {
     if (!impl) return 0;
     const ULONG rem = impl->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
+        delete impl->desc_mat;
+        delete impl->display_eng;
+        delete impl->gx12_ctx;
         delete impl;
     }
     return rem;
@@ -136,7 +139,7 @@ static const ID3D12DeviceXboxVtbl kDeviceVtbl = {
 
 HRESULT SCARLETT_MS_ABI HLE_D3D12XboxCreateDevice(
     IUnknown* /*pAdapter*/,
-    const void* /*pCreateParams*/,
+    const D3D12XBOX_CREATE_DEVICE_PARAMETERS* /*pCreateParams*/,
     REFIID /*riid*/,
     void** ppDevice) {
 

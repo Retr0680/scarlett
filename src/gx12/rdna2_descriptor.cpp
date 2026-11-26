@@ -6,7 +6,6 @@ namespace scarlett::gx12 {
 
 static constexpr uint32_t kScarlettDescriptorMagic = 0x5343524CU; // 'SCRL'
 
-// Fast 64-bit FNV-1a hash of the first 32 bytes (SQ_IMG_RSRC_WORD0..7) for deduplicating bindless heap slots
 static uint64_t HashRdna2HwWords(const void* data_32b) noexcept {
     const auto* bytes = static_cast<const uint8_t*>(data_32b);
     uint64_t hash = 14695981039346656037ULL;
@@ -117,12 +116,12 @@ void Rdna2DescriptorMaterializer::TranslateDxgiToRdna2Format(
 
 static uint32_t MapSingleRdna2ChannelToD3D12(uint32_t sel_3b, uint32_t default_comp) noexcept {
     switch (static_cast<Rdna2ChannelSwizzle>(sel_3b & 0x7U)) {
-        case Rdna2ChannelSwizzle::R:    return 0; // D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0
-        case Rdna2ChannelSwizzle::G:    return 1; // D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1
-        case Rdna2ChannelSwizzle::B:    return 2; // D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2
-        case Rdna2ChannelSwizzle::A:    return 3; // D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3
-        case Rdna2ChannelSwizzle::Zero: return 4; // D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0
-        case Rdna2ChannelSwizzle::One:  return 5; // D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1
+        case Rdna2ChannelSwizzle::R:    return 0;
+        case Rdna2ChannelSwizzle::G:    return 1;
+        case Rdna2ChannelSwizzle::B:    return 2;
+        case Rdna2ChannelSwizzle::A:    return 3;
+        case Rdna2ChannelSwizzle::Zero: return 4;
+        case Rdna2ChannelSwizzle::One:  return 5;
         default:                        return default_comp;
     }
 }
@@ -132,7 +131,6 @@ uint32_t Rdna2DescriptorMaterializer::TranslateSwizzleToD3D12(uint32_t dst_sel_1
     const uint32_t sy = MapSingleRdna2ChannelToD3D12((dst_sel_12b >> 3) & 0x7U, 1);
     const uint32_t sz = MapSingleRdna2ChannelToD3D12((dst_sel_12b >> 6) & 0x7U, 2);
     const uint32_t sw = MapSingleRdna2ChannelToD3D12((dst_sel_12b >> 9) & 0x7U, 3);
-    // D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(sx, sy, sz, sw) | AlwaysSetBitAvoidingZerofault (1 << 12)
     return (sx & 0x7U) | ((sy & 0x7U) << 3) | ((sz & 0x7U) << 6) | ((sw & 0x7U) << 9) | (1U << 12);
 }
 
@@ -146,7 +144,6 @@ DecodedRdna2Descriptor Rdna2DescriptorMaterializer::DecodeRawDescriptor(
     const uint8_t rsrc_type = static_cast<uint8_t>((words[3] >> 28) & 0xFU);
     out.resource_type = static_cast<Rdna2ResourceType>(rsrc_type);
 
-    // 1. Check if WORD3[31:28] indicates a Buffer (V# / SQ_BUF_RSRC_WORD0..3)
     if (rsrc_type == static_cast<uint8_t>(Rdna2ResourceType::Buffer)) {
         out.is_buffer    = true;
         out.base_gpu_va  = static_cast<uint64_t>(words[0]) |
@@ -160,8 +157,6 @@ DecodedRdna2Descriptor Rdna2DescriptorMaterializer::DecodeRawDescriptor(
         return out;
     }
 
-    // 2. Otherwise decode as 64-byte Image Descriptor (T# / SQ_IMG_RSRC_WORD0..7)
-    //    Base address is 256-byte aligned: bits [39:8] in WORD0, bits [47:40] in WORD1[7:0]
     const uint64_t addr_256b = static_cast<uint64_t>(words[0]) |
                                (static_cast<uint64_t>(words[1] & 0xFFU) << 32);
     out.is_buffer   = false;
@@ -171,8 +166,6 @@ DecodedRdna2Descriptor Rdna2DescriptorMaterializer::DecodeRawDescriptor(
     out.num_format  = static_cast<Rdna2ImgNumFormat>((words[1] >> 26) & 0x0FU);
     out.dxgi_format = TranslateFormatToDxgi(out.data_format, out.num_format);
 
-    // Width-1 is 14 bits in WORD2[13:0] (or split across WORD1[31:30] + WORD2[11:0] on GFX10;
-    // we support standard 14-bit Width-1 in WORD2[13:0] and Height-1 in WORD2[27:14])
     out.width  = (words[2] & 0x3FFFU) + 1U;
     out.height = ((words[2] >> 14) & 0x3FFFU) + 1U;
 
@@ -209,9 +202,8 @@ uint32_t Rdna2DescriptorMaterializer::MaterializeSrvInGuestMemory(
     const uint32_t base_mip   = srv_desc ? srv_desc->Texture2D.MostDetailedMip : 0U;
     const uint32_t last_mip   = base_mip + mip_levels - 1U;
 
-    // Default identity swizzle (R=4, G=5, B=6, A=7) -> (4 | (5<<3) | (6<<6) | (7<<9)) = 0xE84
     const uint32_t dst_sel_identity = 4U | (5U << 3) | (6U << 6) | (7U << 9);
-    const uint32_t swizzle_mode     = 25U; // ADDR_SW_64KB_S_X (standard RDNA2 64KB tiled texture)
+    const uint32_t swizzle_mode     = 25U; // ADDR_SW_64KB_S_X
     const uint32_t rsrc_type        = static_cast<uint32_t>(Rdna2ResourceType::Tex2D);
 
     img->word0_base_256b_lo   = static_cast<uint32_t>(base_256b & 0xFFFFFFFFULL);
@@ -224,7 +216,7 @@ uint32_t Rdna2DescriptorMaterializer::MaterializeSrvInGuestMemory(
                                 ((last_mip & 0xFU) << 16) |
                                 ((swizzle_mode & 0x1FU) << 20) |
                                 ((rsrc_type & 0xFU) << 28);
-    img->word4_depth_pitch    = 0; // Depth-1 = 0 -> Depth = 1
+    img->word4_depth_pitch    = 0;
 
     return MaterializeRawConsoleDescriptorInPlace(guest_descriptor_dest_64b);
 }
@@ -236,7 +228,6 @@ uint32_t Rdna2DescriptorMaterializer::MaterializeRawConsoleDescriptorInPlace(
 
     auto* raw_img = static_cast<Rdna2ImageDescriptor64*>(guest_descriptor_64b);
 
-    // Fast path: if already stamped with 'SCRL' magic and non-zero bindless index, return it
     if (raw_img->scarlett_magic == kScarlettDescriptorMagic && raw_img->host_bindless_index != 0) {
         return raw_img->host_bindless_index;
     }
@@ -250,14 +241,13 @@ uint32_t Rdna2DescriptorMaterializer::MaterializeRawConsoleDescriptorInPlace(
         if (auto it = descriptor_hash_cache_.find(hw_hash); it != descriptor_hash_cache_.end()) {
             bindless_idx = it->second;
         } else {
-            bindless_idx = gx12_ctx_ ? gx12_ctx_->AllocateBindlessSrvSlot(nullptr)
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu_handle{};
+            bindless_idx = gx12_ctx_ ? gx12_ctx_->AllocateBindlessSrvSlot(&cpu_handle)
                                      : static_cast<uint32_t>(descriptor_hash_cache_.size() + 1);
-
             descriptor_hash_cache_.emplace(hw_hash, bindless_idx);
         }
     }
 
-    // Stamp the 64-byte guest memory block at +0x20 ('SCRL') and +0x24 (Bindless Index)
     raw_img->scarlett_magic      = kScarlettDescriptorMagic;
     raw_img->host_bindless_index = bindless_idx;
     raw_img->decoded_gpu_va      = decoded.base_gpu_va;
