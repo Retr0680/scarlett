@@ -3,6 +3,7 @@
 #include "scarlett/xstorage/virtual_volume_router.hpp"
 #include "scarlett/diag/thunk_tracer.hpp"
 #include "scarlett/kernelx/kernelx_mvp.hpp"
+#include <cstddef>
 #include <cstdio>
 #include <filesystem>
 
@@ -15,19 +16,30 @@
     #endif
 #endif
 
+// Exact Windows 64-bit TEB / NT_TIB64 binary layout
 struct SyntheticWin64Teb {
-    void* stack_base;
-    void* stack_limit;
-    void* sub_system_tib;
-    void* fiber_data;
-    void* arbitrary_user_pointer;
-    SyntheticWin64Teb* self;              // Offset +0x30
-    void* environment_pointer;
-    uint32_t process_id;
-    uint32_t thread_id;
-    void* active_rpc_handle;
-    void* tls_array_ptr;                 // Offset +0x58
+    void*               exception_list;         // +0x00
+    void*               stack_base;             // +0x08
+    void*               stack_limit;            // +0x10
+    void*               sub_system_tib;         // +0x18
+    void*               fiber_data;             // +0x20
+    void*               arbitrary_user_pointer; // +0x28
+    SyntheticWin64Teb*  self;                   // +0x30 (NT_TIB.Self)
+    void*               environment_pointer;    // +0x38
+    uint64_t            process_id;             // +0x40 (CLIENT_ID.UniqueProcess - 64-bit HANDLE)
+    uint64_t            thread_id;              // +0x48 (CLIENT_ID.UniqueThread  - 64-bit HANDLE)
+    void*               active_rpc_handle;      // +0x50
+    void*               tls_array_ptr;          // +0x58 (TEB.ThreadLocalStoragePointer)
+    void*               peb_ptr;                // +0x60 (TEB.ProcessEnvironmentBlock)
+    uint32_t            last_error_value;       // +0x68 (TEB.LastErrorValue)
+    uint32_t            pad0;                   // +0x6C
+    void*               tls_slots[64];          // +0x70 (Static TLS array backing)
 };
+
+static_assert(offsetof(SyntheticWin64Teb, self) == 0x30,
+              "Win64 TEB Self pointer must be strictly at GS:[0x30]");
+static_assert(offsetof(SyntheticWin64Teb, tls_array_ptr) == 0x58,
+              "Win64 TEB ThreadLocalStoragePointer must be strictly at GS:[0x58]");
 
 int main(int argc, char** argv) {
     std::fprintf(stdout,
@@ -60,7 +72,7 @@ int main(int argc, char** argv) {
     // 3. Initialize Dynamic Syscall / Unimplemented Import Tracer
     scarlett::diag::SyscallTracer tracer;
 
-    // 4. Create Export Resolver Lambda matching 'ExportLookupFn' (expects exactly 2 arguments)
+    // 4. Create Export Resolver Lambda matching 'ExportLookupFn'
     auto resolver = [&](std::string_view dll_name, std::string_view func_name) -> void* {
         if (void* resolved = scarlett::kernelx::ResolveMasterScarlettExport(dll_name, func_name)) {
             return resolved;
@@ -80,17 +92,19 @@ int main(int argc, char** argv) {
     const auto& image = *mapped_res;
     std::fprintf(stdout, "[BOOT] Mapped PE32+ Image successfully. EntryPoint: %p\n", image.entry_point);
 
-    // 6. Allocate thread-local Synthetic Win64 TEB block
+    // 6. Allocate thread-local Synthetic Win64 TEB block with verified +0x30 and +0x58 offsets
     thread_local SyntheticWin64Teb teb{};
     teb.self          = &teb;
-    teb.tls_array_ptr = &teb;
+    teb.process_id    = 0x1000;
+    teb.thread_id     = GetCurrentThreadId();
+    teb.tls_array_ptr = teb.tls_slots;
+    teb.tls_slots[0]  = &teb;
 
-    // 7. Bind GS register base and jump immediately with NO intermediate printf/library calls!
+    // 7. Bind GS register base and jump into Guest PE64 EntryPoint (ms_abi)
     std::fprintf(stdout, "[BOOT] Binding GS register and jumping to Guest PE64 AddressOfEntryPoint...\n\n");
     std::fflush(stdout);
 
 #if defined(__linux__)
-    // Explicit system call setting the hardware GS base register
     syscall(SYS_arch_prctl, ARCH_SET_GS, &teb);
 #endif
 
@@ -98,7 +112,7 @@ int main(int argc, char** argv) {
     auto guest_entry = reinterpret_cast<GuestEntryPointFn>(image.entry_point);
 
     const int guest_exit_code = guest_entry();
-    
+
     std::fprintf(stdout, "\n[BOOT] Guest PE64 returned cleanly with exit code: %d\n", guest_exit_code);
     return guest_exit_code;
 }
