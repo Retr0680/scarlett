@@ -2,7 +2,7 @@
 #include <string_view>
 #include <cctype>
 
-// Clean Forward Declarations of HLE Methods
+// Clean Flat Forward Declarations of HLE Methods (Decoupled from Class-Header constraints)
 namespace scarlett::kernelx {
     void* SCARLETT_MS_ABI HLE_GetConsoleType() noexcept;
     void* SCARLETT_MS_ABI HLE_XSystemGetDeviceType() noexcept;
@@ -46,6 +46,7 @@ namespace scarlett::kernelx {
     HRESULT   SCARLETT_MS_ABI HLE_XSpatialAudioCreateClient(REFIID, void**);
 }
 
+// Flat bindings to VirtualVolumeRouter hooks
 namespace scarlett::xstorage {
     HANDLE SCARLETT_MS_ABI HLE_CreateFileW(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
     HANDLE SCARLETT_MS_ABI HLE_CreateFile2(LPCWSTR, DWORD, DWORD, DWORD, LPCREATEFILE2_EXTENDED_PARAMETERS);
@@ -130,15 +131,17 @@ static const ExportEntry kMasterExports[] = {
     {"kernelx.dll", "JobTitleMemoryStatus",             reinterpret_cast<void*>(&HLE_JobTitleMemoryStatus)},
     {"kernelx.dll", "RegisterAppStateChangeNotification",   reinterpret_cast<void*>(&HLE_RegisterAppStateChangeNotification)},
     {"kernelx.dll", "UnregisterAppStateChangeNotification", reinterpret_cast<void*>(&HLE_UnregisterAppStateChangeNotification)},
-    {"kernelx.dll", "CreateFileW",                      reinterpret_cast<void*>(&xstorage::VirtualVolumeRouter::HLE_CreateFileW)},
-    {"kernelx.dll", "CreateFile2",                      reinterpret_cast<void*>(&xstorage::VirtualVolumeRouter::HLE_CreateFile2)},
-    {"kernelx.dll", "GetFileAttributesExW",             reinterpret_cast<void*>(&xstorage::VirtualVolumeRouter::HLE_GetFileAttributesExW)},
-    {"kernelx.dll", "GetFileAttributesW",               reinterpret_cast<void*>(&xstorage::VirtualVolumeRouter::HLE_GetFileAttributesW)},
+    
+    // Bind flat resolved functions from scarlett::xstorage directly (eliminates VirtualVolumeRouter compilation checks here)
+    {"kernelx.dll", "CreateFileW",                      reinterpret_cast<void*>(&scarlett::xstorage::HLE_CreateFileW)},
+    {"kernelx.dll", "CreateFile2",                      reinterpret_cast<void*>(&scarlett::xstorage::HLE_CreateFile2)},
+    {"kernelx.dll", "GetFileAttributesExW",             reinterpret_cast<void*>(&scarlett::xstorage::HLE_GetFileAttributesExW)},
+    {"kernelx.dll", "GetFileAttributesW",               reinterpret_cast<void*>(&scarlett::xstorage::HLE_GetFileAttributesW)},
     {"kernelx.dll", "WriteFile",                        reinterpret_cast<void*>(&::WriteFile)},
     {"kernelx.dll", "ReadFile",                         reinterpret_cast<void*>(&::ReadFile)},
     {"kernelx.dll", "CloseHandle",                      reinterpret_cast<void*>(&::CloseHandle)},
 
-    // --- xgameruntime.dll (XTaskQueue, XAsync, XUser, XStore, XGameSave) ---
+    // --- xgameruntime.dll ---
     {"xgameruntime.dll", "XTaskQueueCreate",                         reinterpret_cast<void*>(&xgr::HLE_XTaskQueueCreate)},
     {"xgameruntime.dll", "XTaskQueueCloseHandle",                    reinterpret_cast<void*>(&xgr::HLE_XTaskQueueCloseHandle)},
     {"xgameruntime.dll", "XTaskQueueSubmitCallback",                 reinterpret_cast<void*>(&xgr::HLE_XTaskQueueSubmitCallback)},

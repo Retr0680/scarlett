@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
     }
 
     // Fix: extract argv (the game executable argument) instead of the argv array itself
-    const std::filesystem::path exe_path = std::filesystem::absolute(argv);
+    const std::filesystem::path exe_path = std::filesystem::absolute(argv[1]);
     if (!std::filesystem::exists(exe_path)) {
         std::fprintf(stderr, "[BOOT] Fatal: Target executable not found: %s\n", exe_path.string().c_str());
         return 1;
