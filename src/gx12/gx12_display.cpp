@@ -34,14 +34,14 @@ HRESULT ScarlettDisplayEngine::Initialize(
     QueryPerformanceFrequency(&qpc_freq_);
     QueryPerformanceCounter(&last_frame_qpc_);
 
-    // 1. Create Host Window
+    // 1. Create Host Window (using 2-byte UTF-16 u"..." literals)
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(WNDCLASSEXW);
     wc.style         = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc   = &ScarlettHostWndProc;
     wc.hInstance     = GetModuleHandleW(nullptr);
     wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"ScarlettHleViewportClass";
+    wc.lpszClassName = u"ScarlettHleViewportClass";
     RegisterClassExW(&wc);
 
     RECT wr{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
@@ -50,7 +50,7 @@ HRESULT ScarlettDisplayEngine::Initialize(
     hwnd_ = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"ScarlettHLE - Xbox Series X (Anaconda) Compatibility Runtime",
+        u"ScarlettHLE - Xbox Series X (Anaconda) Compatibility Runtime",
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,

@@ -56,9 +56,6 @@ if(NOT MSVC)
     )
 endif()
 
-# -----------------------------------------------------------------------------
-# Consolidated scarlett_runtime Static Library (No circular link dependency)
-# -----------------------------------------------------------------------------
 add_library(scarlett_runtime STATIC
     src/loader/pe_mapper.cpp
     src/vmem/unified_memory_linux.cpp
@@ -101,9 +98,6 @@ target_include_directories(scarlett_runtime PUBLIC
 )
 target_link_libraries(scarlett_runtime PUBLIC pthread dl)
 
-# -----------------------------------------------------------------------------
-# Executables
-# -----------------------------------------------------------------------------
 add_executable(scarlett_boot
     src/boot/launcher.cpp
 )
@@ -113,3 +107,53 @@ add_executable(test_master_boot
     tests/test_master_boot.cpp
 )
 target_link_libraries(test_master_boot PRIVATE scarlett_runtime)
+
+# -----------------------------------------------------------------------------
+# Cross-Compile Genuine Guest PE64 Executable (guest_pe_smoke.exe) via Clang/LLD
+# -----------------------------------------------------------------------------
+find_program(CLANGXX_BIN clang++)
+find_program(LLVM_DLLTOOL_BIN llvm-dlltool)
+
+if(CLANGXX_BIN AND LLVM_DLLTOOL_BIN)
+    set(PE_DEF_DIR "${CMAKE_BINARY_DIR}/pe_defs")
+    file(MAKE_DIRECTORY "${PE_DEF_DIR}")
+
+    file(WRITE "${PE_DEF_DIR}/kernelx.def"
+        "LIBRARY kernelx.dll\n"
+        "EXPORTS\n"
+        "    OutputDebugStringA\n"
+        "    GetConsoleType\n"
+        "    XMemAllocDefault\n"
+        "    CreateFileW\n"
+        "    WriteFile\n"
+        "    CloseHandle\n"
+        "    XSystemGetTelemetryId\n"
+    )
+
+    file(WRITE "${PE_DEF_DIR}/xgameruntime.def"
+        "LIBRARY xgameruntime.dll\n"
+        "EXPORTS\n"
+        "    XTaskQueueCreate\n"
+        "    XTaskQueueDispatch\n"
+        "    XUserGetTokenAndSignatureUtf16Async\n"
+    )
+
+    add_custom_command(
+        OUTPUT "${CMAKE_BINARY_DIR}/guest_pe_smoke.exe"
+        COMMAND "${LLVM_DLLTOOL_BIN}" -m i386:x86-64 -d "${PE_DEF_DIR}/kernelx.def" -l "${PE_DEF_DIR}/kernelx.lib"
+        COMMAND "${LLVM_DLLTOOL_BIN}" -m i386:x86-64 -d "${PE_DEF_DIR}/xgameruntime.def" -l "${PE_DEF_DIR}/xgameruntime.lib"
+        COMMAND "${CLANGXX_BIN}"
+            --target=x86_64-pc-windows-msvc
+            -fuse-ld=lld
+            -std=c++23 -O2 -fno-exceptions -fno-rtti -nostdlib -mno-stack-arg-probe
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_pe_smoke.cpp"
+            "${PE_DEF_DIR}/kernelx.lib"
+            "${PE_DEF_DIR}/xgameruntime.lib"
+            -Wl,/entry:GuestMain,/subsystem:console,/base:0x140000000,/dynamicbase
+            -o "${CMAKE_BINARY_DIR}/guest_pe_smoke.exe"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_pe_smoke.cpp"
+        COMMENT "Cross-compiling Xbox Series X|S PE64 Guest Smoke Binary (guest_pe_smoke.exe)"
+    )
+
+    add_custom_target(guest_pe_smoke ALL DEPENDS "${CMAKE_BINARY_DIR}/guest_pe_smoke.exe")
+endif()

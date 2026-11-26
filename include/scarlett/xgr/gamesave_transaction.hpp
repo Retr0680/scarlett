@@ -3,8 +3,6 @@
 #include "scarlett/xgr/gamesave.hpp"
 #include <string>
 #include <vector>
-#include <mutex>
-#include <expected>
 
 namespace scarlett::xgr {
 
@@ -16,8 +14,8 @@ struct XboxGameSaveBlob {
 struct XboxGameSaveUpdateObject {
     uint32_t                      magic = 0x53555044; // 'SUPD'
     std::atomic<uint32_t>         ref_count{1};
-    std::wstring                  container_name;
-    std::wstring                  save_root_path;
+    std::u16string                container_name;
+    std::u16string                save_root_path;
     std::vector<XboxGameSaveBlob> staged_writes;
     std::vector<std::string>      staged_deletes;
 };
@@ -26,8 +24,8 @@ using XboxGameSaveUpdateHandle = XboxGameSaveUpdateObject*;
 struct XboxGameSaveContainerContext {
     uint32_t              magic = 0x53434F4E; // 'SCON'
     std::atomic<uint32_t> ref_count{1};
-    std::wstring          container_name;
-    std::wstring          save_root_path;
+    std::u16string        container_name;
+    std::u16string        save_root_path;
 };
 using XboxGameSaveContainerHandle = XboxGameSaveContainerContext*;
 

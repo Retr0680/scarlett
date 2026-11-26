@@ -1,58 +1,82 @@
-#include "scarlett/vmem/unified_memory.hpp"
-#include "scarlett/diag/thunk_tracer.hpp"
 #include "scarlett/loader/pe_mapper.hpp"
+#include "scarlett/vmem/unified_memory.hpp"
 #include "scarlett/xstorage/virtual_volume_router.hpp"
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "scarlett/diag/thunk_tracer.hpp"
+#include "scarlett/kernelx/kernelx_mvp.hpp"
 #include <cstdio>
-
-namespace scarlett::kernelx {
-    void SetMemoryManager(vmem::UnifiedMemoryManager* vmem);
-    void* ResolveMasterScarlettExport(std::string_view dll_name, std::string_view func_name);
-}
-
-// Global exception filter registered in Phase 8
-namespace scarlett::diag {
-    LONG WINAPI ProcessGuestCrashDump(PEXCEPTION_POINTERS ep) noexcept;
-}
+#include <filesystem>
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
-        std::fprintf(stderr, "Usage: scarlett_boot <path_to_gdk_mount> <path_to_title_executable>\n");
+    std::fprintf(stdout,
+        "====================================================================\n"
+        "  ScarlettHLE - Xbox Series X|S (Gen9) Compatibility Runtime (Linux)\n"
+        "====================================================================\n");
+
+    if (argc < 2) {
+        std::fprintf(stderr, "Usage: %s <path_to_xbox_gamecore_pe64.exe>\n", argv[0]);
         return 1;
     }
 
-    // 1. Register our Vectored Exception Handler to intercept faults in MEM_GRAPHICS
-    AddVectoredExceptionHandler(1, &scarlett::diag::ProcessGuestCrashDump);
+    const std::filesystem::path exe_path = std::filesystem::absolute(argv[1]);
+    if (!std::filesystem::exists(exe_path)) {
+        std::fprintf(stderr, "[BOOT] Fatal: Target executable not found: %s\n", exe_path.string().c_str());
+        return 1;
+    }
 
-    // 2. Initialize the Virtual Volume Router to redirect G:\, D:\, and T:\ drives
-    scarlett::xstorage::VirtualVolumeRouter::Initialize(argv[1]);
+    // 1. Mount Virtual Volumes (G:\, D:\, T:\) relative to the executable's directory
+    scarlett::xstorage::VirtualVolumeRouter::Initialize(exe_path.parent_path());
 
-    // 3. Initialize the 64 GB Unified Virtual Memory Arena
+    // 2. Initialize 64 GB Unified Memory Arena & Bind to KernelX Allocator
     scarlett::vmem::UnifiedMemoryManager vmem;
-    if (!vmem.Initialize()) {
-        std::fprintf(stderr, "[BOOT] Failed to allocate the contiguous 64 GB placeholder arena.\n");
+    if (auto res = vmem.Initialize(); !res) {
+        std::fprintf(stderr, "[BOOT] Fatal: Failed to reserve 64 GB Unified Memory Arena.\n");
         return 1;
     }
-    scarlett::kernelx::SetMemoryManager(&vmem);
+    scarlett::kernelx::BindGlobalUnifiedMemoryManager(&vmem);
 
-    // 4. Resolve the PE header layouts and link our clean-room HLE DLL stubs
+    // 3. Initialize Dynamic Syscall / Unimplemented Import Tracer
     scarlett::diag::SyscallTracer tracer;
-    scarlett::loader::PeMapper mapper(tracer, &scarlett::kernelx::ResolveMasterScarlettExport);
 
-    auto mod_res = mapper.MapImage(argv[2]);
-    if (!mod_res) {
-        std::fprintf(stderr, "[BOOT] PE Mapping failed for target executable with error %u\n",
-                     static_cast<uint32_t>(mod_res.error()));
+    // 4. Map Guest PE32+ Image, Apply Relocations, & Patch IAT
+    scarlett::loader::PeImageMapper mapper;
+    auto mapped_res = mapper.MapExecutable(
+        exe_path,
+        [&](std::string_view dll_name, std::string_view func_name, uint16_t ordinal) -> void* {
+            if (void* resolved = scarlett::kernelx::ResolveMasterScarlettExport(dll_name, func_name)) {
+                std::fprintf(stdout, "[IAT_BIND] %.*s!%.*s -> %p\n",
+                             static_cast<int>(dll_name.size()), dll_name.data(),
+                             static_cast<int>(func_name.size()), func_name.data(),
+                             resolved);
+                return resolved;
+            }
+            std::fprintf(stdout, "[IAT_STUB] %.*s!%.*s (Ord:%u) -> SyscallTracer JIT Thunk\n",
+                         static_cast<int>(dll_name.size()), dll_name.data(),
+                         static_cast<int>(func_name.size()), func_name.data(),
+                         ordinal);
+            return tracer.CreateDiagnosticStub(dll_name, func_name, ordinal);
+        });
+
+    if (!mapped_res) {
+        std::fprintf(stderr, "[BOOT] Fatal: PE32+ mapping failed with LoadError=%d\n",
+                     static_cast<int>(mapped_res.error()));
         return 1;
     }
 
-    std::fprintf(stdout, "[BOOT] Native mapping successfully finalized for '%s'.\n"
-                         "       Jumping to entry point at 0x%p. Entering Game Core Main Loop...\n\n",
-                 argv[2], mod_res->entry_point);
+    const auto& image = *mapped_res;
+    std::fprintf(stdout,
+        "[BOOT] Mapped PE32+ Image at base %p (Size: %zu bytes, EntryPoint: %p)\n",
+        image.base_address, image.image_size, image.entry_point);
 
-    // 5. Transfer execution control natively over to the guest Game Core entry point
-    using EntryPointFn = int(__stdcall*)();
-    auto entry = reinterpret_cast<EntryPointFn>(mod_res->entry_point);
-    return entry();
+    // 5. Initialize Synthetic Win64 TEB on GS Segment Base & Run Static TLS Callbacks
+    scarlett::loader::PeImageMapper::EnsureLinuxThreadTebInitialized(image.base_address);
+    mapper.ExecuteTlsCallbacks(image);
+
+    // 6. Jump across the ABI boundary into Guest PE64 EntryPoint (ms_abi)
+    std::fprintf(stdout, "[BOOT] Jumping to Guest PE64 AddressOfEntryPoint (%p)...\n", image.entry_point);
+    using GuestEntryPointFn = int (SCARLETT_MS_ABI *)();
+    auto guest_entry = reinterpret_cast<GuestEntryPointFn>(image.entry_point);
+
+    const int guest_exit_code = guest_entry();
+    std::fprintf(stdout, "[BOOT] Guest PE64 returned cleanly with exit code: %d\n", guest_exit_code);
+    return guest_exit_code;
 }

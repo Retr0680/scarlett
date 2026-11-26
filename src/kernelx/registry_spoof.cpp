@@ -1,6 +1,4 @@
 #include "scarlett/kernelx/registry_spoof.hpp"
-#include <cwchar>
-#include <cstring>
 
 namespace scarlett::kernelx {
 
@@ -13,7 +11,7 @@ LSTATUS SCARLETT_MS_ABI HLE_RegOpenKeyExW(
     REGSAM /*samDesired*/,
     PHKEY phkResult) noexcept {
 
-    if (lpSubKey && std::wcsstr(lpSubKey, L"Software\\Microsoft\\GameCore") != nullptr) {
+    if (lpSubKey && utf::FindSubstr16(lpSubKey, u"Software\\Microsoft\\GameCore") != nullptr) {
         if (phkResult) {
             *phkResult = kFakeGameCoreHkey;
             return ERROR_SUCCESS;
@@ -32,7 +30,7 @@ LSTATUS SCARLETT_MS_ABI HLE_RegQueryValueExW(
     LPDWORD lpcbData) noexcept {
 
     if (hKey == kFakeGameCoreHkey && lpValueName) {
-        if (std::wcscmp(lpValueName, L"ConsoleOSVersionMajor") == 0) {
+        if (utf::Cmp16(lpValueName, u"ConsoleOSVersionMajor") == 0) {
             if (lpType) *lpType = REG_DWORD;
             if (lpData && lpcbData && *lpcbData >= sizeof(DWORD)) {
                 *reinterpret_cast<DWORD*>(lpData) = 10;
@@ -43,7 +41,7 @@ LSTATUS SCARLETT_MS_ABI HLE_RegQueryValueExW(
                 *lpcbData = sizeof(DWORD);
                 return ERROR_SUCCESS;
             }
-        } else if (std::wcscmp(lpValueName, L"ConsoleHardwareRevision") == 0) {
+        } else if (utf::Cmp16(lpValueName, u"ConsoleHardwareRevision") == 0) {
             if (lpType) *lpType = REG_DWORD;
             if (lpData && lpcbData && *lpcbData >= sizeof(DWORD)) {
                 *reinterpret_cast<DWORD*>(lpData) = 0x00000007;

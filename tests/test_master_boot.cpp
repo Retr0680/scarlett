@@ -28,26 +28,27 @@ int main() {
         &queue);
     assert(SUCCEEDED(hr));
 
-    // 4. Simulate a user requesting a GDK Secure authentication token (XUserGetTokenAndSignature)
+    // 4. Simulate a user requesting a GDK Secure authentication token (2-byte UTF-16 u"...")
     scarlett::xgr::XAsyncBlock token_async{};
     token_async.queue = queue;
 
     hr = scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Async(
-        1, L"https://title.auth.xboxlive.com", L"POST", L"", 0, nullptr, &token_async);
+        1, u"https://title.auth.xboxlive.com", u"POST", u"", 0, nullptr, &token_async);
     assert(SUCCEEDED(hr));
 
     // Dispatch the task work queue to resolve the async callback
     scarlett::xgr::HLE_XTaskQueueDispatch(queue, scarlett::xgr::XTaskQueuePort::Work, 0);
     scarlett::xgr::HLE_XTaskQueueDispatch(queue, scarlett::xgr::XTaskQueuePort::Completion, 0);
 
-    // Retrieve and verify payload (allocate 2048 bytes to accommodate 4-byte Linux wchar_t)
-    std::vector<uint8_t> buffer(2048);
+    // Retrieve and verify payload (now 340 bytes with true 2-byte char16_t!)
+    std::vector<uint8_t> buffer(512);
     scarlett::xgr::XboxTokenAndSignature* token_data = nullptr;
     size_t used_bytes = 0;
     hr = scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Result(
         &token_async, buffer.size(), buffer.data(), &token_data, &used_bytes);
     assert(SUCCEEDED(hr));
-    std::fprintf(stdout, "[TEST] Successfully Brokered Token (%zu bytes): %ls\n", used_bytes, token_data->token);
+    std::fprintf(stdout, "[TEST] Successfully Brokered Token (%zu bytes): %s\n",
+                 used_bytes, scarlett::utf::ToUtf8(token_data->token).c_str());
 
     // 5. Initialize transactional Save Game Providers
     scarlett::xgr::XAsyncBlock save_async{};
