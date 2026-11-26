@@ -9,13 +9,12 @@ namespace scarlett::gx12 {
 // 1. Monolithic ID3D12DeviceXbox COM Intercept Implementations
 // -----------------------------------------------------------------------------
 
-static HRESULT SCARLETT_MS_ABI Dev_QueryInterface(void* pThis, REFIID riid, void** ppvObject) {
+static HRESULT SCARLETT_MS_ABI Dev_QueryInterface(XboxDeviceImpl* impl, REFIID riid, void** ppvObject) {
     if (!ppvObject) return E_POINTER;
-    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
+    if (!impl) return E_INVALIDARG;
+
     if (riid == IID_IUnknown) {
         *ppvObject = impl;
-        // Since XboxDeviceImpl COM methods are handled at the class boundary,
-        // we increment its reference count directly:
         impl->ref_count.fetch_add(1, std::memory_order_relaxed);
         return S_OK;
     }
@@ -23,13 +22,13 @@ static HRESULT SCARLETT_MS_ABI Dev_QueryInterface(void* pThis, REFIID riid, void
     return E_NOINTERFACE;
 }
 
-static ULONG SCARLETT_MS_ABI Dev_AddRef(void* pThis) {
-    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
+static ULONG SCARLETT_MS_ABI Dev_AddRef(XboxDeviceImpl* impl) {
+    if (!impl) return 0;
     return impl->ref_count.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-static ULONG SCARLETT_MS_ABI Dev_Release(void* pThis) {
-    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
+static ULONG SCARLETT_MS_ABI Dev_Release(XboxDeviceImpl* impl) {
+    if (!impl) return 0;
     const ULONG rem = impl->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
         delete impl;
@@ -38,12 +37,11 @@ static ULONG SCARLETT_MS_ABI Dev_Release(void* pThis) {
 }
 
 static void SCARLETT_MS_ABI Dev_CreateShaderResourceView(
-    void* pThis,
+    XboxDeviceImpl* impl,
     ID3D12Resource* pResource,
     const D3D12_SHADER_RESOURCE_VIEW_DESC* pDesc,
     D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
 
-    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
     if (!impl || !impl->desc_mat || DestDescriptor.ptr == 0) return;
 
     void* guest_slot = reinterpret_cast<void*>(DestDescriptor.ptr);
@@ -55,15 +53,14 @@ static void SCARLETT_MS_ABI Dev_CreateShaderResourceView(
 }
 
 static HRESULT SCARLETT_MS_ABI Dev_CreatePlacementResourceX(
-    void* pThis,
-    const void* pAllocationInfo,
+    XboxDeviceImpl* impl,
+    void* pAllocationInfo,
     const D3D12_RESOURCE_DESC* pDesc,
     D3D12_RESOURCE_STATES /*InitialState*/,
     const D3D12_CLEAR_VALUE* /*pOptimizedClearValue*/,
     REFIID /*riid*/,
     void** ppvResource) {
 
-    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
     if (!impl || !ppvResource || !pDesc) return E_INVALIDARG;
 
     const uint64_t* pGpuAddressField = static_cast<const uint64_t*>(pAllocationInfo);
@@ -75,19 +72,17 @@ static HRESULT SCARLETT_MS_ABI Dev_CreatePlacementResourceX(
         static_cast<unsigned int>(pDesc->Format),
         static_cast<unsigned long long>(gpu_va));
 
-    // Fall back to casting as standard ID3D12Resource under the Xbox vtable wrapper
     *ppvResource = reinterpret_cast<void*>(gpu_va);
     return S_OK;
 }
 
 static HRESULT SCARLETT_MS_ABI Dev_SetFrameIntervalX(
-    void* pThis,
+    XboxDeviceImpl* impl,
     ID3D12Resource* const* ppResources,
     uint32_t NumResources,
     uint32_t FrameIntervalMicroSeconds,
     uint32_t Flags) {
 
-    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
     if (!impl || !impl->display_eng) return E_FAIL;
 
     return impl->display_eng->SetFrameIntervalX(
@@ -95,13 +90,12 @@ static HRESULT SCARLETT_MS_ABI Dev_SetFrameIntervalX(
 }
 
 static HRESULT SCARLETT_MS_ABI Dev_ScheduleFrameEventX(
-    void* pThis,
+    XboxDeviceImpl* impl,
     uint32_t Type,
     uint64_t MicrosecondsOffset,
     HANDLE hEventToSignal,
     uint32_t Flags) {
 
-    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
     if (!impl || !impl->display_eng) return E_FAIL;
 
     return impl->display_eng->ScheduleFrameEventX(
@@ -109,14 +103,13 @@ static HRESULT SCARLETT_MS_ABI Dev_ScheduleFrameEventX(
 }
 
 static HRESULT SCARLETT_MS_ABI Dev_WaitFrameEventX(
-    void* pThis,
+    XboxDeviceImpl* impl,
     uint32_t Type,
     uint32_t TimeoutInMs,
     const void* pReserved,
     uint32_t Flags,
     D3D12XBOX_FRAME_PIPELINE_TOKEN* pFramePipelineToken) {
 
-    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
     if (!impl || !impl->display_eng) return E_FAIL;
 
     return impl->display_eng->WaitFrameEventX(
@@ -124,7 +117,7 @@ static HRESULT SCARLETT_MS_ABI Dev_WaitFrameEventX(
 }
 
 // -----------------------------------------------------------------------------
-// 3. Central XboxDeviceImpl COM VTable Construction
+// 2. Central XboxDeviceImpl COM VTable Construction
 // -----------------------------------------------------------------------------
 
 static const ID3D12DeviceXboxVtbl kDeviceVtbl = {
@@ -146,6 +139,7 @@ HRESULT SCARLETT_MS_ABI HLE_D3D12XboxCreateDevice(
     const void* /*pCreateParams*/,
     REFIID /*riid*/,
     void** ppDevice) {
+
     if (!ppDevice) return E_POINTER;
 
     auto* impl        = new XboxDeviceImpl();
