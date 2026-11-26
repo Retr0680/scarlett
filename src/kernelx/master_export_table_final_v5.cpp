@@ -73,7 +73,7 @@ static const ExportEntry kMasterExports[] = {
     {"kernelx.dll", "ReadFile",                         reinterpret_cast<void*>(&::ReadFile)},
     {"kernelx.dll", "CloseHandle",                      reinterpret_cast<void*>(&::CloseHandle)},
 
-    // --- xgameruntime.dll (XTaskQueue, XAsync, XUser, XStore, XGameSave, Networking, Lifecycle) ---
+    // --- xgameruntime.dll ---
     {"xgameruntime.dll", "XTaskQueueCreate",                         reinterpret_cast<void*>(&xgr::HLE_XTaskQueueCreate)},
     {"xgameruntime.dll", "XTaskQueueCloseHandle",                    reinterpret_cast<void*>(&xgr::HLE_XTaskQueueCloseHandle)},
     {"xgameruntime.dll", "XTaskQueueSubmitCallback",                 reinterpret_cast<void*>(&xgr::HLE_XTaskQueueSubmitCallback)},
@@ -100,7 +100,7 @@ static const ExportEntry kMasterExports[] = {
     {"xgameruntime.dll", "XNetworkingUnregisterConnectivityHintChanged", reinterpret_cast<void*>(&xgr::HLE_XNetworkingUnregisterConnectivityHintChanged)},
     {"xgameruntime.dll", "XAppCaptureRegisterIsCapturingChanged",    reinterpret_cast<void*>(&xgr::HLE_XAppCaptureRegisterIsCapturingChanged)},
 
-    // --- gameinput.dll / xaudio2_9.dll / mmdevapi.dll / dStorage_x.dll / d3d12_x.dll ---
+    // --- gameinput.dll / xaudio2_9.dll / mmdevapi.dll / dstorage_x.dll / d3d12_x.dll ---
     {"gameinput.dll",   "GameInputCreate",              reinterpret_cast<void*>(&xgr::HLE_GameInputCreate)},
     {"xaudio2_9.dll",   "XAudio2Create",                reinterpret_cast<void*>(&xgr::HLE_XAudio2Create)},
     {"mmdevapi.dll",    "ActivateSpatialAudioClient",   reinterpret_cast<void*>(&HLE_XSpatialAudioCreateClient)},

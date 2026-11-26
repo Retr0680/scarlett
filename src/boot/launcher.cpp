@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
 
     // 5. Construct PeMapper with resolver args
     scarlett::loader::PeMapper mapper(tracer, resolver);
-    auto mapped_res = mapper.MapImage(exe_path); // MapImage returns the LoadedModule info
+    auto mapped_res = mapper.MapImage(exe_path);
 
     if (!mapped_res) {
         std::fprintf(stderr, "[BOOT] Fatal: PE32+ mapping failed.\n");
@@ -88,9 +88,7 @@ int main(int argc, char** argv) {
     }
 
     const auto& image = *mapped_res;
-    // LoadedModule carries entry_point directly in your class definition
-    std::fprintf(stdout,
-        "[BOOT] Mapped PE32+ Image successfully. EntryPoint: %p\n", image.entry_point);
+    std::fprintf(stdout, "[BOOT] Mapped PE32+ Image successfully. EntryPoint: %p\n", image.entry_point);
 
     // 6. Setup synthetic Win64 TEB on GS base
     SetupThreadTeb();
