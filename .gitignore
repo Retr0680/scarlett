@@ -1,3 +1,5 @@
 build/
 build/CMakeFiles/CMakeConfigureLog.yaml
 build/CMakeCache.txt
+_title_scratch/
+_system_shared/
