@@ -11,8 +11,8 @@ vmem::UnifiedMemoryManager* GetGlobalUnifiedMemoryManager() noexcept;
 DWORD   SCARLETT_MS_ABI HLE_GetConsoleType() noexcept;
 DWORD   SCARLETT_MS_ABI HLE_XSystemGetDeviceType() noexcept;
 
-void*   SCARLETT_MS_ABI HLE_XMemAllocDefault(size_t dwSize, uint64_t dwAllocAttributes);
-void    SCARLETT_MS_ABI HLE_XMemFreeDefault(void* lpAddress);
+void    SCARLETT_MS_ABI HLE_XMemFreeDefault(void* lpAddress, uint64_t dwAllocAttributes);
+BOOL    SCARLETT_MS_ABI HLE_MapTitlePhysicalPages(void* VirtualAddress, ULONG_PTR NumberOfPages, ULONG PageSize, const ULONG_PTR* PageArray);
 
 void*   SCARLETT_MS_ABI HLE_VirtualAlloc(void* lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect);
 BOOL    SCARLETT_MS_ABI HLE_VirtualFree(void* lpAddress, SIZE_T dwSize, DWORD dwFreeType);

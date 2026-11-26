@@ -38,8 +38,8 @@ int main(int argc, char** argv) {
     scarlett::diag::SyscallTracer tracer;
 
     // 4. Map Guest PE32+ Image, Apply Relocations, & Patch IAT
-    scarlett::loader::PeImageMapper mapper;
-    auto mapped_res = mapper.MapExecutable(
+    scarlett::loader::PeMapper mapper;
+    auto mapped_res = mapper.LoadExecutable(
         exe_path,
         [&](std::string_view dll_name, std::string_view func_name, uint16_t ordinal) -> void* {
             if (void* resolved = scarlett::kernelx::ResolveMasterScarlettExport(dll_name, func_name)) {
@@ -68,8 +68,8 @@ int main(int argc, char** argv) {
         image.base_address, image.image_size, image.entry_point);
 
     // 5. Initialize Synthetic Win64 TEB on GS Segment Base & Run Static TLS Callbacks
-    scarlett::loader::PeImageMapper::EnsureLinuxThreadTebInitialized(image.base_address);
-    mapper.ExecuteTlsCallbacks(image);
+    scarlett::loader::EnsureLinuxThreadTebInitialized(image.base_address);
+    scarlett::loader::PeMapper::ExecuteTlsCallbacks(image);
 
     // 6. Jump across the ABI boundary into Guest PE64 EntryPoint (ms_abi)
     std::fprintf(stdout, "[BOOT] Jumping to Guest PE64 AddressOfEntryPoint (%p)...\n", image.entry_point);
