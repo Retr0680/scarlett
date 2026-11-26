@@ -111,4 +111,36 @@ static HRESULT __stdcall Dev_WaitFrameEventX(
     return This->display_eng->WaitFrameEventX(Type, TimeoutInMs, pReserved, Flags, pFramePipelineToken);
 }
 
+static const ID3D12DeviceXboxVtbl kDeviceVtbl = {
+    &Dev_QueryInterface,
+    &Dev_AddRef,
+    &Dev_Release,
+    nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    &Dev_CreateShaderResourceView,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    &Dev_CreatePlacementResourceX,
+    &Dev_SetFrameIntervalX,
+    &Dev_ScheduleFrameEventX,
+    &Dev_WaitFrameEventX
+};
+
+HRESULT SCARLETT_MS_ABI HLE_D3D12XboxCreateDevice(
+    IUnknown* /*pAdapter*/,
+    const D3D12XBOX_CREATE_DEVICE_PARAMETERS* /*pCreateParams*/,
+    REFIID /*riid*/,
+    void** ppDevice) {
+    if (!ppDevice) return E_POINTER;
+
+    auto* impl        = new XboxDeviceImpl();
+    impl->vtbl        = &kDeviceVtbl;
+    impl->gx12_ctx    = new Gx12Context();
+    impl->display_eng = new ScarlettDisplayEngine();
+    impl->desc_mat    = new Rdna2DescriptorMaterializer(impl->gx12_ctx);
+
+    *ppDevice = impl;
+    std::fprintf(stdout, "[D3D12.X] Created monolithic Xbox Device wrapper.\n");
+    return S_OK;
+}
+
 }
