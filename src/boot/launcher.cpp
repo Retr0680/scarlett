@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <filesystem>
 
-// We fall back to native GS register setup directly if the helper is not exposed
 #if defined(__linux__)
     #include <sys/syscall.h>
     #include <asm/prctl.h>
@@ -16,7 +15,6 @@
     #endif
 #endif
 
-// Thread Environment Block structure to map GS
 struct SyntheticWin64Teb {
     void* stack_base;
     void* stack_limit;
@@ -51,6 +49,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Fix: extract argv instead of double pointer argv
     const std::filesystem::path exe_path = std::filesystem::absolute(argv);
     if (!std::filesystem::exists(exe_path)) {
         std::fprintf(stderr, "[BOOT] Fatal: Target executable not found: %s\n", exe_path.string().c_str());
@@ -71,17 +70,17 @@ int main(int argc, char** argv) {
     // 3. Initialize Dynamic Syscall / Unimplemented Import Tracer
     scarlett::diag::SyscallTracer tracer;
 
-    // 4. Create Export Resolver Lambda matching 'ExportLookupFn'
-    auto resolver = [&](std::string_view dll_name, std::string_view func_name, uint16_t ordinal) -> void* {
+    // 4. Create Export Resolver Lambda matching 'ExportLookupFn' (expects exactly 2 arguments)
+    auto resolver = [&](std::string_view dll_name, std::string_view func_name) -> void* {
         if (void* resolved = scarlett::kernelx::ResolveMasterScarlettExport(dll_name, func_name)) {
             return resolved;
         }
-        return tracer.CreateDiagnosticStub(dll_name, func_name, ordinal);
+        return tracer.CreateDiagnosticStub(dll_name, func_name, 0);
     };
 
     // 5. Construct PeMapper with resolver args
     scarlett::loader::PeMapper mapper(tracer, resolver);
-    auto mapped_res = mapper.MapImage(exe_path); // Invoke your MapImage loader method
+    auto mapped_res = mapper.MapImage(exe_path); // MapImage returns the LoadedModule info
 
     if (!mapped_res) {
         std::fprintf(stderr, "[BOOT] Fatal: PE32+ mapping failed.\n");
@@ -89,9 +88,9 @@ int main(int argc, char** argv) {
     }
 
     const auto& image = *mapped_res;
+    // LoadedModule carries entry_point directly in your class definition
     std::fprintf(stdout,
-        "[BOOT] Mapped PE32+ Image at base %p (Size: %zu bytes, EntryPoint: %p)\n",
-        image.base_address, image.image_size, image.entry_point);
+        "[BOOT] Mapped PE32+ Image successfully. EntryPoint: %p\n", image.entry_point);
 
     // 6. Setup synthetic Win64 TEB on GS base
     SetupThreadTeb();

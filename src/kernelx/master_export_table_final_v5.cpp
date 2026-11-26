@@ -1,79 +1,32 @@
 #include "scarlett/kernelx/kernelx_mvp.hpp"
+#include "scarlett/kernelx/sync_primitives.hpp"
+#include "scarlett/kernelx/registry_spoof.hpp"
+#include "scarlett/kernelx/topology.hpp"
+#include "scarlett/kernelx/memory_tracker.hpp"
+#include "scarlett/kernelx/plm_lifecycle.hpp"
+#include "scarlett/xstorage/virtual_volume_router.hpp"
+#include "scarlett/xstorage/xstorage_queue.hpp"
+#include "scarlett/xgr/xtaskqueue.hpp"
+#include "scarlett/xgr/gameinput_hle.hpp"
+#include "scarlett/xgr/security.hpp"
+#include "scarlett/xgr/gamesave.hpp"
+#include "scarlett/xgr/gamesave_transaction.hpp"
+#include "scarlett/xgr/spatial_audio.hpp"
+#include "scarlett/xgr/acp_audio_hle.hpp"
+#include "scarlett/xgr/lifecycle.hpp"
+#include "scarlett/xgr/networking.hpp"
+#include "scarlett/xgr/session.hpp"
+#include "scarlett/xgr/media_decoder.hpp"
+#include "scarlett/xgr/token_broker.hpp"
+#include "scarlett/gx12/d3d12x_vtable.hpp"
 #include <algorithm>
 #include <cctype>
 #include <string>
 #include <string_view>
 
-// Forward declare exact flat HLE shims exported from our subsystems
 namespace scarlett::kernelx {
-    // Sync Primitives
-    void* SCARLETT_MS_ABI HLE_WaitOnAddress(void*, void*, size_t, uint32_t);
-    void* SCARLETT_MS_ABI HLE_WakeByAddressSingle(void*);
-    void* SCARLETT_MS_ABI HLE_WakeByAddressAll(void*);
-    void* SCARLETT_MS_ABI HLE_InitializeCriticalSectionAndSpinCount(void*, uint32_t);
-    void* SCARLETT_MS_ABI HLE_EnterCriticalSection(void*);
-    void* SCARLETT_MS_ABI HLE_LeaveCriticalSection(void*);
-    void* SCARLETT_MS_ABI HLE_DeleteCriticalSection(void*);
-    void* SCARLETT_MS_ABI HLE_AcquireSRWLockExclusive(void*);
-    void* SCARLETT_MS_ABI HLE_ReleaseSRWLockExclusive(void*);
-    void* SCARLETT_MS_ABI HLE_AcquireSRWLockShared(void*);
-    void* SCARLETT_MS_ABI HLE_ReleaseSRWLockShared(void*);
-    
-    // Topology & Memory Budget
-    DWORD_PTR SCARLETT_MS_ABI HLE_SetThreadAffinityMask(HANDLE, DWORD_PTR);
-    BOOL      SCARLETT_MS_ABI HLE_GetSystemCpuSetInformation(void*, ULONG, ULONG*, HANDLE, ULONG);
-    BOOL      SCARLETT_MS_ABI HLE_GlobalMemoryStatusEx(void*);
-    BOOL      SCARLETT_MS_ABI HLE_JobTitleMemoryStatus(void*);
-    
-    // PLM App Lifecycle
-    HRESULT   SCARLETT_MS_ABI HLE_RegisterAppStateChangeNotification(void*, void*, void**);
-    void      SCARLETT_MS_ABI HLE_UnregisterAppStateChangeNotification(void*);
 
-    // Audio & Graphics Factory
-    HRESULT SCARLETT_MS_ABI HLE_XSpatialAudioCreateClient(REFIID riid, void** ppClient);
-}
-
-namespace scarlett::xstorage {
-    HANDLE SCARLETT_MS_ABI HLE_CreateFileW(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
-    HANDLE SCARLETT_MS_ABI HLE_CreateFile2(LPCWSTR, DWORD, DWORD, DWORD, LPCREATEFILE2_EXTENDED_PARAMETERS);
-    BOOL   SCARLETT_MS_ABI HLE_GetFileAttributesExW(LPCWSTR, GET_FILEEX_INFO_LEVELS, LPVOID);
-    DWORD  SCARLETT_MS_ABI HLE_GetFileAttributesW(LPCWSTR);
-}
-
-namespace scarlett::gx12 {
-    HRESULT SCARLETT_MS_ABI HLE_D3D12XboxCreateDevice(IUnknown*, const void*, REFIID, void**);
-}
-
-namespace scarlett::xgr {
-    // Task Queues & Async Engine
-    HRESULT SCARLETT_MS_ABI HLE_XTaskQueueCreate(uint32_t, uint32_t, XTaskQueueHandle*);
-    void    SCARLETT_MS_ABI HLE_XTaskQueueCloseHandle(XTaskQueueHandle);
-    HRESULT SCARLETT_MS_ABI HLE_XTaskQueueSubmitCallback(XTaskQueueHandle, XTaskQueuePort, void*, XTaskQueueCallback);
-    bool    SCARLETT_MS_ABI HLE_XTaskQueueDispatch(XTaskQueueHandle, XTaskQueuePort, uint32_t);
-    HRESULT SCARLETT_MS_ABI HLE_XAsyncGetStatus(XAsyncBlock*, bool);
-    HRESULT SCARLETT_MS_ABI HLE_XAsyncGetResult(XAsyncBlock*, const void*, size_t, void*, size_t*);
-    HRESULT SCARLETT_MS_ABI HLE_XUserAddAsync(uint32_t, XAsyncBlock*);
-    HRESULT SCARLETT_MS_ABI HLE_XUserAddResult(XAsyncBlock*, uint64_t*);
-    HRESULT SCARLETT_MS_ABI HLE_XUserGetTokenAndSignatureUtf16Async(uint64_t, const char16_t*, const char16_t*, const char16_t*, size_t, const uint8_t*, XAsyncBlock*);
-    HRESULT SCARLETT_MS_ABI HLE_XUserGetTokenAndSignatureUtf16Result(XAsyncBlock*, size_t, void*, XboxTokenAndSignature**, size_t*);
-    HRESULT SCARLETT_MS_ABI HLE_XStoreQueryGameLicenseAsync(XAsyncBlock*);
-    HRESULT SCARLETT_MS_ABI HLE_XStoreQueryGameLicenseResult(XAsyncBlock*, XboxGameLicense*);
-    HRESULT SCARLETT_MS_ABI HLE_XGameSaveInitializeProviderAsync(const char*, const char*, uint8_t, XAsyncBlock*);
-    HRESULT SCARLETT_MS_ABI HLE_XGameSaveInitializeProviderResult(XAsyncBlock*, XboxGameSaveProviderHandle*);
-    void    SCARLETT_MS_ABI HLE_XGameSaveCloseProvider(XboxGameSaveProviderHandle);
-    HRESULT SCARLETT_MS_ABI HLE_XGameSaveCreateUpdate(XboxGameSaveProviderHandle, const char*, XboxGameSaveUpdateHandle*);
-    HRESULT SCARLETT_MS_ABI HLE_XGameSaveSubmitBlobWrite(XboxGameSaveUpdateHandle, const char*, const uint8_t*, uint32_t);
-    HRESULT SCARLETT_MS_ABI HLE_XGameSaveSubmitBlobDelete(XboxGameSaveUpdateHandle, const char*);
-    HRESULT SCARLETT_MS_ABI HLE_XGameSaveSubmitUpdateAsync(XboxGameSaveUpdateHandle, XAsyncBlock*);
-    HRESULT SCARLETT_MS_ABI HLE_XGameSaveSubmitUpdateResult(XAsyncBlock*);
-    void    SCARLETT_MS_ABI HLE_XGameSaveCloseUpdate(XboxGameSaveUpdateHandle);
-
-    // Audio & GameInput
-    HRESULT SCARLETT_MS_ABI HLE_GameInputCreate(void**);
-    HRESULT SCARLETT_MS_ABI HLE_XAudio2Create(void**, UINT32, UINT32);
-}
-
-namespace scarlett::kernelx {
+HRESULT SCARLETT_MS_ABI HLE_XSpatialAudioCreateClient(REFIID riid, void** ppClient);
 
 struct ExportEntry {
     std::string_view module_name;
@@ -82,7 +35,7 @@ struct ExportEntry {
 };
 
 static const ExportEntry kMasterExports[] = {
-    // --- kernelx.dll ---
+    // --- kernelx.dll (Core OS, Memory, Sync, VFS, Registry, Topology, PLM) ---
     {"kernelx.dll", "GetConsoleType",                   reinterpret_cast<void*>(&HLE_GetConsoleType)},
     {"kernelx.dll", "XSystemGetDeviceType",             reinterpret_cast<void*>(&HLE_XSystemGetDeviceType)},
     {"kernelx.dll", "XMemAllocDefault",                 reinterpret_cast<void*>(&HLE_XMemAllocDefault)},
@@ -93,25 +46,25 @@ static const ExportEntry kMasterExports[] = {
     {"kernelx.dll", "QueryPerformanceCounter",          reinterpret_cast<void*>(&HLE_QueryPerformanceCounter)},
     {"kernelx.dll", "QueryPerformanceFrequency",        reinterpret_cast<void*>(&HLE_QueryPerformanceFrequency)},
     {"kernelx.dll", "OutputDebugStringA",               reinterpret_cast<void*>(&HLE_OutputDebugStringA)},
-    {"kernelx.dll", "WaitOnAddress",                    reinterpret_cast<void*>(&HLE_WaitOnAddress)},
-    {"kernelx.dll", "WakeByAddressSingle",              reinterpret_cast<void*>(&HLE_WakeByAddressSingle)},
-    {"kernelx.dll", "WakeByAddressAll",                 reinterpret_cast<void*>(&HLE_WakeByAddressAll)},
-    {"kernelx.dll", "InitializeCriticalSectionAndSpinCount", reinterpret_cast<void*>(&HLE_InitializeCriticalSectionAndSpinCount)},
-    {"kernelx.dll", "EnterCriticalSection",             reinterpret_cast<void*>(&HLE_EnterCriticalSection)},
-    {"kernelx.dll", "LeaveCriticalSection",             reinterpret_cast<void*>(&HLE_LeaveCriticalSection)},
-    {"kernelx.dll", "DeleteCriticalSection",            reinterpret_cast<void*>(&HLE_DeleteCriticalSection)},
-    {"kernelx.dll", "AcquireSRWLockExclusive",          reinterpret_cast<void*>(&HLE_AcquireSRWLockExclusive)},
-    {"kernelx.dll", "ReleaseSRWLockExclusive",          reinterpret_cast<void*>(&HLE_ReleaseSRWLockExclusive)},
-    {"kernelx.dll", "AcquireSRWLockShared",             reinterpret_cast<void*>(&HLE_AcquireSRWLockShared)},
-    {"kernelx.dll", "ReleaseSRWLockShared",            reinterpret_cast<void*>(&HLE_ReleaseSRWLockShared)},
+    {"kernelx.dll", "WaitOnAddress",                    reinterpret_cast<void*>(&SyncBridge::HLE_WaitOnAddress)},
+    {"kernelx.dll", "WakeByAddressSingle",              reinterpret_cast<void*>(&SyncBridge::HLE_WakeByAddressSingle)},
+    {"kernelx.dll", "WakeByAddressAll",                 reinterpret_cast<void*>(&SyncBridge::HLE_WakeByAddressAll)},
+    {"kernelx.dll", "InitializeCriticalSectionAndSpinCount", reinterpret_cast<void*>(&SyncBridge::HLE_InitializeCriticalSectionAndSpinCount)},
+    {"kernelx.dll", "EnterCriticalSection",             reinterpret_cast<void*>(&SyncBridge::HLE_EnterCriticalSection)},
+    {"kernelx.dll", "LeaveCriticalSection",             reinterpret_cast<void*>(&SyncBridge::HLE_LeaveCriticalSection)},
+    {"kernelx.dll", "DeleteCriticalSection",            reinterpret_cast<void*>(&SyncBridge::HLE_DeleteCriticalSection)},
+    {"kernelx.dll", "AcquireSRWLockExclusive",          reinterpret_cast<void*>(&SyncBridge::HLE_AcquireSRWLockExclusive)},
+    {"kernelx.dll", "ReleaseSRWLockExclusive",          reinterpret_cast<void*>(&SyncBridge::HLE_ReleaseSRWLockExclusive)},
+    {"kernelx.dll", "AcquireSRWLockShared",             reinterpret_cast<void*>(&SyncBridge::HLE_AcquireSRWLockShared)},
+    {"kernelx.dll", "ReleaseSRWLockShared",            reinterpret_cast<void*>(&SyncBridge::HLE_ReleaseSRWLockShared)},
     {"kernelx.dll", "RegOpenKeyExW",                    reinterpret_cast<void*>(&HLE_RegOpenKeyExW)},
     {"kernelx.dll", "RegQueryValueExW",                 reinterpret_cast<void*>(&HLE_RegQueryValueExW)},
-    {"kernelx.dll", "SetThreadAffinityMask",            reinterpret_cast<void*>(&HLE_SetThreadAffinityMask)},
-    {"kernelx.dll", "GetLogicalProcessorInformation",   reinterpret_cast<void*>(&HLE_GetSystemCpuSetInformation)},
-    {"kernelx.dll", "GlobalMemoryStatusEx",             reinterpret_cast<void*>(&HLE_GlobalMemoryStatusEx)},
-    {"kernelx.dll", "JobTitleMemoryStatus",             reinterpret_cast<void*>(&HLE_JobTitleMemoryStatus)},
-    {"kernelx.dll", "RegisterAppStateChangeNotification",   reinterpret_cast<void*>(&HLE_RegisterAppStateChangeNotification)},
-    {"kernelx.dll", "UnregisterAppStateChangeNotification", reinterpret_cast<void*>(&HLE_UnregisterAppStateChangeNotification)},
+    {"kernelx.dll", "SetThreadAffinityMask",            reinterpret_cast<void*>(&TopologySpoofer::HLE_SetThreadAffinityMask)},
+    {"kernelx.dll", "GetLogicalProcessorInformation",   reinterpret_cast<void*>(&TopologySpoofer::HLE_GetSystemCpuSetInformation)},
+    {"kernelx.dll", "GlobalMemoryStatusEx",             reinterpret_cast<void*>(&MemoryBudgetTracker::HLE_GlobalMemoryStatusEx)},
+    {"kernelx.dll", "JobTitleMemoryStatus",             reinterpret_cast<void*>(&MemoryBudgetTracker::HLE_JobTitleMemoryStatus)},
+    {"kernelx.dll", "RegisterAppStateChangeNotification",   reinterpret_cast<void*>(&PlmLifecycleEngine::HLE_RegisterAppStateChangeNotification)},
+    {"kernelx.dll", "UnregisterAppStateChangeNotification", reinterpret_cast<void*>(&PlmLifecycleEngine::HLE_UnregisterAppStateChangeNotification)},
     {"kernelx.dll", "CreateFileW",                      reinterpret_cast<void*>(&xstorage::VirtualVolumeRouter::HLE_CreateFileW)},
     {"kernelx.dll", "CreateFile2",                      reinterpret_cast<void*>(&xstorage::VirtualVolumeRouter::HLE_CreateFile2)},
     {"kernelx.dll", "GetFileAttributesExW",             reinterpret_cast<void*>(&xstorage::VirtualVolumeRouter::HLE_GetFileAttributesExW)},
@@ -120,7 +73,7 @@ static const ExportEntry kMasterExports[] = {
     {"kernelx.dll", "ReadFile",                         reinterpret_cast<void*>(&::ReadFile)},
     {"kernelx.dll", "CloseHandle",                      reinterpret_cast<void*>(&::CloseHandle)},
 
-    // --- xgameruntime.dll ---
+    // --- xgameruntime.dll (XTaskQueue, XAsync, XUser, XStore, XGameSave, Networking, Lifecycle) ---
     {"xgameruntime.dll", "XTaskQueueCreate",                         reinterpret_cast<void*>(&xgr::HLE_XTaskQueueCreate)},
     {"xgameruntime.dll", "XTaskQueueCloseHandle",                    reinterpret_cast<void*>(&xgr::HLE_XTaskQueueCloseHandle)},
     {"xgameruntime.dll", "XTaskQueueSubmitCallback",                 reinterpret_cast<void*>(&xgr::HLE_XTaskQueueSubmitCallback)},
@@ -142,11 +95,16 @@ static const ExportEntry kMasterExports[] = {
     {"xgameruntime.dll", "XGameSaveSubmitUpdateAsync",               reinterpret_cast<void*>(&xgr::HLE_XGameSaveSubmitUpdateAsync)},
     {"xgameruntime.dll", "XGameSaveSubmitUpdateResult",              reinterpret_cast<void*>(&xgr::HLE_XGameSaveSubmitUpdateResult)},
     {"xgameruntime.dll", "XGameSaveCloseUpdate",                     reinterpret_cast<void*>(&xgr::HLE_XGameSaveCloseUpdate)},
+    {"xgameruntime.dll", "XNetworkingGetConnectivityHint",           reinterpret_cast<void*>(&xgr::HLE_XNetworkingGetConnectivityHint)},
+    {"xgameruntime.dll", "XNetworkingRegisterConnectivityHintChanged",   reinterpret_cast<void*>(&xgr::HLE_XNetworkingRegisterConnectivityHintChanged)},
+    {"xgameruntime.dll", "XNetworkingUnregisterConnectivityHintChanged", reinterpret_cast<void*>(&xgr::HLE_XNetworkingUnregisterConnectivityHintChanged)},
+    {"xgameruntime.dll", "XAppCaptureRegisterIsCapturingChanged",    reinterpret_cast<void*>(&xgr::HLE_XAppCaptureRegisterIsCapturingChanged)},
 
-    // --- gameinput.dll / xaudio2_9.dll / mmdevapi.dll / d3d12_x.dll ---
+    // --- gameinput.dll / xaudio2_9.dll / mmdevapi.dll / dStorage_x.dll / d3d12_x.dll ---
     {"gameinput.dll",   "GameInputCreate",              reinterpret_cast<void*>(&xgr::HLE_GameInputCreate)},
     {"xaudio2_9.dll",   "XAudio2Create",                reinterpret_cast<void*>(&xgr::HLE_XAudio2Create)},
     {"mmdevapi.dll",    "ActivateSpatialAudioClient",   reinterpret_cast<void*>(&HLE_XSpatialAudioCreateClient)},
+    {"dstorage_x.dll",  "DStorageGetFactory",           reinterpret_cast<void*>(&xstorage::HLE_DStorageGetFactory)},
     {"d3d12_x.dll",     "D3D12XboxCreateDevice",        reinterpret_cast<void*>(&gx12::HLE_D3D12XboxCreateDevice)}
 };
 
