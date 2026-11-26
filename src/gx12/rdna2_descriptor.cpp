@@ -250,8 +250,8 @@ uint32_t Rdna2DescriptorMaterializer::MaterializeRawConsoleDescriptorInPlace(
         if (auto it = descriptor_hash_cache_.find(hw_hash); it != descriptor_hash_cache_.end()) {
             bindless_idx = it->second;
         } else {
-            bindless_idx = gx12_ctx_ ? gx12_ctx_->AllocateBindlessIndex()
-                                     : static_cast<uint32_t>(descriptor_hash_cache_.size() + 1);
+            bindless_idx = gx12_ctx_ ? gx12_ctx_->AllocateBindlessSrvSlot()
+                         : static_cast<uint32_t>(descriptor_hash_cache_.size() + 1);
             descriptor_hash_cache_.emplace(hw_hash, bindless_idx);
         }
     }
