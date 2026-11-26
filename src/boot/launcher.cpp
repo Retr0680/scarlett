@@ -21,22 +21,13 @@ struct SyntheticWin64Teb {
     void* sub_system_tib;
     void* fiber_data;
     void* arbitrary_user_pointer;
-    SyntheticWin64Teb* self;
+    SyntheticWin64Teb* self;              // Offset +0x30
     void* environment_pointer;
     uint32_t process_id;
     uint32_t thread_id;
     void* active_rpc_handle;
-    void* tls_array_ptr; // Must be strictly at +0x58
+    void* tls_array_ptr;                 // Offset +0x58
 };
-
-static void SetupThreadTeb() {
-#if defined(__linux__)
-    thread_local SyntheticWin64Teb teb{};
-    teb.self = &teb;
-    teb.tls_array_ptr = &teb;
-    syscall(SYS_arch_prctl, ARCH_SET_GS, &teb);
-#endif
-}
 
 int main(int argc, char** argv) {
     std::fprintf(stdout,
@@ -49,7 +40,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Fix: extract argv (the game executable argument) instead of the argv array itself
     const std::filesystem::path exe_path = std::filesystem::absolute(argv[1]);
     if (!std::filesystem::exists(exe_path)) {
         std::fprintf(stderr, "[BOOT] Fatal: Target executable not found: %s\n", exe_path.string().c_str());
@@ -90,15 +80,25 @@ int main(int argc, char** argv) {
     const auto& image = *mapped_res;
     std::fprintf(stdout, "[BOOT] Mapped PE32+ Image successfully. EntryPoint: %p\n", image.entry_point);
 
-    // 6. Setup synthetic Win64 TEB on GS base
-    SetupThreadTeb();
+    // 6. Allocate thread-local Synthetic Win64 TEB block
+    thread_local SyntheticWin64Teb teb{};
+    teb.self          = &teb;
+    teb.tls_array_ptr = &teb;
 
-    // 7. Jump into Guest PE64 EntryPoint (ms_abi)
-    std::fprintf(stdout, "[BOOT] Jumping to Guest PE64 AddressOfEntryPoint (%p)...\n", image.entry_point);
+    // 7. Bind GS register base and jump immediately with NO intermediate printf/library calls!
+    std::fprintf(stdout, "[BOOT] Binding GS register and jumping to Guest PE64 AddressOfEntryPoint...\n\n");
+    std::fflush(stdout);
+
+#if defined(__linux__)
+    // Explicit system call setting the hardware GS base register
+    syscall(SYS_arch_prctl, ARCH_SET_GS, &teb);
+#endif
+
     using GuestEntryPointFn = int (SCARLETT_MS_ABI *)();
     auto guest_entry = reinterpret_cast<GuestEntryPointFn>(image.entry_point);
 
     const int guest_exit_code = guest_entry();
-    std::fprintf(stdout, "[BOOT] Guest PE64 returned cleanly with exit code: %d\n", guest_exit_code);
+    
+    std::fprintf(stdout, "\n[BOOT] Guest PE64 returned cleanly with exit code: %d\n", guest_exit_code);
     return guest_exit_code;
 }
