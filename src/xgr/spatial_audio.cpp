@@ -65,6 +65,11 @@ HRESULT STDMETHODCALLTYPE HleSpatialAudioClient::ActivateSpatialAudioStream(
     return S_OK;
 }
 
+}
+
+// Unified GDK Export Namespace Resolution
+namespace scarlett::kernelx {
+
 HRESULT SCARLETT_MS_ABI HLE_XSpatialAudioCreateClient(REFIID riid, void** ppClient) {
     if (!ppClient) return E_POINTER;
     auto* client = new xgr::HleSpatialAudioClient();
