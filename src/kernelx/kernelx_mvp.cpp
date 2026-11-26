@@ -15,12 +15,12 @@ vmem::UnifiedMemoryManager* GetGlobalUnifiedMemoryManager() noexcept {
 }
 
 DWORD SCARLETT_MS_ABI HLE_GetConsoleType() noexcept {
-    // Return 4 which spoof-emulates the Xbox Series X (Anaconda) platform profile
+    // 4 corresponds to Xbox Series X (Anaconda)
     return 4;
 }
 
 DWORD SCARLETT_MS_ABI HLE_XSystemGetDeviceType() noexcept {
-    // Return 2 representing an Xbox Series X Devkit/Console configuration
+    // 2 corresponds to Xbox Series X Devkit/Console
     return 2;
 }
 
@@ -30,7 +30,6 @@ void* SCARLETT_MS_ABI HLE_XMemAllocDefault(size_t dwSize, uint64_t dwAllocAttrib
         return nullptr;
     }
 
-    // Allocate memory blocks natively within the MEM_GRAPHICS 64 GB Arena pool
     void* ptr = g_vmem_manager->AllocateGraphicsMemory(dwSize);
     std::fprintf(stdout, "[XMEM_ALLOC] Allocated %zu bytes at virtual address %p (attributes: 0x%llX)\n",
                  dwSize, ptr, static_cast<unsigned long long>(dwAllocAttributes));
@@ -57,7 +56,7 @@ BOOL SCARLETT_MS_ABI HLE_VirtualFree(void* lpAddress, SIZE_T dwSize, DWORD dwFre
     return TRUE;
 }
 
-HRESULT SCARLETT_MS_ABI HLE_MapTitlePhysicalPages(void* lpAddress, SIZE_T dwNumberOfPages, ULONG_PTR* lpPageArray) {
+HRESULT SCARLETT_MS_ABI HLE_MapTitlePhysicalPages(void* lpAddress, SIZE_T dwNumberOfPages, ULONG_PTR* /*lpPageArray*/) {
     std::fprintf(stdout, "[KERNELX] MapTitlePhysicalPages(addr: %p, pages: %zu)\n", lpAddress, dwNumberOfPages);
     return S_OK;
 }
@@ -79,7 +78,6 @@ void SCARLETT_MS_ABI HLE_OutputDebugStringA(LPCSTR lpOutputString) {
 
 void* LookupHleExport(std::string_view dll_name, std::string_view func_name) {
     if (dll_name == "kernel32.dll") {
-        // Change from L"kernel32.dll" to 2-byte UTF-16 u"kernel32.dll"
         HMODULE k32 = GetModuleHandleW(u"kernel32.dll");
         if (k32) {
             return GetProcAddress(k32, func_name.data());
