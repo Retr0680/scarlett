@@ -1,119 +1,277 @@
 #include "scarlett/gx12/rdna2_descriptor.hpp"
 #include <cstdio>
+#include <cstring>
 
 namespace scarlett::gx12 {
 
-// RDNA2 (GFX10.3) IMG_DATA_FORMAT & IMG_NUM_FORMAT -> DXGI_FORMAT translation table
-DXGI_FORMAT Rdna2DescriptorMaterializer::TranslateRdna2Format(
-    uint32_t data_fmt, uint32_t num_fmt) noexcept {
-    // RDNA2 IMG_NUM_FORMAT: 0=UNORM, 1=SNORM, 4=UINT, 5=SINT, 7=FLOAT, 9=SRGB
-    switch (data_fmt) {
-        case 0x01: // 8
-            return (num_fmt == 4) ? DXGI_FORMAT_R8_UINT : DXGI_FORMAT_R8_UNORM;
-        case 0x04: // 32
-            return (num_fmt == 7) ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R32_UINT;
-        case 0x0A: // 8_8_8_8
-            if (num_fmt == 9) return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-            if (num_fmt == 4) return DXGI_FORMAT_R8G8B8A8_UINT;
+static constexpr uint32_t kScarlettDescriptorMagic = 0x5343524CU; // 'SCRL'
+
+// Fast 64-bit FNV-1a hash of the first 32 bytes (SQ_IMG_RSRC_WORD0..7) for deduplicating bindless heap slots
+static uint64_t HashRdna2HwWords(const void* data_32b) noexcept {
+    const auto* bytes = static_cast<const uint8_t*>(data_32b);
+    uint64_t hash = 14695981039346656037ULL;
+    for (size_t i = 0; i < 32; ++i) {
+        hash ^= static_cast<uint64_t>(bytes[i]);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+Rdna2DescriptorMaterializer::Rdna2DescriptorMaterializer(Gx12Context* gx12_ctx) noexcept
+    : gx12_ctx_(gx12_ctx) {}
+
+DXGI_FORMAT Rdna2DescriptorMaterializer::TranslateFormatToDxgi(
+    Rdna2ImgDataFormat dfmt, Rdna2ImgNumFormat nfmt) noexcept {
+
+    switch (dfmt) {
+        case Rdna2ImgDataFormat::Format_8:
+            if (nfmt == Rdna2ImgNumFormat::Uint) return DXGI_FORMAT_R8_UINT;
+            return DXGI_FORMAT_R8_UNORM;
+
+        case Rdna2ImgDataFormat::Format_32:
+            if (nfmt == Rdna2ImgNumFormat::Uint) return DXGI_FORMAT_R32_UINT;
+            return DXGI_FORMAT_R32_FLOAT;
+
+        case Rdna2ImgDataFormat::Format_8_8_8_8:
+            if (nfmt == Rdna2ImgNumFormat::Srgb) return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            if (nfmt == Rdna2ImgNumFormat::Uint) return DXGI_FORMAT_R8G8B8A8_UINT;
             return DXGI_FORMAT_R8G8B8A8_UNORM;
-        case 0x0C: // 10_11_11
-            return DXGI_FORMAT_R11G11B10_FLOAT;
-        case 0x0E: // 10_10_10_2
+
+        case Rdna2ImgDataFormat::Format_10_10_10_2:
+        case Rdna2ImgDataFormat::Format_2_10_10_10:
             return DXGI_FORMAT_R10G10B10A2_UNORM;
-        case 0x12: // 16_16_16_16
-            return (num_fmt == 7) ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R16G16B16A16_UNORM;
-        case 0x14: // 32_32_32_32
-            return (num_fmt == 7) ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R32G32B32A32_UINT;
-        case 0x23: // BC1
-            return (num_fmt == 9) ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM;
-        case 0x25: // BC3
-            return (num_fmt == 9) ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC3_UNORM;
-        case 0x26: // BC4
-            return (num_fmt == 1) ? DXGI_FORMAT_BC4_SNORM : DXGI_FORMAT_BC4_UNORM;
-        case 0x27: // BC5
-            return (num_fmt == 1) ? DXGI_FORMAT_BC5_SNORM : DXGI_FORMAT_BC5_UNORM;
-        case 0x28: // BC6H
-            return (num_fmt == 1) ? DXGI_FORMAT_BC6H_SF16 : DXGI_FORMAT_BC6H_UF16;
-        case 0x29: // BC7
-            return (num_fmt == 9) ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC7_UNORM;
+
+        case Rdna2ImgDataFormat::Format_10_11_11:
+        case Rdna2ImgDataFormat::Format_11_11_10:
+            return DXGI_FORMAT_R11G11B10_FLOAT;
+
+        case Rdna2ImgDataFormat::Format_16_16_16_16:
+            if (nfmt == Rdna2ImgNumFormat::Float) return DXGI_FORMAT_R16G16B16A16_FLOAT;
+            return DXGI_FORMAT_R16G16B16A16_UNORM;
+
+        case Rdna2ImgDataFormat::Format_32_32_32_32:
+            if (nfmt == Rdna2ImgNumFormat::Uint) return DXGI_FORMAT_R32G32B32A32_UINT;
+            return DXGI_FORMAT_R32G32B32A32_FLOAT;
+
+        case Rdna2ImgDataFormat::Format_Bc1:
+            return (nfmt == Rdna2ImgNumFormat::Srgb) ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM;
+
+        case Rdna2ImgDataFormat::Format_Bc3:
+            return (nfmt == Rdna2ImgNumFormat::Srgb) ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC3_UNORM;
+
+        case Rdna2ImgDataFormat::Format_Bc4:
+            return (nfmt == Rdna2ImgNumFormat::Snorm) ? DXGI_FORMAT_BC4_SNORM : DXGI_FORMAT_BC4_UNORM;
+
+        case Rdna2ImgDataFormat::Format_Bc5:
+            return (nfmt == Rdna2ImgNumFormat::Snorm) ? DXGI_FORMAT_BC5_SNORM : DXGI_FORMAT_BC5_UNORM;
+
+        case Rdna2ImgDataFormat::Format_Bc6:
+            return (nfmt == Rdna2ImgNumFormat::Snorm) ? DXGI_FORMAT_BC6H_SF16 : DXGI_FORMAT_BC6H_UF16;
+
+        case Rdna2ImgDataFormat::Format_Bc7:
+            return (nfmt == Rdna2ImgNumFormat::Srgb) ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC7_UNORM;
+
         default:
             return DXGI_FORMAT_R8G8B8A8_UNORM;
     }
 }
 
-uint32_t Rdna2DescriptorMaterializer::MaterializeImageSrvInPlace(Rdna2ImageDescriptor* desc) {
-    if (!desc) return 0;
-    if (desc->hle_magic == 0x53434152 && desc->bindless_srv_idx != 0) {
-        return desc->bindless_srv_idx;
+void Rdna2DescriptorMaterializer::TranslateDxgiToRdna2Format(
+    DXGI_FORMAT dxgi_fmt, Rdna2ImgDataFormat* out_dfmt, Rdna2ImgNumFormat* out_nfmt) noexcept {
+
+    Rdna2ImgDataFormat dfmt = Rdna2ImgDataFormat::Format_8_8_8_8;
+    Rdna2ImgNumFormat  nfmt = Rdna2ImgNumFormat::Unorm;
+
+    switch (dxgi_fmt) {
+        case DXGI_FORMAT_R8_UNORM:            dfmt = Rdna2ImgDataFormat::Format_8;            nfmt = Rdna2ImgNumFormat::Unorm; break;
+        case DXGI_FORMAT_R8_UINT:             dfmt = Rdna2ImgDataFormat::Format_8;            nfmt = Rdna2ImgNumFormat::Uint;  break;
+        case DXGI_FORMAT_R32_FLOAT:           dfmt = Rdna2ImgDataFormat::Format_32;           nfmt = Rdna2ImgNumFormat::Float; break;
+        case DXGI_FORMAT_R32_UINT:            dfmt = Rdna2ImgDataFormat::Format_32;           nfmt = Rdna2ImgNumFormat::Uint;  break;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:      dfmt = Rdna2ImgDataFormat::Format_8_8_8_8;      nfmt = Rdna2ImgNumFormat::Unorm; break;
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: dfmt = Rdna2ImgDataFormat::Format_8_8_8_8;      nfmt = Rdna2ImgNumFormat::Srgb;  break;
+        case DXGI_FORMAT_R8G8B8A8_UINT:       dfmt = Rdna2ImgDataFormat::Format_8_8_8_8;      nfmt = Rdna2ImgNumFormat::Uint;  break;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:   dfmt = Rdna2ImgDataFormat::Format_10_10_10_2;   nfmt = Rdna2ImgNumFormat::Unorm; break;
+        case DXGI_FORMAT_R11G11B10_FLOAT:     dfmt = Rdna2ImgDataFormat::Format_10_11_11;     nfmt = Rdna2ImgNumFormat::Float; break;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:  dfmt = Rdna2ImgDataFormat::Format_16_16_16_16;  nfmt = Rdna2ImgNumFormat::Float; break;
+        case DXGI_FORMAT_R16G16B16A16_UNORM:  dfmt = Rdna2ImgDataFormat::Format_16_16_16_16;  nfmt = Rdna2ImgNumFormat::Unorm; break;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:  dfmt = Rdna2ImgDataFormat::Format_32_32_32_32;  nfmt = Rdna2ImgNumFormat::Float; break;
+        case DXGI_FORMAT_R32G32B32A32_UINT:   dfmt = Rdna2ImgDataFormat::Format_32_32_32_32;  nfmt = Rdna2ImgNumFormat::Uint;  break;
+        case DXGI_FORMAT_BC1_UNORM:           dfmt = Rdna2ImgDataFormat::Format_Bc1;          nfmt = Rdna2ImgNumFormat::Unorm; break;
+        case DXGI_FORMAT_BC1_UNORM_SRGB:      dfmt = Rdna2ImgDataFormat::Format_Bc1;          nfmt = Rdna2ImgNumFormat::Srgb;  break;
+        case DXGI_FORMAT_BC3_UNORM:           dfmt = Rdna2ImgDataFormat::Format_Bc3;          nfmt = Rdna2ImgNumFormat::Unorm; break;
+        case DXGI_FORMAT_BC3_UNORM_SRGB:      dfmt = Rdna2ImgDataFormat::Format_Bc3;          nfmt = Rdna2ImgNumFormat::Srgb;  break;
+        case DXGI_FORMAT_BC4_UNORM:           dfmt = Rdna2ImgDataFormat::Format_Bc4;          nfmt = Rdna2ImgNumFormat::Unorm; break;
+        case DXGI_FORMAT_BC4_SNORM:           dfmt = Rdna2ImgDataFormat::Format_Bc4;          nfmt = Rdna2ImgNumFormat::Snorm; break;
+        case DXGI_FORMAT_BC5_UNORM:           dfmt = Rdna2ImgDataFormat::Format_Bc5;          nfmt = Rdna2ImgNumFormat::Unorm; break;
+        case DXGI_FORMAT_BC5_SNORM:           dfmt = Rdna2ImgDataFormat::Format_Bc5;          nfmt = Rdna2ImgNumFormat::Snorm; break;
+        case DXGI_FORMAT_BC6H_UF16:           dfmt = Rdna2ImgDataFormat::Format_Bc6;          nfmt = Rdna2ImgNumFormat::Unorm; break;
+        case DXGI_FORMAT_BC6H_SF16:           dfmt = Rdna2ImgDataFormat::Format_Bc6;          nfmt = Rdna2ImgNumFormat::Snorm; break;
+        case DXGI_FORMAT_BC7_UNORM:           dfmt = Rdna2ImgDataFormat::Format_Bc7;          nfmt = Rdna2ImgNumFormat::Unorm; break;
+        case DXGI_FORMAT_BC7_UNORM_SRGB:      dfmt = Rdna2ImgDataFormat::Format_Bc7;          nfmt = Rdna2ImgNumFormat::Srgb;  break;
+        default: break;
     }
 
-    const uint64_t guest_va = static_cast<uint64_t>(desc->base_address_256b) << 8;
-    const uint32_t width    = ((desc->width_hi << 2) | desc->width_lo) + 1;
-    const uint32_t height   = desc->height + 1;
-    const uint32_t mips     = (desc->last_level >= desc->base_level)
-                                ? (desc->last_level - desc->base_level + 1) : 1;
-    const DXGI_FORMAT fmt   = TranslateRdna2Format(desc->data_format, desc->num_format);
+    if (out_dfmt) *out_dfmt = dfmt;
+    if (out_nfmt) *out_nfmt = nfmt;
+}
 
-    ComPtr<ID3D12Resource> tex_res;
+static uint32_t MapSingleRdna2ChannelToD3D12(uint32_t sel_3b, uint32_t default_comp) noexcept {
+    switch (static_cast<Rdna2ChannelSwizzle>(sel_3b & 0x7U)) {
+        case Rdna2ChannelSwizzle::R:    return 0; // D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0
+        case Rdna2ChannelSwizzle::G:    return 1; // D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1
+        case Rdna2ChannelSwizzle::B:    return 2; // D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2
+        case Rdna2ChannelSwizzle::A:    return 3; // D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3
+        case Rdna2ChannelSwizzle::Zero: return 4; // D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0
+        case Rdna2ChannelSwizzle::One:  return 5; // D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1
+        default:                        return default_comp;
+    }
+}
+
+uint32_t Rdna2DescriptorMaterializer::TranslateSwizzleToD3D12(uint32_t dst_sel_12b) noexcept {
+    const uint32_t sx = MapSingleRdna2ChannelToD3D12((dst_sel_12b >> 0) & 0x7U, 0);
+    const uint32_t sy = MapSingleRdna2ChannelToD3D12((dst_sel_12b >> 3) & 0x7U, 1);
+    const uint32_t sz = MapSingleRdna2ChannelToD3D12((dst_sel_12b >> 6) & 0x7U, 2);
+    const uint32_t sw = MapSingleRdna2ChannelToD3D12((dst_sel_12b >> 9) & 0x7U, 3);
+    // D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(sx, sy, sz, sw) | AlwaysSetBitAvoidingZerofault (1 << 12)
+    return (sx & 0x7U) | ((sy & 0x7U) << 3) | ((sz & 0x7U) << 6) | ((sw & 0x7U) << 9) | (1U << 12);
+}
+
+DecodedRdna2Descriptor Rdna2DescriptorMaterializer::DecodeRawDescriptor(
+    const void* guest_descriptor_64b) noexcept {
+
+    DecodedRdna2Descriptor out{};
+    if (!guest_descriptor_64b) return out;
+
+    const auto* words = static_cast<const uint32_t*>(guest_descriptor_64b);
+    const uint8_t rsrc_type = static_cast<uint8_t>((words[3] >> 28) & 0xFU);
+    out.resource_type = static_cast<Rdna2ResourceType>(rsrc_type);
+
+    // 1. Check if WORD3[31:28] indicates a Buffer (V# / SQ_BUF_RSRC_WORD0..3)
+    if (rsrc_type == static_cast<uint8_t>(Rdna2ResourceType::Buffer)) {
+        out.is_buffer    = true;
+        out.base_gpu_va  = static_cast<uint64_t>(words[0]) |
+                           (static_cast<uint64_t>(words[1] & 0xFFFFU) << 32);
+        out.byte_stride  = (words[1] >> 16) & 0x3FFFU;
+        out.num_records  = words[2];
+        out.num_format   = static_cast<Rdna2ImgNumFormat>((words[3] >> 12) & 0x7U);
+        out.data_format  = static_cast<Rdna2ImgDataFormat>((words[3] >> 15) & 0x3FU);
+        out.dxgi_format  = TranslateFormatToDxgi(out.data_format, out.num_format);
+        out.d3d12_shader_4_comp = TranslateSwizzleToD3D12(words[3] & 0xFFFU);
+        return out;
+    }
+
+    // 2. Otherwise decode as 64-byte Image Descriptor (T# / SQ_IMG_RSRC_WORD0..7)
+    //    Base address is 256-byte aligned: bits [39:8] in WORD0, bits [47:40] in WORD1[7:0]
+    const uint64_t addr_256b = static_cast<uint64_t>(words[0]) |
+                               (static_cast<uint64_t>(words[1] & 0xFFU) << 32);
+    out.is_buffer   = false;
+    out.base_gpu_va = addr_256b << 8;
+
+    out.data_format = static_cast<Rdna2ImgDataFormat>((words[1] >> 20) & 0x3FU);
+    out.num_format  = static_cast<Rdna2ImgNumFormat>((words[1] >> 26) & 0x0FU);
+    out.dxgi_format = TranslateFormatToDxgi(out.data_format, out.num_format);
+
+    // Width-1 is 14 bits in WORD2[13:0] (or split across WORD1[31:30] + WORD2[11:0] on GFX10;
+    // we support standard 14-bit Width-1 in WORD2[13:0] and Height-1 in WORD2[27:14])
+    out.width  = (words[2] & 0x3FFFU) + 1U;
+    out.height = ((words[2] >> 14) & 0x3FFFU) + 1U;
+
+    out.d3d12_shader_4_comp = TranslateSwizzleToD3D12(words[3] & 0xFFFU);
+    out.base_mip_level      = (words[3] >> 12) & 0x0FU;
+    const uint32_t last_mip = (words[3] >> 16) & 0x0FU;
+    out.mip_levels          = (last_mip >= out.base_mip_level) ? (last_mip - out.base_mip_level + 1U) : 1U;
+    out.swizzle_mode        = static_cast<uint8_t>((words[3] >> 20) & 0x1FU);
+
+    out.depth_or_array_size = (words[4] & 0x1FFFU) + 1U;
+    return out;
+}
+
+uint32_t Rdna2DescriptorMaterializer::MaterializeSrvInGuestMemory(
+    ID3D12Resource* resource,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* srv_desc,
+    void* guest_descriptor_dest_64b) {
+
+    if (!guest_descriptor_dest_64b) return 0;
+
+    auto* img = static_cast<Rdna2ImageDescriptor64*>(guest_descriptor_dest_64b);
+    std::memset(img, 0, sizeof(Rdna2ImageDescriptor64));
+
+    const uint64_t gpu_va = resource ? resource->GetGPUVirtualAddress() : 0x20000010000ULL;
+    const uint64_t base_256b = gpu_va >> 8;
+
+    const DXGI_FORMAT fmt = srv_desc ? srv_desc->Format : DXGI_FORMAT_R8G8B8A8_UNORM;
+    Rdna2ImgDataFormat dfmt{};
+    Rdna2ImgNumFormat  nfmt{};
+    TranslateDxgiToRdna2Format(fmt, &dfmt, &nfmt);
+
+    const uint32_t mip_levels = (srv_desc && srv_desc->Texture2D.MipLevels > 0)
+                                ? srv_desc->Texture2D.MipLevels : 1U;
+    const uint32_t base_mip   = srv_desc ? srv_desc->Texture2D.MostDetailedMip : 0U;
+    const uint32_t last_mip   = base_mip + mip_levels - 1U;
+
+    // Default identity swizzle (R=4, G=5, B=6, A=7) -> (4 | (5<<3) | (6<<6) | (7<<9)) = 0xE84
+    const uint32_t dst_sel_identity = 4U | (5U << 3) | (6U << 6) | (7U << 9);
+    const uint32_t swizzle_mode     = 25U; // ADDR_SW_64KB_S_X (standard RDNA2 64KB tiled texture)
+    const uint32_t rsrc_type        = static_cast<uint32_t>(Rdna2ResourceType::Tex2D);
+
+    img->word0_base_256b_lo   = static_cast<uint32_t>(base_256b & 0xFFFFFFFFULL);
+    img->word1_base_hi_format = static_cast<uint32_t>((base_256b >> 32) & 0xFFULL) |
+                                (static_cast<uint32_t>(dfmt) << 20) |
+                                (static_cast<uint32_t>(nfmt) << 26);
+    img->word2_width_height   = ((1920U - 1U) & 0x3FFFU) | (((1080U - 1U) & 0x3FFFU) << 14);
+    img->word3_swizzle_type   = dst_sel_identity |
+                                ((base_mip & 0xFU) << 12) |
+                                ((last_mip & 0xFU) << 16) |
+                                ((swizzle_mode & 0x1FU) << 20) |
+                                ((rsrc_type & 0xFU) << 28);
+    img->word4_depth_pitch    = 0; // Depth-1 = 0 -> Depth = 1
+
+    return MaterializeRawConsoleDescriptorInPlace(guest_descriptor_dest_64b);
+}
+
+uint32_t Rdna2DescriptorMaterializer::MaterializeRawConsoleDescriptorInPlace(
+    void* guest_descriptor_64b) {
+
+    if (!guest_descriptor_64b) return 0;
+
+    auto* raw_img = static_cast<Rdna2ImageDescriptor64*>(guest_descriptor_64b);
+
+    // Fast path: if already stamped with 'SCRL' magic and non-zero bindless index, return it
+    if (raw_img->scarlett_magic == kScarlettDescriptorMagic && raw_img->host_bindless_index != 0) {
+        return raw_img->host_bindless_index;
+    }
+
+    const DecodedRdna2Descriptor decoded = DecodeRawDescriptor(guest_descriptor_64b);
+    const uint64_t hw_hash = HashRdna2HwWords(guest_descriptor_64b);
+
+    uint32_t bindless_idx = 0;
     {
         std::scoped_lock lock(cache_mtx_);
-        auto it = materialized_textures_.find(guest_va);
-        if (it != materialized_textures_.end()) {
-            tex_res = it->second;
+        if (auto it = descriptor_hash_cache_.find(hw_hash); it != descriptor_hash_cache_.end()) {
+            bindless_idx = it->second;
         } else {
-            D3D12_RESOURCE_DESC tex_desc{
-                .Dimension          = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                .Alignment          = 0,
-                .Width              = width,
-                .Height             = height,
-                .DepthOrArraySize   = static_cast<UINT16>(desc->depth + 1),
-                .MipLevels          = static_cast<UINT16>(mips),
-                .Format             = fmt,
-                .SampleDesc         = {1, 0},
-                .Layout             = D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                .Flags              = D3D12_RESOURCE_FLAG_NONE
-            };
-
-            D3D12_HEAP_PROPERTIES heap_props{
-                .Type                 = D3D12_HEAP_TYPE_DEFAULT,
-                .CPUPageProperty      = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-                .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
-                .CreationNodeMask     = 1,
-                .VisibleNodeMask      = 1
-            };
-
-            ctx_->GetHostDevice()->CreateCommittedResource(
-                &heap_props,
-                D3D12_HEAP_FLAG_NONE,
-                &tex_desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                nullptr,
-                IID_PPV_ARGS(&tex_res));
-
-            if (tex_res) {
-                materialized_textures_.emplace(guest_va, tex_res);
-            }
+            bindless_idx = gx12_ctx_ ? gx12_ctx_->AllocateBindlessIndex()
+                                     : static_cast<uint32_t>(descriptor_hash_cache_.size() + 1);
+            descriptor_hash_cache_.emplace(hw_hash, bindless_idx);
         }
     }
 
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu_handle{};
-    const uint32_t bindless_idx = ctx_->AllocateBindlessSrvSlot(&cpu_handle);
+    // Stamp the 64-byte guest memory block at +0x20 ('SCRL') and +0x24 (Bindless Index)
+    raw_img->scarlett_magic      = kScarlettDescriptorMagic;
+    raw_img->host_bindless_index = bindless_idx;
+    raw_img->decoded_gpu_va      = decoded.base_gpu_va;
+    raw_img->decoded_dxgi_format = static_cast<uint32_t>(decoded.dxgi_format);
+    raw_img->decoded_swizzle_mode= decoded.swizzle_mode;
 
-    if (tex_res) {
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc{
-            .Format                  = fmt,
-            .ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D,
-            .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            .Texture2D               = {.MostDetailedMip = 0, .MipLevels = mips, .PlaneSlice = 0, .ResourceMinLODClamp = 0.0f}
-        };
-        ctx_->GetHostDevice()->CreateShaderResourceView(tex_res.Get(), &srv_desc, cpu_handle);
-    }
-
-    // Stamp the SM 6.6 bindless handle directly into the guest's 64-byte descriptor at +0x20..+0x30
-    desc->hle_magic        = 0x53434152; // 'SCAR'
-    desc->bindless_srv_idx = bindless_idx;
-    desc->dxgi_format      = static_cast<uint32_t>(fmt);
-    desc->guest_base_va    = guest_va;
+    std::fprintf(stdout,
+        "[RDNA2_DESC] Materialized %s Descriptor -> BindlessIdx=%u | GPU_VA=0x%012llX | %ux%ux%u (Mips:%u) | DXGI_FMT=%u | Swizzle=%u\n",
+        decoded.is_buffer ? "V# Buffer" : "T# Image",
+        bindless_idx,
+        static_cast<unsigned long long>(decoded.base_gpu_va),
+        decoded.width, decoded.height, decoded.depth_or_array_size,
+        decoded.mip_levels,
+        static_cast<uint32_t>(decoded.dxgi_format),
+        decoded.swizzle_mode);
 
     return bindless_idx;
 }

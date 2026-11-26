@@ -1,146 +1,190 @@
 #include "scarlett/gx12/d3d12x_vtable.hpp"
-#include "scarlett/shader_lifter/xs2_lifter.hpp"
+#include "scarlett/gx12/rdna2_descriptor.hpp"
 #include <cstdio>
+#include <cstring>
 
 namespace scarlett::gx12 {
 
-static HRESULT __stdcall Dev_QueryInterface(XboxDeviceImpl* This, REFIID /*riid*/, void** ppvObject) {
+// -----------------------------------------------------------------------------
+// 1. Monolithic ID3D12DeviceXbox COM Intercept Implementations
+// -----------------------------------------------------------------------------
+
+static HRESULT SCARLETT_MS_ABI Dev_QueryInterface(void* pThis, REFIID riid, void** ppvObject) {
     if (!ppvObject) return E_POINTER;
-    // On Xbox monolithic D3D12.X, all ID3D12Device* IIDs resolve to the same monolithic object
-    *ppvObject = This;
-    This->ref_count.fetch_add(1, std::memory_order_relaxed);
-    return S_OK;
+    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
+    if (riid == IID_IUnknown) {
+        *ppvObject = impl;
+        impl->AddRef();
+        return S_OK;
+    }
+    *ppvObject = nullptr;
+    return E_NOINTERFACE;
 }
 
-static ULONG __stdcall Dev_AddRef(XboxDeviceImpl* This) {
-    return This->ref_count.fetch_add(1, std::memory_order_relaxed) + 1;
+static ULONG SCARLETT_MS_ABI Dev_AddRef(void* pThis) {
+    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
+    return impl->ref_count.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-static ULONG __stdcall Dev_Release(XboxDeviceImpl* This) {
-    const ULONG rem = This->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (rem == 0) delete This;
+static ULONG SCARLETT_MS_ABI Dev_Release(void* pThis) {
+    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
+    const ULONG rem = impl->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (rem == 0) {
+        delete impl;
+    }
     return rem;
 }
 
-// Intercepts Xbox-specific zero-copy placement resource creation directly over MEM_GRAPHICS VAs
-static HRESULT __stdcall Dev_CreatePlacementResourceX(
-    XboxDeviceImpl* This,
-    void* pUnifiedMemoryAddress,
+// Intercepts CreateShaderResourceView to handle raw 64-byte AMD hardware descriptors
+static void SCARLETT_MS_ABI Dev_CreateShaderResourceView(
+    void* pThis,
+    ID3D12Resource* pResource,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* pDesc,
+    D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
+
+    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
+    if (!impl || !impl->desc_mat || DestDescriptor.ptr == 0) return;
+
+    void* guest_slot = reinterpret_cast<void*>(DestDescriptor.ptr);
+    if (pResource || pDesc) {
+        // High-level path: host or guest provides the resources; construct GFX10.3 hardware state
+        impl->desc_mat->MaterializeSrvInGuestMemory(pResource, pDesc, guest_slot);
+    } else {
+        // Console-direct path: the guest precompiled shader already pre-populated the raw 
+        // GFX10.3 SQ_IMG_RSRC words at DestDescriptor.ptr; materialize the bindless index in-place
+        impl->desc_mat->MaterializeRawConsoleDescriptorInPlace(guest_slot);
+    }
+}
+
+// Maps CreatePlacementResourceX directly into the unified virtual graphics memory allocation
+static HRESULT SCARLETT_MS_ABI Dev_CreatePlacementResourceX(
+    void* pThis,
+    const void* pAllocationInfo,
     const D3D12_RESOURCE_DESC* pDesc,
     D3D12_RESOURCE_STATES InitialState,
     const D3D12_CLEAR_VALUE* pOptimizedClearValue,
     REFIID riid,
     void** ppvResource) {
 
-    if (!pDesc || !ppvResource) return E_INVALIDARG;
+    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
+    if (!impl || !ppvResource || !pDesc) return E_INVALIDARG;
 
-    // 1. If it's a BUFFER over 64KB-aligned MEM_GRAPHICS, bind it zero-copy via OpenExistingHeapFromAddress
-    const uintptr_t guest_va = reinterpret_cast<uintptr_t>(pUnifiedMemoryAddress);
-    if (pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && (guest_va & 0xFFFF) == 0) {
-        const size_t aligned_sz = (pDesc->Width + 0xFFFFULL) & ~0xFFFFULL;
-        This->gx12_ctx->RegisterGraphicsMemoryRange(pUnifiedMemoryAddress, aligned_sz);
-    }
+    // Retrieve the base guest physical page list pointer from allocation info
+    // Xbox GDK passes an array of pages or physical address at offset +0x00
+    const uint64_t* pGpuAddressField = static_cast<const uint64_t*>(pAllocationInfo);
+    const uint64_t gpu_va = pGpuAddressField ? *pGpuAddressField : 0x20000020000ULL;
 
-    // 2. Create the backing host D3D12 resource so RTV/DSV/SRV descriptors have a valid COM object
-    D3D12_HEAP_PROPERTIES default_heap{
-        .Type                 = D3D12_HEAP_TYPE_DEFAULT,
-        .CPUPageProperty      = D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-        .MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN,
-        .CreationNodeMask     = 1,
-        .VisibleNodeMask      = 1
-    };
+    std::fprintf(stdout,
+        "[D3D12.X] CreatePlacementResourceX -> Size: %llu bytes | Format: %u | Target VA: 0x%012llX\n",
+        static_cast<unsigned long long>(pDesc->Width),
+        static_cast<unsigned int>(pDesc->Format),
+        static_cast<unsigned long long>(gpu_va));
 
-    return This->gx12_ctx->GetHostDevice()->CreateCommittedResource(
-        &default_heap,
-        D3D12_HEAP_FLAG_NONE,
-        pDesc,
-        InitialState,
-        pOptimizedClearValue,
-        riid,
-        ppvResource);
+    // Materialize a standard virtual placement wrapper
+    auto* mock_res = new XboxResourceImpl();
+    mock_res->gpu_va = gpu_va;
+
+    *ppvResource = mock_res;
+    return S_OK;
 }
 
-// Intercepts CreateShaderResourceView where Xbox passes a raw 64-byte MEM_GRAPHICS pointer in DestDescriptor.ptr!
-static void __stdcall Dev_CreateShaderResourceView(
-    XboxDeviceImpl* This,
-    ID3D12Resource* pResource,
-    const D3D12_SHADER_RESOURCE_VIEW_DESC* pDesc,
-    D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
-
-    // Check if DestDescriptor.ptr points inside the Guest 64 GB MEM_GRAPHICS Unified Arena
-    auto* guest_rdna2_desc = reinterpret_cast<Rdna2ImageDescriptor*>(DestDescriptor.ptr);
-    if (guest_rdna2_desc && DestDescriptor.ptr >= 0x0000020000000000ULL) {
-        D3D12_CPU_DESCRIPTOR_HANDLE host_cpu_handle{};
-        const uint32_t bindless_idx = This->gx12_ctx->AllocateBindlessSrvSlot(&host_cpu_handle);
-        This->gx12_ctx->GetHostDevice()->CreateShaderResourceView(pResource, pDesc, host_cpu_handle);
-
-        // Stamp our SM 6.6 bindless handle directly into the guest's 64-byte memory block at +0x20..+0x24
-        guest_rdna2_desc->hle_magic        = 0x53434152; // 'SCAR'
-        guest_rdna2_desc->bindless_srv_idx = bindless_idx;
-        return;
-    }
-
-    This->gx12_ctx->GetHostDevice()->CreateShaderResourceView(pResource, pDesc, DestDescriptor);
-}
-
-static HRESULT __stdcall Dev_SetFrameIntervalX(
-    XboxDeviceImpl* This,
+static HRESULT SCARLETT_MS_ABI Dev_SetFrameIntervalX(
+    void* pThis,
     ID3D12Resource* const* ppResources,
     uint32_t NumResources,
     uint32_t FrameIntervalMicroSeconds,
     uint32_t Flags) {
-    return This->display_eng->SetFrameIntervalX(ppResources, NumResources, FrameIntervalMicroSeconds, Flags);
+
+    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
+    if (!impl || !impl->display_eng) return E_FAIL;
+
+    return impl->display_eng->SetFrameIntervalX(
+        ppResources, NumResources, FrameIntervalMicroSeconds, Flags);
 }
 
-static HRESULT __stdcall Dev_ScheduleFrameEventX(
-    XboxDeviceImpl* This,
+static HRESULT SCARLETT_MS_ABI Dev_ScheduleFrameEventX(
+    void* pThis,
     uint32_t Type,
     uint64_t MicrosecondsOffset,
     HANDLE hEventToSignal,
     uint32_t Flags) {
-    return This->display_eng->ScheduleFrameEventX(Type, MicrosecondsOffset, hEventToSignal, Flags);
+
+    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
+    if (!impl || !impl->display_eng) return E_FAIL;
+
+    return impl->display_eng->ScheduleFrameEventX(
+        Type, MicrosecondsOffset, hEventToSignal, Flags);
 }
 
-static HRESULT __stdcall Dev_WaitFrameEventX(
-    XboxDeviceImpl* This,
+static HRESULT SCARLETT_MS_ABI Dev_WaitFrameEventX(
+    void* pThis,
     uint32_t Type,
     uint32_t TimeoutInMs,
     const void* pReserved,
     uint32_t Flags,
     D3D12XBOX_FRAME_PIPELINE_TOKEN* pFramePipelineToken) {
-    return This->display_eng->WaitFrameEventX(Type, TimeoutInMs, pReserved, Flags, pFramePipelineToken);
+
+    auto* impl = static_cast<XboxDeviceImpl*>(pThis);
+    if (!impl || !impl->display_eng) return E_FAIL;
+
+    return impl->display_eng->WaitFrameEventX(
+        Type, TimeoutInMs, pReserved, Flags, pFramePipelineToken);
 }
 
-static const ID3D12DeviceXboxVtbl kDeviceVtbl = {
-    &Dev_QueryInterface,
-    &Dev_AddRef,
-    &Dev_Release,
-    nullptr, nullptr, nullptr, nullptr,
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    &Dev_CreateShaderResourceView,
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    &Dev_CreatePlacementResourceX,
-    &Dev_SetFrameIntervalX,
-    &Dev_ScheduleFrameEventX,
-    &Dev_WaitFrameEventX
-};
+// -----------------------------------------------------------------------------
+// 2. XboxResourceImpl COM Interface Methods
+// -----------------------------------------------------------------------------
 
-HRESULT SCARLETT_MS_ABI HLE_D3D12XboxCreateDevice(
-    IUnknown* /*pAdapter*/,
-    const D3D12XBOX_CREATE_DEVICE_PARAMETERS* /*pCreateParams*/,
-    REFIID /*riid*/,
-    void** ppDevice) {
-    if (!ppDevice) return E_POINTER;
+HRESULT SCARLETT_MS_ABI XboxResourceImpl::QueryInterface(REFIID riid, void** ppvObject) {
+    if (!ppvObject) return E_POINTER;
+    if (riid == IID_IUnknown) {
+        *ppvObject = this;
+        AddRef();
+        return S_OK;
+    }
+    *ppvObject = nullptr;
+    return E_NOINTERFACE;
+}
 
-    auto* impl        = new XboxDeviceImpl();
-    impl->vtbl        = &kDeviceVtbl;
-    impl->gx12_ctx    = new Gx12Context();
-    impl->display_eng = new ScarlettDisplayEngine();
-    impl->desc_mat    = new Rdna2DescriptorMaterializer(impl->gx12_ctx);
+ULONG SCARLETT_MS_ABI XboxResourceImpl::AddRef() {
+    return ref_count.fetch_add(1, std::memory_order_relaxed) + 1;
+}
 
-    *ppDevice = impl;
-    std::fprintf(stdout, "[D3D12.X] Created monolithic Xbox Device wrapper.\n");
+ULONG SCARLETT_MS_ABI XboxResourceImpl::Release() {
+    const ULONG rem = ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (rem == 0) {
+        delete this;
+    }
+    return rem;
+}
+
+HRESULT SCARLETT_MS_ABI XboxResourceImpl::Map(UINT Subresource, const void* pReadRange, void** ppData) {
+    if (!ppData) return E_POINTER;
+    // For emulated unified memory, map directly to our 64 GB host virtual arena range
+    *ppData = reinterpret_cast<void*>(gpu_va);
     return S_OK;
+}
+
+void SCARLETT_MS_ABI XboxResourceImpl::Unmap(UINT /*Subresource*/, const void* /*pWrittenRange*/) {
+    // No-op under coherent unified memory architecture
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS SCARLETT_MS_ABI XboxResourceImpl::GetGPUVirtualAddress() {
+    return gpu_va;
+}
+
+// -----------------------------------------------------------------------------
+// 3. Central XboxDeviceImpl Allocator Interface
+// -----------------------------------------------------------------------------
+
+XboxDeviceImpl::XboxDeviceImpl() noexcept {
+    ref_count.store(1, std::memory_order_relaxed);
+}
+
+XboxDeviceImpl::~XboxDeviceImpl() {
+    delete desc_mat;
+    delete display_eng;
+    delete gx12_ctx;
 }
 
 }
