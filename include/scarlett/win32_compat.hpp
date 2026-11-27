@@ -1,3 +1,4 @@
+#ifndef SCARLETT_SKIP_WIN32_COMPAT
 #pragma once
 
 #include <cstdint>
@@ -675,3 +676,4 @@ inline BOOL GetFileAttributesExW(
     }
     return TRUE;
 }
+#endif // SCARLETT_SKIP_WIN32_COMPAT

@@ -170,3 +170,7 @@ if(CLANGXX_BIN AND LLVM_DLLTOOL_BIN)
 
     add_custom_target(guest_pe_smoke ALL DEPENDS "${CMAKE_BINARY_DIR}/guest_pe_smoke.exe")
 endif()
+set_source_files_properties(src/shader_lifter/dxil_spirv_compiler.cpp PROPERTIES
+    COMPILE_DEFINITIONS "SCARLETT_SKIP_WIN32_COMPAT"
+    
+)
