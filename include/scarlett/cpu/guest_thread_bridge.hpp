@@ -8,6 +8,9 @@
 namespace scarlett::gx12 {
 class Gx12Context;
 }
+namespace scarlett::loader {
+class PeXvcLoader;
+}
 
 namespace scarlett::cpu {
 
@@ -58,6 +61,7 @@ struct HleBridgeStats {
     uint32_t com_reset_allocator_calls     = 0;
     uint32_t com_swapchain_present_calls   = 0;
     uint32_t com_factory_create_swapchain_calls = 0;
+    uint32_t hle_create_dxgi_factory_calls       = 0;
     uint32_t com_execute_cmdlists_calls     = 0;
     uint32_t last_bound_srv_slot            = 0;
     uint32_t last_sgpr_bound_slot           = 0;
@@ -72,6 +76,8 @@ struct HleBridgeStats {
 void* CreateGuestSwapChain(scarlett::gx12::Gx12Context* gx12, uint32_t buffer_count = 3U);
 
 void* CreateGuestDxgiFactory(scarlett::gx12::Gx12Context* gx12);
+extern "C" __attribute__((ms_abi)) int32_t Hle_CreateDXGIFactory1(const void* riid, void** pp_factory);
+extern "C" __attribute__((ms_abi)) int32_t Hle_CreateDXGIFactory2(uint32_t flags, const void* riid, void** pp_factory);
 
 class GuestThreadContext {
 public:

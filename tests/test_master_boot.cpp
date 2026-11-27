@@ -317,6 +317,17 @@ int main() {
         using FnSwapPresent = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t);
         assert(reinterpret_cast<FnSwapPresent>(static_cast<uintptr_t>(f_sc_vtbl[8]))(factory_sc, 1U, 0U) == 0);
         assert(guest_thread.stats().com_factory_create_swapchain_calls == 1U);
+        using FnCreateFactory1 = int32_t (__attribute__((ms_abi)) *)(const void*, void**);
+        using FnCreateFactory2 = int32_t (__attribute__((ms_abi)) *)(uint32_t, const void*, void**);
+        void* hle_f1 = nullptr;
+        void* hle_f2 = nullptr;
+        assert(reinterpret_cast<FnCreateFactory1>(reinterpret_cast<uintptr_t>(&scarlett::cpu::Hle_CreateDXGIFactory1))(nullptr, &hle_f1) == 0);
+        assert(hle_f1 != nullptr);
+        assert(reinterpret_cast<FnCreateFactory2>(reinterpret_cast<uintptr_t>(&scarlett::cpu::Hle_CreateDXGIFactory2))(0U, nullptr, &hle_f2) == 0);
+        assert(hle_f2 != nullptr);
+        assert(guest_thread.stats().hle_create_dxgi_factory_calls == 2U);
+        std::fprintf(stdout, "[TEST] CreateDXGIFactory1/2 ms_abi Thunks (Calls=%u) Verified.\n\n",
+                     guest_thread.stats().hle_create_dxgi_factory_calls);
         assert(guest_thread.stats().com_swapchain_present_calls == 2U);
         assert(gx12_ctx.GetPresentCount() == 4ULL);
         std::fprintf(stdout, "[TEST] IDXGIFactory::CreateSwapChain ms_abi Thunk (Presents=%llu, FactoryCalls=%u) Verified.\n\n",

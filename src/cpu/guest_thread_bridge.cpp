@@ -1261,6 +1261,24 @@ void* CreateGuestSwapChain(scarlett::gx12::Gx12Context* gx12, uint32_t buffer_co
     sc->buffer_count     = buffer_count;
     return sc;
 }
+extern "C" __attribute__((ms_abi)) int32_t Hle_CreateDXGIFactory1(const void* riid, void** pp_factory) {
+    (void)riid;
+    if (tl_stats) ++tl_stats->hle_create_dxgi_factory_calls;
+    if (!pp_factory) return static_cast<int32_t>(0x80070057U);
+    scarlett::gx12::Gx12Context* gx12 = tl_gx12_ctx;
+    if (!gx12) return static_cast<int32_t>(0x80004005U);
+    void* factory = CreateGuestDxgiFactory(gx12);
+    if (!factory) return static_cast<int32_t>(0x8007000EU);
+    *pp_factory = factory;
+    std::fprintf(stdout, "[HLE_ABI] dxgi!CreateDXGIFactory1 -> Factory=0x%012llX\n",
+                 static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(factory))));
+    return 0;
+}
+
+extern "C" __attribute__((ms_abi)) int32_t Hle_CreateDXGIFactory2(uint32_t flags, const void* riid, void** pp_factory) {
+    (void)flags;
+    return Hle_CreateDXGIFactory1(riid, pp_factory);
+}
 void* CreateGuestDxgiFactory(scarlett::gx12::Gx12Context* gx12) {
     if (!gx12) return nullptr;
     void* blk = AllocComArenaBlock(0x1000);
