@@ -151,4 +151,54 @@ std::string Xs2DivergenceEmulator::WrapForSm66Compilation(const std::string& lif
     return preamble + lifted_body + "\n" + entry;
 }
 
+
+std::string Xs2DivergenceEmulator::WrapForSm66VertexShader(const std::string& lifted_body) {
+    std::string hlsl =
+        "// Scarlett Auto-Generated SM 6.6 RDNA2 Vertex Shader (vs_6_6)\n"
+        "[[vk::binding(0, 0)]] ByteAddressBuffer sgpr_bank : register(t0);\n\n"
+        "struct ScarlettVSOut {\n"
+        "    float4 pos : SV_Position;\n"
+        "    float2 uv  : TEXCOORD0;\n"
+        "};\n\n"
+        "static uint vertex_id;\n"
+        "static float4 exp_pos0;\n"
+        "static float2 exp_param0;\n\n"
+        + lifted_body + "\n\n"
+        "ScarlettVSOut ScarlettVertexMain(uint vid : SV_VertexID) {\n"
+        "    vertex_id = vid;\n"
+        "    exp_pos0 = float4(0.0f, 0.0f, 0.0f, 1.0f);\n"
+        "    exp_param0 = float2(0.0f, 0.0f);\n"
+        "    LiftedVertexEntry();\n"
+        "    ScarlettVSOut o;\n"
+        "    o.pos = exp_pos0;\n"
+        "    o.uv  = exp_param0;\n"
+        "    return o;\n"
+        "}\n";
+    return hlsl;
+}
+
+std::string Xs2DivergenceEmulator::WrapForSm66PixelShader(const std::string& lifted_body) {
+    std::string hlsl =
+        "// Scarlett Auto-Generated SM 6.6 RDNA2 Pixel Shader (ps_6_6)\n"
+        "[[vk::binding(0, 0)]] ByteAddressBuffer sgpr_bank : register(t0);\n\n"
+        "struct ScarlettVSOut {\n"
+        "    float4 pos : SV_Position;\n"
+        "    float2 uv  : TEXCOORD0;\n"
+        "};\n\n"
+        "static uint s17;\n"
+        "static uint s19;\n"
+        "static float2 interp_uv;\n"
+        "static float4 exp_mrt0;\n\n"
+        + lifted_body + "\n\n"
+        "float4 ScarlettPixelMain(ScarlettVSOut pin) : SV_Target0 {\n"
+        "    s17 = sgpr_bank.Load(17 * 4);\n"
+        "    s19 = sgpr_bank.Load(19 * 4);\n"
+        "    interp_uv = pin.uv;\n"
+        "    exp_mrt0 = float4(0.0f, 0.0f, 0.0f, 1.0f);\n"
+        "    LiftedPixelEntry();\n"
+        "    return exp_mrt0;\n"
+        "}\n";
+    return hlsl;
+}
+
 } // namespace scarlett::shader_lifter

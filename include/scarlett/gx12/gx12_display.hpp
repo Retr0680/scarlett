@@ -116,6 +116,10 @@ public:
         const void* pixel_data,
         size_t byte_size);
 
+    [[nodiscard]] bool RenderBindlessTexturedQuad(
+        uint32_t texture_slot,
+        uint32_t sampler_slot = 1);
+
     [[nodiscard]] bool ExecuteGuestComputeDispatch(
         std::span<const uint32_t> rdna2_microcode,
         uint32_t group_x,

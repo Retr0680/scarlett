@@ -29,6 +29,12 @@ public:
     // with SGPR/VGPR register banks and bindless descriptor heaps for DXC -> SPIR-V.
     [[nodiscard]] static std::string WrapForSm66Compilation(const std::string& lifted_body);
 
+    // Wraps lifted RDNA2 VS instructions (exp pos0 / exp param0) into SM 6.6 vs_6_6 HLSL.
+    [[nodiscard]] static std::string WrapForSm66VertexShader(const std::string& lifted_body);
+
+    // Wraps lifted RDNA2 PS instructions (v_interp / MIMG / exp mrt0) into SM 6.6 ps_6_6 HLSL.
+    [[nodiscard]] static std::string WrapForSm66PixelShader(const std::string& lifted_body);
+
 private:
     std::vector<DivergentStackFrame> divergence_stack_;
     uint32_t indent_level_ = 2;

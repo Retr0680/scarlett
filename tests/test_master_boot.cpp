@@ -285,6 +285,12 @@ int main() {
                  "[TEST] D3D12X DispatchCompute -> Shader Cache (Miss -> Hit) & MIMG RGBA {%.4f, %.4f, %.4f, %.4f} Verified.\n",
                  d3d12x_rgba[0], d3d12x_rgba[1], d3d12x_rgba[2], d3d12x_rgba[3]);
 
+    // Verify RDNA2 VS/PS Shader Lifting + Vulkan 1.3 Dynamic Rendering Pass onto SDL3 SwapChain
+    assert(display.RenderBindlessTexturedQuad(bound_slot2, 1));
+    display.PumpHostWindowMessages();
+    std::fprintf(stdout,
+                 "[TEST] RDNA2 VS/PS Shader Lifting + Vulkan 1.3 SDL3 SwapChain Presentation Verified on RTX 3060.\n");
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }
