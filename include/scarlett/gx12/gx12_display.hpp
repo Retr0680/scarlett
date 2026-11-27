@@ -85,6 +85,11 @@ public:
     [[nodiscard]] VramBudgetManager* VramBudget() noexcept { return vk_vram_budget_.get(); }
     [[nodiscard]] VkDevice Device() const noexcept { return vk_device_; }
     [[nodiscard]] VkShaderModule CreateShaderModuleFromSpirv(const std::vector<uint32_t>& spirv_words) const;
+    [[nodiscard]] bool DispatchWave64ComputeShader(
+        VkShaderModule compute_module,
+        const char* entry_point,
+        const std::vector<uint32_t>& sgpr_init,
+        std::vector<uint32_t>& vgpr_inout) const;
 
 private:
     bool InitVulkanBackend(uint32_t width, uint32_t height);

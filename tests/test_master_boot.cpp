@@ -185,6 +185,24 @@ int main() {
     assert(spv_res.success && !spv_res.spirv_words.empty() && spv_res.spirv_words[0] == 0x07230203u);
     VkShaderModule vk_module = display.CreateShaderModuleFromSpirv(spv_res.spirv_words);
     assert(vk_module != VK_NULL_HANDLE);
+    std::vector<uint32_t> sgpr_bank(128, 0u);
+    sgpr_bank[17]  = 0xDEADBEEFu;
+    sgpr_bank[19]  = 0x1337C0DEu;
+    sgpr_bank[106] = 0x00000000u; // EXEC mask = 0 -> takes else reconvergence branch cleanly without unbound texture fetch
+    sgpr_bank[107] = 0x00000000u;
+
+    std::vector<uint32_t> vgpr_bank(64 * 4, 0u);
+    bool dispatched = display.DispatchWave64ComputeShader(
+        vk_module, "ScarlettWave64ComputeMain", sgpr_bank, vgpr_bank);
+    assert(dispatched);
+    const uint32_t expected_xor = 0xDEADBEEFu ^ 0x1337C0DEu;
+    std::fprintf(stdout, "[GX12_COMPUTE] Readback lane[0] = {0x%08X, 0x%08X, 0x%08X, 0x%08X} (expected 0x%08X)\n", vgpr_bank[0], vgpr_bank[1], vgpr_bank[2], vgpr_bank[3], expected_xor);
+    for (uint32_t lane = 0; lane < 64; ++lane) {
+        assert(vgpr_bank[lane * 4 + 2] == expected_xor);
+    }
+    std::fprintf(stdout,
+                 "[TEST] RTX 3060 Wave64 Compute Dispatch & VGPR Readback Verified (lane[0]=0x%08X, lane[63]=0x%08X).\n",
+                 vgpr_bank[2], vgpr_bank[63 * 4 + 2]);
     vkDestroyShaderModule(display.Device(), vk_module, nullptr);
     std::fprintf(stdout,
                  "[TEST] End-to-End RDNA2 HLSL -> SPIR-V (%zu words, magic=0x%08X) -> VkShaderModule OK on RTX 3060.\n",

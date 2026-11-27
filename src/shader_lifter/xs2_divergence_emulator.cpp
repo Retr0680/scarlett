@@ -125,8 +125,8 @@ std::string Xs2DivergenceEmulator::EmulateDivergence(
 std::string Xs2DivergenceEmulator::WrapForSm66Compilation(const std::string& lifted_body) {
     std::string preamble =
         "// Scarlett Auto-Generated SM 6.6 Wave64 Execution Wrapper\n"
-        "ByteAddressBuffer sgpr_bank : register(t0);\n"
-        "RWByteAddressBuffer vgpr_bank : register(u0);\n"
+        "[[vk::binding(0, 0)]] ByteAddressBuffer sgpr_bank : register(t0);\n"
+        "[[vk::binding(1, 0)]] RWByteAddressBuffer vgpr_bank : register(u0);\n"
         "static uint s17;\n"
         "static uint s19;\n"
         "static uint2 s106;\n"
