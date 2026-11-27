@@ -11,7 +11,7 @@ namespace scarlett::gx12 {
 
 class VramBudgetManager {
 public:
-    VramBudgetManager(vk::Device device, vk::PhysicalDevice physicalDevice);
+    VramBudgetManager(vk::Instance instance, vk::PhysicalDevice physicalDevice, vk::Device device);
     ~VramBudgetManager();
 
     void UpdateBudget();
@@ -24,7 +24,7 @@ private:
     VmaAllocator vmaAllocator_;
     std::unordered_map<uint64_t, VmaAllocation> allocations_;
     std::atomic<uint64_t> lastUsedFrame_{0};
-    size_t deviceLocalCap_ = 5120 * 1024 * 1024; // 5.0 GB
+    size_t deviceLocalCap_ = 5120ULL * 1024ULL * 1024ULL; // 5.0 GB
     size_t hostVisibleCap_ = 1024 * 1024 * 1024; // 1.0 GB
 };
 
