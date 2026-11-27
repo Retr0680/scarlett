@@ -2,7 +2,7 @@
 #define SCARLETT_GX12_VRAM_BUDGET_HPP
 
 #include <vulkan/vulkan.hpp>
-#include <vma/vk_mem_alloc.h>
+#include <vk_mem_alloc.h>
 #include <atomic>
 #include <unordered_map>
 #include <vector>

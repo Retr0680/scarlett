@@ -101,8 +101,9 @@ add_library(scarlett_runtime STATIC
 target_include_directories(scarlett_runtime PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${SHIM_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vma"  # <--- Added line
 )
-target_link_libraries(scarlett_runtime PUBLIC pthread dl)
+target_link_libraries(scarlett_runtime PUBLIC pthread dl Vulkan::Vulkan)
 
 # -----------------------------------------------------------------------------
 # Executables
