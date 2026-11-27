@@ -558,8 +558,7 @@ bool ScarlettDisplayEngine::RegisterBindlessBuffer(
     std::memcpy(mapped, data, byte_size);
     vkUnmapMemory(vk_device_, vk_mem);
     bindless_buffers_[slot] = BindlessBufferResource{vk_buf, vk_mem, mr.size};
-    std::fprintf(stdout, "[GX12_HEAP] Registered Bindless ByteAddressBuffer -> ResourceDescriptorHeap[%u] (%zu bytes).
-", slot, byte_size);
+    std::fprintf(stdout, "[GX12_HEAP] Registered Bindless ByteAddressBuffer -> ResourceDescriptorHeap[%u] (%zu bytes).\n", slot, byte_size);
     return true;
 }
 
@@ -1371,7 +1370,7 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDraw(
         if (!compiler.IsAvailable()) return false;
         auto vs_spv = compiler.CompileHlslToSpirv(vs_hlsl, L"ScarlettVertexMain", L"vs_6_6");
         auto ps_spv = compiler.CompileHlslToSpirv(ps_hlsl, L"ScarlettPixelMain", L"ps_6_6");
-        if (!vs_spv.success || !ps_spv.success) return false;
+        if (!vs_spv.success || !ps_spv.success) { std::fprintf(stderr, "[GX12_GFX_CACHE] DXC error: VS=%s | PS=%s\n", vs_spv.diagnostics.c_str(), ps_spv.diagnostics.c_str()); return false; }
 
         VkShaderModule vs_mod = CreateShaderModuleFromSpirv(vs_spv.spirv_words);
         VkShaderModule ps_mod = CreateShaderModuleFromSpirv(ps_spv.spirv_words);

@@ -359,9 +359,7 @@ int main() {
     assert(gx12_ctx.DrawInstanced(6, 1, 0, 0, &mubuf_cache_hit));
     assert(mubuf_cache_hit);
     display.PumpHostWindowMessages();
-    std::fprintf(stdout, "[TEST] Guest V# Vertex Buffer -> RDNA2 MUBUF VS Lifting -> RTX 3060 SwapChain Verified.
-
-");
+    std::fprintf(stdout, "[TEST] Guest V# Vertex Buffer -> RDNA2 MUBUF VS Lifting -> RTX 3060 SwapChain Verified.\n\n");
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }

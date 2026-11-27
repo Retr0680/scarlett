@@ -235,8 +235,7 @@ uint32_t Gx12Context::RegisterRdna2Buffer(
             return 0;
         }
     }
-    std::fprintf(stdout, "[GX12_V#] Bound Guest V# Vertex Buffer (GuestVA=0x%012llX, %zu bytes) -> Bindless Slot #%u.
-",
+    std::fprintf(stdout, "[GX12_V#] Bound Guest V# Vertex Buffer (GuestVA=0x%012llX, %zu bytes) -> Bindless Slot #%u.\n",
                  static_cast<unsigned long long>(guest_gpu_va), byte_size, slot);
     return slot;
 }

@@ -134,36 +134,23 @@ std::string Xs2DivergenceEmulator::LiftVertexShader(
         for (const auto& inst : block->instructions) {
             if (inst.op_type == Rdna2OpcodeType::MubufLoad && (inst.buf_dst + 3) < 16) {
                 const uint32_t v_bindless_sgpr = inst.buf_srsrc + 3;
-                hlsl << "    // " << inst.disassembly << "
-";
-                hlsl << "    ByteAddressBuffer vbuf_" << inst.pc_offset << " = ResourceDescriptorHeap[s" << v_bindless_sgpr << "];
-";
+                hlsl << "    // " << inst.disassembly << "\n";
+                hlsl << "    ByteAddressBuffer vbuf_" << inst.pc_offset << " = ResourceDescriptorHeap[s" << v_bindless_sgpr << "];\n";
                 hlsl << "    uint addr_" << inst.pc_offset << " = "
                      << (inst.buf_idxen ? ("(uint(v[" + std::to_string(inst.buf_vaddr & 0xFu) + "]) * 16u) + ") : "")
-                     << inst.buf_offset << "u;
-";
-                hlsl << "    float4 vdata_" << inst.pc_offset << " = asfloat(vbuf_" << inst.pc_offset << ".Load4(addr_" << inst.pc_offset << "));
-";
-                hlsl << "    v[" << (inst.buf_dst + 0) << "] = vdata_" << inst.pc_offset << ".x;
-";
-                hlsl << "    v[" << (inst.buf_dst + 1) << "] = vdata_" << inst.pc_offset << ".y;
-";
-                hlsl << "    v[" << (inst.buf_dst + 2) << "] = vdata_" << inst.pc_offset << ".z;
-";
-                hlsl << "    v[" << (inst.buf_dst + 3) << "] = vdata_" << inst.pc_offset << ".w;
-";
+                     << inst.buf_offset << "u;\n";
+                hlsl << "    float4 vdata_" << inst.pc_offset << " = asfloat(vbuf_" << inst.pc_offset << ".Load4(addr_" << inst.pc_offset << "));\n";
+                hlsl << "    v[" << (inst.buf_dst + 0) << "] = vdata_" << inst.pc_offset << ".x;\n";
+                hlsl << "    v[" << (inst.buf_dst + 1) << "] = vdata_" << inst.pc_offset << ".y;\n";
+                hlsl << "    v[" << (inst.buf_dst + 2) << "] = vdata_" << inst.pc_offset << ".z;\n";
+                hlsl << "    v[" << (inst.buf_dst + 3) << "] = vdata_" << inst.pc_offset << ".w;\n";
             } else if (inst.op_type == Rdna2OpcodeType::SmemBufferLoad) {
                 const uint32_t v_bindless_sgpr = inst.buf_srsrc + 3;
-                hlsl << "    // " << inst.disassembly << "
-";
-                hlsl << "    ByteAddressBuffer cbuf_" << inst.pc_offset << " = ResourceDescriptorHeap[s" << v_bindless_sgpr << "];
-";
-                hlsl << "    uint4 cdata_" << inst.pc_offset << " = cbuf_" << inst.pc_offset << ".Load4(" << inst.buf_offset << "u);
-";
-                hlsl << "    v[12] = asfloat(cdata_" << inst.pc_offset << ".x); v[13] = asfloat(cdata_" << inst.pc_offset << ".y);
-";
-                hlsl << "    v[14] = asfloat(cdata_" << inst.pc_offset << ".z); v[15] = asfloat(cdata_" << inst.pc_offset << ".w);
-";
+                hlsl << "    // " << inst.disassembly << "\n";
+                hlsl << "    ByteAddressBuffer cbuf_" << inst.pc_offset << " = ResourceDescriptorHeap[s" << v_bindless_sgpr << "];\n";
+                hlsl << "    uint4 cdata_" << inst.pc_offset << " = cbuf_" << inst.pc_offset << ".Load4(" << inst.buf_offset << "u);\n";
+                hlsl << "    v[12] = asfloat(cdata_" << inst.pc_offset << ".x); v[13] = asfloat(cdata_" << inst.pc_offset << ".y);\n";
+                hlsl << "    v[14] = asfloat(cdata_" << inst.pc_offset << ".z); v[15] = asfloat(cdata_" << inst.pc_offset << ".w);\n";
             } else if (inst.op_type == Rdna2OpcodeType::VopAlu && inst.alu_vdst < 16) {
                 hlsl << "    // " << inst.disassembly << "\n";
                 hlsl << "    v[" << static_cast<uint32_t>(inst.alu_vdst) << "] = " << inst.alu_expr << ";\n";
@@ -269,11 +256,15 @@ std::string Xs2DivergenceEmulator::WrapForSm66VertexShader(const std::string& li
         "    float4 pos : SV_Position;\n"
         "    float2 uv  : TEXCOORD0;\n"
         "};\n\n"
+        "static uint s3;\n"
+        "static uint s7;\n"
         "static uint vertex_id;\n"
         "static float4 exp_pos0;\n"
         "static float2 exp_param0;\n\n"
         + lifted_body + "\n\n"
         "ScarlettVSOut ScarlettVertexMain(uint vid : SV_VertexID) {\n"
+        "    s3 = sgpr_bank.Load(3 * 4);\n"
+        "    s7 = sgpr_bank.Load(7 * 4);\n"
         "    vertex_id = vid;\n"
         "    exp_pos0 = float4(0.0f, 0.0f, 0.0f, 1.0f);\n"
         "    exp_param0 = float2(0.0f, 0.0f);\n"
