@@ -5,6 +5,10 @@
 #include <cstdint>
 #include <string>
 
+namespace scarlett::gx12 {
+class Gx12Context;
+}
+
 namespace scarlett::cpu {
 
 struct GuestTeb {
@@ -51,6 +55,8 @@ struct HleBridgeStats {
     uint32_t com_dispatch_calls             = 0;
     uint32_t com_close_cmdlist_calls      = 0;
     uint32_t com_reset_cmdlist_calls       = 0;
+    uint32_t com_reset_allocator_calls     = 0;
+    uint32_t com_swapchain_present_calls   = 0;
     uint32_t com_execute_cmdlists_calls     = 0;
     uint32_t last_bound_srv_slot            = 0;
     uint32_t last_sgpr_bound_slot           = 0;
@@ -61,6 +67,8 @@ struct HleBridgeStats {
     uint64_t last_fence_value               = 0;
     uint64_t last_device_handle             = 0;
 };
+
+void* CreateGuestSwapChain(scarlett::gx12::Gx12Context* gx12, uint32_t buffer_count = 3U);
 
 class GuestThreadContext {
 public:

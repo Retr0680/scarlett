@@ -1,3 +1,6 @@
+#include <thread>
+#include <chrono>
+#include <atomic>
 #include "scarlett/gx12/gx12_device.hpp"
 #include "scarlett/gx12/gx12_display.hpp"
 #include <cstring>
@@ -404,4 +407,28 @@ bool Gx12Context::ExecutePm4CommandBuffer(
     return true;
 }
 
+} // namespace scarlett::gx12
+
+namespace scarlett::gx12 {
+bool Gx12Context::PresentFrame(uint32_t sync_interval) {
+    const uint32_t clamped_interval = (sync_interval > 4U) ? 4U : sync_interval;
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (clamped_interval > 0U && last_present_ns_ > 0) {
+        const int64_t target_period_ns = static_cast<int64_t>(clamped_interval) * 16666667LL;
+        const int64_t elapsed_ns = now_ns - last_present_ns_;
+        if (elapsed_ns > 0 && elapsed_ns < target_period_ns) {
+            const int64_t rem_ns = target_period_ns - elapsed_ns;
+            if (rem_ns > 0 && rem_ns < 5000000LL) {
+                std::this_thread::sleep_for(std::chrono::nanoseconds(rem_ns));
+            }        }    }
+    last_present_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    frame_pacing_waits_.fetch_add(1ULL, std::memory_order_acq_rel);
+    const uint64_t count = present_count_.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+    const uint32_t next_idx = (current_frame_index_.load(std::memory_order_acquire) + 1U) % 3U;
+    current_frame_index_.store(next_idx, std::memory_order_release);
+    last_sync_interval_.store(clamped_interval, std::memory_order_release);
+    std::fprintf(stdout, "[GX12_PRESENT] Frame=%u PresentCount=%llu SyncInterval=%u PacingWaits=%llu\n", next_idx, static_cast<unsigned long long>(count), clamped_interval, static_cast<unsigned long long>(frame_pacing_waits_.load(std::memory_order_acquire)));
+    return true;
+}
 } // namespace scarlett::gx12

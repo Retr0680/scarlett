@@ -180,6 +180,12 @@ struct RecordedCmd {
     std::vector<uint32_t> constants{};
 };
 
+struct GuestCmdAllocatorObject {
+    GuestComHeader header;
+    uint32_t       type = 0;
+    uint32_t       reset_count = 0;
+};
+
 struct GuestCmdListObject {
     GuestComHeader header;
     GuestRootSignatureObject*  bound_root_sig         = nullptr;
@@ -515,6 +521,22 @@ extern "C" __attribute__((ms_abi)) int32_t CmdList_Reset(void* self, void* p_all
     return 0;
 }
 
+struct GuestSwapChainObject {
+    GuestComHeader header;
+    uint32_t       buffer_count = 3U;
+};
+
+extern "C" __attribute__((ms_abi)) int32_t SwapChain_Present(void* self, uint32_t sync_interval, uint32_t flags) {
+    (void)flags;
+    auto* sc = static_cast<GuestSwapChainObject*>(self);
+    if (tl_stats) ++tl_stats->com_swapchain_present_calls;
+    if (!sc || !sc->header.gx12) return static_cast<int32_t>(0x80070057U);
+    if (!sc->header.gx12->PresentFrame(sync_interval)) return static_cast<int32_t>(0x80004005U);
+    std::fprintf(stdout, "[COM_VTBL] IDXGISwapChain::Present(SwapChain=0x%012llX, SyncInterval=%u, Flags=0x%X) -> OK.\n",
+                 static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(sc))),
+                 sync_interval, flags);
+    return 0;
+}
 // ID3D12CommandQueue vtable methods (Slot 10 = ExecuteCommandLists, Slot 14 = Signal, Slot 15 = Wait)
 extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
     void* self, uint32_t num_cmd_lists, void* const* pp_cmd_lists) {
@@ -646,6 +668,41 @@ extern "C" __attribute__((ms_abi)) int32_t Queue_Wait(void* self, void* p_fence,
 }
 
 // ID3D12Device vtable methods
+extern "C" __attribute__((ms_abi)) int32_t Alloc_Reset(void* self) {
+    auto* alloc = static_cast<GuestCmdAllocatorObject*>(self);
+    if (tl_stats) ++tl_stats->com_reset_allocator_calls;
+    if (!alloc) return static_cast<int32_t>(0x80070057U);
+    if (alloc->header.gx12) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    ++alloc->reset_count;
+    std::fprintf(stdout, "[COM_VTBL] ID3D12CommandAllocator::Reset(Alloc=0x%012llX, Count=%u) -> Recycled on Gx12Context.\n", static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(alloc))), alloc->reset_count);
+    return 0;
+}
+
+extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommandAllocator(void* self, uint32_t type, const void* riid, void** pp_cmd_allocator) {
+    (void)riid;
+    auto* dev = static_cast<GuestComHeader*>(self);
+    if (!dev || !pp_cmd_allocator) return static_cast<int32_t>(0x80070057U);
+    void* blk = AllocComArenaBlock(0x1000);
+    if (!blk) return static_cast<int32_t>(0x8007000EU);
+    auto* alloc = new (blk) GuestCmdAllocatorObject{};
+    auto* vtbl  = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(blk) + 0x100);
+    for (int i = 0; i < 16; ++i) vtbl[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_NotImplemented));
+    vtbl[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_QueryInterface));
+    vtbl[1] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_AddRef));
+    vtbl[2] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_Release));
+    vtbl[8] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Alloc_Reset));
+    alloc->header.lp_vtbl   = vtbl;
+    alloc->header.ref_count = 1U;
+    alloc->header.magic     = 0x44334131U;
+    alloc->header.gx12      = dev->gx12;
+    alloc->type             = type;
+    *pp_cmd_allocator       = alloc;
+    std::fprintf(stdout, "[COM_VTBL] ID3D12Device::CreateCommandAllocator(Type=%u) -> AllocHandle=0x%012llX\n", type, static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(alloc))));
+    return 0;
+}
+
 extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommandQueue(
     void* self, const void* p_desc, const void* riid, void** pp_command_queue) {
     (void)p_desc;
@@ -1072,6 +1129,7 @@ extern "C" __attribute__((ms_abi)) int32_t HleMsAbi_D3D12XboxCreateDevice(
     vtbl[1]  = reinterpret_cast<uint64_t>(&Com_AddRef);
     vtbl[2]  = reinterpret_cast<uint64_t>(&Com_Release);
     vtbl[8]  = reinterpret_cast<uint64_t>(&Dev_CreateCommandQueue);
+    vtbl[9]  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Dev_CreateCommandAllocator));
     vtbl[10] = reinterpret_cast<uint64_t>(&Dev_CreateGraphicsPipelineState);
     vtbl[11] = reinterpret_cast<uint64_t>(&Dev_CreateComputePipelineState);
     vtbl[12] = reinterpret_cast<uint64_t>(&Dev_CreateCommandList);
@@ -1162,4 +1220,23 @@ uint64_t GuestThreadContext::ExecuteEntryPoint(uint64_t entry_point_va, uint64_t
     return ret;
 }
 
+void* CreateGuestSwapChain(scarlett::gx12::Gx12Context* gx12, uint32_t buffer_count) {
+    if (!gx12) return nullptr;
+    void* blk = AllocComArenaBlock(0x1000);
+    if (!blk) return nullptr;
+    auto* sc   = new (blk) GuestSwapChainObject{};
+    auto* vtbl = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(blk) + 0x100);
+    for (int i = 0; i < 16; ++i) vtbl[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_NotImplemented));
+    vtbl[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_QueryInterface));
+    vtbl[1] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_AddRef));
+    vtbl[2] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_Release));
+    vtbl[8] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&SwapChain_Present));
+    sc->header.lp_vtbl   = vtbl;
+    sc->header.ref_count = 1U;
+    sc->header.magic     = 0x44584749U;
+    sc->header.gx12      = gx12;
+    sc->buffer_count     = buffer_count;
+    return sc;
+}
 } // namespace scarlett::cpu
+

@@ -157,6 +157,10 @@ int main() {
         using FnCreateSrv        = void (__attribute__((ms_abi)) *)(void*, void*, const void*, uint64_t);
         using FnCreateRes        = int32_t (__attribute__((ms_abi)) *)(void*, const void*, uint32_t, const void*, uint32_t, const void*, const void*, void**);
 
+        using FnCreateAlloc = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, void**);
+        using FnResetAlloc  = int32_t (__attribute__((ms_abi)) *)(void*);
+        void* cmd_alloc = nullptr;
+        assert(reinterpret_cast<FnCreateAlloc>(static_cast<uintptr_t>(reinterpret_cast<const uint64_t*>(dev_vtbl)[9]))(dev_com, 0U, nullptr, &cmd_alloc) == 0 && cmd_alloc != nullptr);
         void* cmd_queue = nullptr;
         assert(reinterpret_cast<FnCreateQueue>(dev_vtbl[8])(dev_com, nullptr, nullptr, &cmd_queue) == 0 && cmd_queue != nullptr);
 
@@ -262,7 +266,9 @@ int main() {
         void* lists[1] = {cmd_list};
         reinterpret_cast<FnExecLists>(q_vtbl[10])(cmd_queue, 1U, lists);
         assert(std::memcmp(mapped_dst, mapped_src, 16) == 0);
-        assert(reinterpret_cast<FnResetCmdList>(static_cast<uintptr_t>(reinterpret_cast<const uint64_t*>(cl_vtbl)[4]))(cmd_list, nullptr, pso_obj) == 0);
+        assert(reinterpret_cast<FnResetAlloc>(static_cast<uintptr_t>(reinterpret_cast<const uint64_t*>(*reinterpret_cast<const uint64_t* const*>(cmd_alloc))[8]))(cmd_alloc) == 0);
+        assert(reinterpret_cast<FnResetCmdList>(static_cast<uintptr_t>(reinterpret_cast<const uint64_t*>(cl_vtbl)[4]))(cmd_list, cmd_alloc, pso_obj) == 0);
+        assert(guest_thread.stats().com_reset_allocator_calls == 1U);
         assert(reinterpret_cast<FnCloseCmdList>(static_cast<uintptr_t>(reinterpret_cast<const uint64_t*>(cl_vtbl)[9]))(cmd_list) == 0);
         assert(guest_thread.stats().com_close_cmdlist_calls == 2U);
         assert(guest_thread.stats().com_reset_cmdlist_calls == 1U);
@@ -276,6 +282,38 @@ int main() {
         assert(reinterpret_cast<FnFenceSignal>(f_vtbl[8])(fence_obj, 77ULL) == 0);
         assert(reinterpret_cast<FnQueueWait>(q_vtbl[15])(cmd_queue, fence_obj, 77ULL) == 0);
         assert(reinterpret_cast<FnSetEventOnComp>(f_vtbl[9])(fence_obj, 77ULL, nullptr) == 0);
+        assert(gx12_ctx.PresentFrame(1U));
+        assert(reinterpret_cast<FnGetCompletedVal>(f_vtbl[7])(fence_obj) == 77ULL);
+        assert(reinterpret_cast<FnResetAlloc>(static_cast<uintptr_t>(reinterpret_cast<const uint64_t*>(*reinterpret_cast<const uint64_t* const*>(cmd_alloc))[8]))(cmd_alloc) == 0);
+        assert(reinterpret_cast<FnResetCmdList>(static_cast<uintptr_t>(reinterpret_cast<const uint64_t*>(cl_vtbl)[4]))(cmd_list, cmd_alloc, pso_obj) == 0);
+        reinterpret_cast<FnCopyBufRegion>(cl_vtbl[48])(cmd_list, dst_buf, 32ULL, src_buf, 0ULL, 16ULL);
+        assert(reinterpret_cast<FnCloseCmdList>(static_cast<uintptr_t>(reinterpret_cast<const uint64_t*>(cl_vtbl)[9]))(cmd_list) == 0);
+        reinterpret_cast<FnExecLists>(q_vtbl[10])(cmd_queue, 1U, lists);
+        assert(reinterpret_cast<FnSignal>(q_vtbl[14])(cmd_queue, fence_obj, 120ULL) == 0);
+        assert(reinterpret_cast<FnGetCompletedVal>(f_vtbl[7])(fence_obj) == 120ULL);
+        assert(reinterpret_cast<FnFenceSignal>(f_vtbl[8])(fence_obj, 155ULL) == 0);
+        assert(reinterpret_cast<FnQueueWait>(q_vtbl[15])(cmd_queue, fence_obj, 155ULL) == 0);
+        assert(reinterpret_cast<FnGetCompletedVal>(f_vtbl[7])(fence_obj) == 155ULL);
+        assert(guest_thread.stats().com_reset_allocator_calls == 2U);
+        assert(guest_thread.stats().com_reset_cmdlist_calls == 2U);
+        assert(guest_thread.stats().com_close_cmdlist_calls == 3U);
+        assert(gx12_ctx.PresentFrame(1U));
+        assert(gx12_ctx.GetPresentCount() == 2ULL);
+        void* swap_chain = scarlett::cpu::CreateGuestSwapChain(&gx12_ctx, 3U);
+        assert(swap_chain != nullptr);
+        const auto* sc_vtbl = *reinterpret_cast<const uint64_t* const*>(swap_chain);
+        using FnSwapPresent = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t);
+        assert(reinterpret_cast<FnSwapPresent>(static_cast<uintptr_t>(sc_vtbl[8]))(swap_chain, 1U, 0U) == 0);
+        assert(gx12_ctx.GetPresentCount() == 3ULL);
+        assert(guest_thread.stats().com_swapchain_present_calls == 1U);
+        std::fprintf(stdout, "[TEST] IDXGISwapChain::Present ms_abi Thunk (Presents=%llu, Calls=%u) Verified.\n\n",
+                     static_cast<unsigned long long>(gx12_ctx.GetPresentCount()),
+                     guest_thread.stats().com_swapchain_present_calls);
+        assert(gx12_ctx.GetFramePacingWaits() == 3ULL);
+        assert(gx12_ctx.GetCurrentFrameIndex() == 0U);
+        assert(gx12_ctx.GetCurrentFrameIndex() == 0U);
+        std::fprintf(stdout, "[TEST] Swapchain Present & Frame Pacing (Presents=%llu, Waits=%llu, FrameIdx=%u) Verified.\n\n", static_cast<unsigned long long>(gx12_ctx.GetPresentCount()), static_cast<unsigned long long>(gx12_ctx.GetFramePacingWaits()), gx12_ctx.GetCurrentFrameIndex());
+        std::fprintf(stdout, "[TEST] Multi-Frame Fence (F1=77 -> F2=120/155) + Allocator/CmdList Reset Verified.\n\n");
 
         std::fprintf(stdout, "[DBG] post-SetEventOnCompletion\n");
         std::fprintf(stdout, "[DBG] barrier_calls=%u\n", guest_thread.stats().com_resource_barrier_calls); assert(guest_thread.stats().com_resource_barrier_calls == 1U);

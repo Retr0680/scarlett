@@ -1,3 +1,4 @@
+#include <atomic>
 #pragma once
 #include "scarlett/gx12/vram_budget.hpp"
 #define WIN32_LEAN_AND_MEAN
@@ -59,6 +60,18 @@ struct GpuPageMapping {
 };
 
 class Gx12Context {
+  public:
+    bool PresentFrame(uint32_t sync_interval = 1U);
+    uint64_t GetPresentCount() const noexcept { return present_count_.load(std::memory_order_acquire); }
+    uint64_t GetFramePacingWaits() const noexcept { return frame_pacing_waits_.load(std::memory_order_acquire); }
+    uint32_t GetCurrentFrameIndex() const noexcept { return current_frame_index_.load(std::memory_order_acquire); }
+    uint32_t GetLastSyncInterval() const noexcept { return last_sync_interval_.load(std::memory_order_acquire); }
+  private:
+    std::atomic<uint64_t> present_count_{0ULL};
+    std::atomic<uint64_t> frame_pacing_waits_{0ULL};
+    std::atomic<uint32_t> current_frame_index_{0U};
+    std::atomic<uint32_t> last_sync_interval_{1U};
+    int64_t last_present_ns_{0};
 public:
     static constexpr size_t kArenaPages64K = (64ULL * 1024 * 1024 * 1024) / (64ULL * 1024); // 1,048,576 entries
 
