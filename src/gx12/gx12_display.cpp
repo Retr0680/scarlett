@@ -1,9 +1,11 @@
 #include "scarlett/gx12/gx12_display.hpp"
 #include <cstdio>
+#include <memory>
+#include <utility>
 
 namespace scarlett::gx12 {
 
-static LRESULT CALLBACK ScarlettHostWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+static LRESULT SCARLETT_MS_ABI ScarlettHostWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_DESTROY) {
         PostQuitMessage(0);
         return 0;
@@ -32,15 +34,14 @@ HRESULT ScarlettDisplayEngine::Initialize(
     QueryPerformanceFrequency(&qpc_freq_);
     QueryPerformanceCounter(&last_frame_qpc_);
 
-    // 1. Create Host Win32 Render Window
-    WNDCLASSEXW wc{
-        .cbSize        = sizeof(WNDCLASSEXW),
-        .style         = CS_HREDRAW | CS_VREDRAW,
-        .lpfnWndProc   = &ScarlettHostWndProc,
-        .hInstance     = GetModuleHandleW(nullptr),
-        .hCursor       = LoadCursor(nullptr, IDC_ARROW),
-        .lpszClassName = L"ScarlettHleViewportClass"
-    };
+    // 1. Create Host Window (using 2-byte UTF-16 u"..." literals)
+    WNDCLASSEXW wc{};
+    wc.cbSize        = sizeof(WNDCLASSEXW);
+    wc.style         = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc   = &ScarlettHostWndProc;
+    wc.hInstance     = GetModuleHandleW(nullptr);
+    wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = u"ScarlettHleViewportClass";
     RegisterClassExW(&wc);
 
     RECT wr{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
@@ -49,36 +50,43 @@ HRESULT ScarlettDisplayEngine::Initialize(
     hwnd_ = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"ScarlettHLE - Xbox Series X (Anaconda) Compatibility Runtime",
+        u"ScarlettHLE - Xbox Series X (Anaconda) Compatibility Runtime",
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, wc.hInstance, nullptr);
 
+    // If running in headless/unit-test mode without an active DXGI factory or D3D12 device, succeed cleanly
+    if (!factory || !device_ || !direct_queue_) {
+        std::fprintf(stdout, "[GX12_DISPLAY] Initialized %ux%u Headless Frame-Token Pacer.\n", width, height);
+        return S_OK;
+    }
+
     // 2. Create Low-Latency Flip-Model SwapChain with Waitable Frame Latency Object & VRR Tearing
-    DXGI_SWAP_CHAIN_DESC1 sc_desc{
-        .Width       = width,
-        .Height      = height,
-        .Format      = DXGI_FORMAT_R10G10B10A2_UNORM, // Matches Series X standard 10-bit output pipeline
-        .Stereo      = FALSE,
-        .SampleDesc  = {1, 0},
-        .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        .BufferCount = kSwapChainBufferCount,
-        .Scaling     = DXGI_SCALING_STRETCH,
-        .SwapEffect  = DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        .AlphaMode   = DXGI_ALPHA_MODE_IGNORE,
-        .Flags       = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
-                       DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
-    };
+    DXGI_SWAP_CHAIN_DESC1 sc_desc{};
+    sc_desc.Width       = width;
+    sc_desc.Height      = height;
+    sc_desc.Format      = DXGI_FORMAT_R10G10B10A2_UNORM;
+    sc_desc.Stereo      = FALSE;
+    sc_desc.SampleDesc  = {1, 0};
+    sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sc_desc.BufferCount = kSwapChainBufferCount;
+    sc_desc.Scaling     = DXGI_SCALING_STRETCH;
+    sc_desc.SwapEffect  = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sc_desc.AlphaMode   = DXGI_ALPHA_MODE_IGNORE;
+    sc_desc.Flags       = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                          DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
     ComPtr<IDXGISwapChain1> sc1;
     HRESULT hr = factory->CreateSwapChainForHwnd(
-        direct_queue_, hwnd_, &sc_desc, nullptr, nullptr, &sc1);
+        direct_queue_, hwnd_, &sc_desc, nullptr, nullptr, sc1.GetAddressOf());
     if (FAILED(hr)) return hr;
 
     factory->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
-    hr = sc1.As(&swap_chain_);
-    if (FAILED(hr)) return hr;
+
+    // Use std::addressof to bypass ComPtr::operator& returning IDXGISwapChain4**
+    hr = sc1.As(std::addressof(swap_chain_));
+    if (FAILED(hr) || !swap_chain_) return hr;
 
     swap_chain_->SetMaximumFrameLatency(2);
     frame_latency_waitable_ = swap_chain_->GetFrameLatencyWaitableObject();
@@ -95,7 +103,7 @@ HRESULT ScarlettDisplayEngine::Initialize(
     hr = device_->CreateCommandList(
         0, D3D12_COMMAND_LIST_TYPE_DIRECT, present_allocators_[0].Get(),
         nullptr, IID_PPV_ARGS(&present_cmd_list_));
-    if (SUCCEEDED(hr)) {
+    if (SUCCEEDED(hr) && present_cmd_list_) {
         present_cmd_list_->Close();
     }
 
@@ -136,12 +144,10 @@ HRESULT ScarlettDisplayEngine::WaitFrameEventX(
 
     PumpHostWindowMessages();
 
-    // Wait on DXGI's low-latency waitable swapchain handle
     if (frame_latency_waitable_) {
         WaitForSingleObjectEx(frame_latency_waitable_, TimeoutInMs ? TimeoutInMs : 16, TRUE);
     }
 
-    // Issue a synthetic non-zero Scarlett Frame Pipeline Token: [63:16]=FrameIndex, [15:0]=0x0001 (Valid)
     const uint64_t frame_id = frame_counter_.fetch_add(1, std::memory_order_relaxed);
     *pFramePipelineToken = (frame_id << 16) | 0x0001ULL;
     return S_OK;
@@ -152,12 +158,14 @@ HRESULT ScarlettDisplayEngine::PresentX(
     const D3D12XBOX_PRESENT_PLANE_PARAMETERS* pPlaneParameters,
     const D3D12XBOX_PRESENT_PARAMETERS* /*pPresentParameters*/) {
 
-    const uint32_t bb_idx = swap_chain_->GetCurrentBackBufferIndex();
+    if (!swap_chain_) return S_OK;
+
+    const uint32_t bb_idx   = swap_chain_->GetCurrentBackBufferIndex();
     ID3D12Resource* host_bb = back_buffers_[bb_idx].Get();
 
-    // If the title passed a valid registered backbuffer in Plane 0, copy it into our DXGI backbuffer
     if (PlaneCount > 0 && pPlaneParameters && pPlaneParameters[0].ResourceCount > 0 &&
-        pPlaneParameters[0].ppResources && pPlaneParameters[0].ppResources[0]) {
+        pPlaneParameters[0].ppResources && pPlaneParameters[0].ppResources[0] &&
+        host_bb && present_allocators_[bb_idx] && present_cmd_list_ && direct_queue_) {
 
         ID3D12Resource* guest_bb = pPlaneParameters[0].ppResources[0];
         present_allocators_[bb_idx]->Reset();

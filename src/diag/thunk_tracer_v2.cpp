@@ -9,10 +9,6 @@ namespace scarlett::diag {
 
 SyscallTracer* SyscallTracer::instance_ = nullptr;
 
-// -----------------------------------------------------------------------------
-// MS_ABI Calling Convention Bridge Entry point
-// Passes parameters smoothly from guest ms_abi to host System V.
-// -----------------------------------------------------------------------------
 extern "C" uint64_t SCARLETT_MS_ABI CommonDiagnosticBridge(
     uint64_t stub_index,
     uint64_t caller_rip,
@@ -27,7 +23,6 @@ extern "C" uint64_t SCARLETT_MS_ABI CommonDiagnosticBridge(
 SyscallTracer::SyscallTracer() {
     instance_ = this;
 
-    // Allocate 64 KB executable memory page for up to 1024 dynamic diagnostic thunks
     void* mapped = mmap(
         nullptr,
         64 * 1024,
@@ -37,7 +32,7 @@ SyscallTracer::SyscallTracer() {
 
     if (mapped != MAP_FAILED) {
         jit_page_ = static_cast<uint8_t*>(mapped);
-        std::memset(jit_page_, 0xCC, 64 * 1024); // Initialize with INT3 break instructions
+        std::memset(jit_page_, 0xCC, 64 * 1024);
     }
 }
 
@@ -57,14 +52,13 @@ uint64_t SCARLETT_MS_ABI SyscallTracer::DispatchUnimplementedCall(
     uint64_t arg_rdx,
     uint64_t arg_r8,
     uint64_t arg_r9) {
-    
-    if (!instance_) return 0;
+
+    if (!instance_ || stub_index >= instance_->records_.size()) return 0;
 
     std::scoped_lock lock(instance_->mutex_);
     auto& rec = instance_->records_[stub_index];
     rec.call_count++;
 
-    // Prevent console output spam during massive hot-loops
     if (rec.call_count <= 5) {
         std::fprintf(stderr,
             "[STUB_CALL #%lu] %s!%s (Ord:%u) | Caller RIP: 0x%016llX | "
@@ -80,7 +74,7 @@ uint64_t SCARLETT_MS_ABI SyscallTracer::DispatchUnimplementedCall(
             static_cast<unsigned long long>(arg_r9));
     }
 
-    return 0; // Default output S_OK / STATUS_SUCCESS
+    return 0; // Return S_OK / STATUS_SUCCESS (0)
 }
 
 void* SyscallTracer::CreateDiagnosticStub(
@@ -96,36 +90,40 @@ void* SyscallTracer::CreateDiagnosticStub(
     });
 
     uint8_t* code = jit_page_ + jit_offset_;
-    jit_offset_ += 64;
+    jit_offset_ += 128; // 80-byte thunk padded to 128-byte cache-aligned slot
 
-    // Self-contained x86-64 ms_abi assembly thunk
+    // Self-contained x86-64 ms_abi assembly thunk (80 bytes total):
+    // Incoming guest call has:
+    //   [rsp] = return RIP, RCX = arg0, RDX = arg1, R8 = arg2, R9 = arg3
+    // Outgoing ms_abi call to CommonDiagnosticBridge(stub_idx, caller_rip, rcx, rdx, r8, r9):
+    //   RCX = stub_idx, RDX = caller_rip, R8 = orig_rcx, R9 = orig_rdx,
+    //   [rsp+0x20] = orig_r8, [rsp+0x28] = orig_r9
     uint8_t thunk_template[] = {
-        0x48, 0x89, 0x4C, 0x24, 0x08,                         // mov [rsp+8], rcx
-        0x48, 0x89, 0x54, 0x24, 0x10,                         // mov [rsp+16], rdx
-        0x4C, 0x89, 0x44, 0x24, 0x18,                         // mov [rsp+24], r8
-        0x4C, 0x89, 0x4C, 0x24, 0x20,                         // mov [rsp+32], r9
-        0x48, 0x8B, 0x14, 0x24,                               // mov rdx, [rsp] (caller_rip)
-        0x48, 0x83, 0xEC, 0x38,                               // sub rsp, 0x38
-        0x48, 0x8B, 0x44, 0x24, 0x58,                         // mov rax, [rsp+0x58]
-        0x48, 0x89, 0x44, 0x24, 0x28,                         // mov [rsp+0x28], rax
-        0x48, 0x8B, 0x44, 0x24, 0x50,                         // mov rax, [rsp+0x50]
-        0x48, 0x89, 0x44, 0x24, 0x20,                         // mov [rsp+0x20], rax
-        0x4C, 0x8B, 0x4C, 0x24, 0x48,                         // mov r9,  [rsp+0x48]
-        0x4C, 0x8B, 0x44, 0x24, 0x40,                         // mov r8,  [rsp+0x40]
-        0xB9, 0x00, 0x00, 0x00, 0x00,                         // mov ecx, <stub_idx> (+52)
-        0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // movabs rax, <BridgeAddr> (+59)
-        0xFF, 0xD0,                                           // call rax
-        0x48, 0x83, 0xC4, 0x38,                               // add rsp, 0x38
-        0xC3                                                  // ret
+        /* 00 */ 0x48, 0x89, 0x4C, 0x24, 0x08,                         // mov [rsp+0x08], rcx
+        /* 05 */ 0x48, 0x89, 0x54, 0x24, 0x10,                         // mov [rsp+0x10], rdx
+        /* 10 */ 0x4C, 0x89, 0x44, 0x24, 0x18,                         // mov [rsp+0x18], r8
+        /* 15 */ 0x4C, 0x89, 0x4C, 0x24, 0x20,                         // mov [rsp+0x20], r9
+        /* 20 */ 0x48, 0x8B, 0x14, 0x24,                               // mov rdx, [rsp] (caller_rip)
+        /* 24 */ 0x48, 0x83, 0xEC, 0x38,                               // sub rsp, 0x38 (16B aligned!)
+        /* 28 */ 0x48, 0x8B, 0x44, 0x24, 0x58,                         // mov rax, [rsp+0x58] (orig_r9)
+        /* 33 */ 0x48, 0x89, 0x44, 0x24, 0x28,                         // mov [rsp+0x28], rax
+        /* 38 */ 0x48, 0x8B, 0x44, 0x24, 0x50,                         // mov rax, [rsp+0x50] (orig_r8)
+        /* 43 */ 0x48, 0x89, 0x44, 0x24, 0x20,                         // mov [rsp+0x20], rax
+        /* 48 */ 0x4C, 0x8B, 0x4C, 0x24, 0x48,                         // mov r9,  [rsp+0x48] (orig_rdx)
+        /* 53 */ 0x4C, 0x8B, 0x44, 0x24, 0x40,                         // mov r8,  [rsp+0x40] (orig_rcx)
+        /* 58 */ 0xB9, 0x00, 0x00, 0x00, 0x00,                         // mov ecx, <stub_idx> (imm32 at +59)
+        /* 63 */ 0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // movabs rax, <BridgeAddr> (imm64 at +65)
+        /* 73 */ 0xFF, 0xD0,                                           // call rax
+        /* 75 */ 0x48, 0x83, 0xC4, 0x38,                               // add rsp, 0x38
+        /* 79 */ 0xC3                                                  // ret
     };
+    static_assert(sizeof(thunk_template) == 80, "Unexpected JIT thunk template size");
 
-    std::memcpy(&thunk_template[52], &stub_idx, sizeof(uint32_t));
-    uintptr_t bridge_addr = reinterpret_cast<uintptr_t>(&CommonDiagnosticBridge);
-    std::memcpy(&thunk_template[59], &bridge_addr, sizeof(uintptr_t));
+    std::memcpy(&thunk_template[59], &stub_idx, sizeof(uint32_t));
+    const uintptr_t bridge_addr = reinterpret_cast<uintptr_t>(&CommonDiagnosticBridge);
+    std::memcpy(&thunk_template[65], &bridge_addr, sizeof(uintptr_t));
 
     std::memcpy(code, thunk_template, sizeof(thunk_template));
-
-    // Force flush SMT instruction pipelines
     InstructionCacheSync::SynchronizeRange(code, sizeof(thunk_template));
 
     return code;

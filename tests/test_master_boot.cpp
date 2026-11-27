@@ -4,23 +4,72 @@
 #include "scarlett/xgr/gamesave_transaction.hpp"
 #include "scarlett/xgr/token_broker.hpp"
 #include "scarlett/xstorage/virtual_volume_router.hpp"
+#include "scarlett/gx12/rdna2_descriptor.hpp"
+#include "scarlett/shader_lifter/xs2_cfg_parser.hpp"
+#include "scarlett/shader_lifter/xs2_divergence_emulator.hpp"
 #include <cassert>
 #include <cstdio>
 #include <vector>
 
+void TestShaderLifterCFG() {
+    std::fprintf(stdout, "\n=== TESTING RDNA2 T# / S# DESCRIPTOR & MIMG LIFTER ===\n");
+
+    // 1. Test T# (64B) & S# (16B) Hardware Descriptor Materialization
+    scarlett::gx12::Rdna2DescriptorMaterializer desc_mat(nullptr);
+
+    scarlett::gx12::Rdna2ImageDescriptor64 guest_t_desc{};
+    uint32_t srv_idx = desc_mat.MaterializeSrvInGuestMemory(nullptr, nullptr, &guest_t_desc);
+    assert(srv_idx != 0);
+
+    scarlett::gx12::Rdna2SamplerDescriptor16 guest_s_desc{};
+    // Aniso 16x (aniso_log2 = 4 -> 4 << 9), LOD [0.0..12.0], Bilinear + Linear Mip
+    guest_s_desc.word0_clamp_aniso   = (4U << 9);
+    guest_s_desc.word1_lod_bounds    = (0U) | ((12U * 256U) << 12);
+    guest_s_desc.word2_LodBiasFilter = (1U << 14) | (1U << 16) | (2U << 20);
+    uint32_t samp_idx = desc_mat.MaterializeRawSamplerInPlace(&guest_s_desc);
+    assert(samp_idx != 0);
+
+    // 2. Test GFX10.3 Bytecode with 64-bit MIMG image_sample_lz inside Divergent CFG:
+    // PC 0x00 (4B): 0xBEA40005 -> s_and_saveexec_b64 (Divergent Fork, merge at PC 0x18)
+    // PC 0x04 (8B): 64-bit MIMG image_sample_lz v[0:3], v[4:5], s[8:15], s[16:19]
+    //               word0 = 0xF0881F00 (MIMG prefix 0xF0, op=0x22 [image_sample_lz], dim=1 [2D], dmask=0xF)
+    //               word1 = 0x00820004 (vaddr=4, vdst=0, srsrc=2 [s8], ssamp=4 [s16])
+    // PC 0x0C (4B): 0xBF800002 -> s_branch to target PC 0x18
+    // PC 0x10 (4B): 0x801F0004 -> s_andn2_b64 (Else branch active lane flip)
+    // PC 0x14 (4B): 0x00000000 -> s_nop
+    // PC 0x18 (4B): 0xBF8C000C -> s_endpgm
+    static const uint8_t mock_rdna2_shader[] = {
+        0x05, 0x00, 0xA4, 0xBE,                         // PC 0x00: s_and_saveexec_b64
+        0x00, 0x1F, 0x88, 0xF0, 0x04, 0x00, 0x82, 0x00, // PC 0x04: 64-bit MIMG image_sample_lz
+        0x02, 0x00, 0x80, 0xBF,                         // PC 0x0C: s_branch 24 (0x18)
+        0x04, 0x00, 0x1F, 0x80,                         // PC 0x10: s_andn2_b64
+        0x00, 0x00, 0x00, 0x00,                         // PC 0x14: s_nop
+        0x0C, 0x00, 0x8C, 0xBF                          // PC 0x18: s_endpgm
+    };
+
+    scarlett::shader_lifter::Xs2CfgParser parser;
+    auto blocks = parser.BuildControlFlowGraph(mock_rdna2_shader, sizeof(mock_rdna2_shader));
+    parser.DumpCfg(blocks);
+
+    assert(!blocks.empty());
+    std::fprintf(stdout, "[TEST] Shader CFG parser successfully built %zu Basic Blocks.\n", blocks.size());
+
+    std::fprintf(stdout, "\n=== RUNNING GFX10 DIVERGENCE & MIMG EMULATOR PASS ===\n");
+    scarlett::shader_lifter::Xs2DivergenceEmulator emulator;
+    std::string lifted_hlsl = emulator.EmulateDivergence(blocks);
+    std::fprintf(stdout, "%s\n", lifted_hlsl.c_str());
+}
+
 int main() {
     std::fprintf(stdout, "=== STARTING MASTER RUNTIME PIPELINE INTEGRATION TEST ===\n");
 
-    // 1. Mount virtual filesystem drives G:\ (Read-Only package) and T:\ (Writable persistent cache)
     scarlett::xstorage::VirtualVolumeRouter::Initialize(std::filesystem::current_path());
 
-    // 2. Initialize contiguous MEM_GRAPHICS Virtual Address Management Space
     scarlett::vmem::UnifiedMemoryManager vmem;
     auto init_res = vmem.Initialize();
     assert(init_res.has_value());
     std::fprintf(stdout, "[TEST] 64 GB Virtual Arena reserved at base %p\n", vmem.GetArenaBase());
 
-    // 3. Initialize Master Asynchronous Work Task Dispatcher (XTaskQueue)
     scarlett::xgr::XTaskQueueHandle queue = nullptr;
     HRESULT hr = scarlett::xgr::HLE_XTaskQueueCreate(
         scarlett::xgr::XTaskQueueDispatchMode::Manual,
@@ -28,27 +77,25 @@ int main() {
         &queue);
     assert(SUCCEEDED(hr));
 
-    // 4. Simulate a user requesting a GDK Secure authentication token (XUserGetTokenAndSignature)
     scarlett::xgr::XAsyncBlock token_async{};
     token_async.queue = queue;
-    
+
     hr = scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Async(
-        1, L"https://title.auth.xboxlive.com", L"POST", L"", 0, nullptr, &token_async);
+        1, u"https://title.auth.xboxlive.com", u"POST", u"", 0, nullptr, &token_async);
     assert(SUCCEEDED(hr));
 
-    // Dispatch the task work queue to resolve the async callback
     scarlett::xgr::HLE_XTaskQueueDispatch(queue, scarlett::xgr::XTaskQueuePort::Work, 0);
     scarlett::xgr::HLE_XTaskQueueDispatch(queue, scarlett::xgr::XTaskQueuePort::Completion, 0);
 
-    // Retrieve and verify payload
     std::vector<uint8_t> buffer(512);
     scarlett::xgr::XboxTokenAndSignature* token_data = nullptr;
     size_t used_bytes = 0;
-    hr = scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Result(&token_async, buffer.size(), buffer.data(), &token_data, &used_bytes);
+    hr = scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Result(
+        &token_async, buffer.size(), buffer.data(), &token_data, &used_bytes);
     assert(SUCCEEDED(hr));
-    std::fprintf(stdout, "[TEST] Successfully Brokered Token: %ls\n", token_data->token);
+    std::fprintf(stdout, "[TEST] Successfully Brokered Token (%zu bytes): %s\n",
+                 used_bytes, scarlett::utf::ToUtf8(token_data->token).c_str());
 
-    // 5. Initialize transactional Save Game Providers
     scarlett::xgr::XAsyncBlock save_async{};
     save_async.queue = queue;
 
@@ -62,13 +109,13 @@ int main() {
     hr = scarlett::xgr::HLE_XGameSaveInitializeProviderResult(&save_async, &provider);
     assert(SUCCEEDED(hr));
 
-    // 6. Submit a transactional file update
     scarlett::xgr::XboxGameSaveUpdateHandle update = nullptr;
     hr = scarlett::xgr::HLE_XGameSaveCreateUpdate(provider, "RageProfile_0", &update);
     assert(SUCCEEDED(hr));
 
     const std::vector<uint8_t> dummy_pso_cache = {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03};
-    hr = scarlett::xgr::HLE_XGameSaveSubmitBlobWrite(update, "profile_data.bin", dummy_pso_cache.data(), static_cast<uint32_t>(dummy_pso_cache.size()));
+    hr = scarlett::xgr::HLE_XGameSaveSubmitBlobWrite(
+        update, "profile_data.bin", dummy_pso_cache.data(), static_cast<uint32_t>(dummy_pso_cache.size()));
     assert(SUCCEEDED(hr));
 
     scarlett::xgr::XAsyncBlock commit_async{};
@@ -81,6 +128,12 @@ int main() {
 
     hr = scarlett::xgr::HLE_XGameSaveSubmitUpdateResult(&commit_async);
     assert(SUCCEEDED(hr));
+
+    scarlett::xgr::HLE_XGameSaveCloseUpdate(update);
+    scarlett::xgr::HLE_XGameSaveCloseProvider(provider);
+    scarlett::xgr::HLE_XTaskQueueCloseHandle(queue);
+
+    TestShaderLifterCFG();
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;

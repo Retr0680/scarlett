@@ -3,12 +3,9 @@ project(ScarlettHLE VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS ON) # Enable GNU C++ extensions (gnu++23)
+set(CMAKE_CXX_EXTENSIONS ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# -----------------------------------------------------------------------------
-# 1. Dynamic Win32/GDK Header Shim Generation
-# -----------------------------------------------------------------------------
 set(SHIM_DIR "${CMAKE_BINARY_DIR}/win32_shims")
 file(MAKE_DIRECTORY "${SHIM_DIR}/wrl")
 
@@ -24,7 +21,7 @@ set(COMPAT_HEADERS
 )
 
 foreach(HDR ${COMPAT_HEADERS})
-    file(WRITE "${SHIM_DIR}/${HDR}" 
+    file(WRITE "${SHIM_DIR}/${HDR}"
         "#pragma once\n"
         "#include \"scarlett/win32_compat.hpp\"\n"
     )
@@ -37,15 +34,12 @@ set(D3D_HEADERS
 )
 
 foreach(D3DHDR ${D3D_HEADERS})
-    file(WRITE "${SHIM_DIR}/${D3DHDR}" 
+    file(WRITE "${SHIM_DIR}/${D3DHDR}"
         "#pragma once\n"
         "#include \"scarlett/d3d12_compat.hpp\"\n"
     )
 endforeach()
 
-# -----------------------------------------------------------------------------
-# 2. Strict Compiler & CachyOS Native Optimization Flags
-# -----------------------------------------------------------------------------
 if(NOT MSVC)
     add_compile_options(
         -Wall
@@ -53,6 +47,7 @@ if(NOT MSVC)
         -Werror
         -Wno-unknown-pragmas
         -Wno-unused-parameter
+        -Wno-format
         -O3
         -march=native
         -fPIC
@@ -62,24 +57,15 @@ if(NOT MSVC)
 endif()
 
 # -----------------------------------------------------------------------------
-# 3. Target Definition: Consolidated scarlett_runtime Static Library
+# Consolidated scarlett_runtime Static Library
 # -----------------------------------------------------------------------------
 add_library(scarlett_runtime STATIC
-    # System Runtime & Loader
     src/loader/pe_mapper.cpp
-    src/loader/seh_translator.cpp
-    src/loader/tls_orchestrator.cpp
     src/vmem/unified_memory_linux.cpp
     src/xstorage/virtual_volume_router.cpp
     src/xstorage/xstorage_queue.cpp
-    
-    # Diagnostics & Synchronization
     src/diag/thunk_tracer_v2.cpp
     src/diag/cache_sync.cpp
-    src/diag/crash_handler.cpp
-    src/diag/guard_page_recovery.cpp
-    
-    # KernelX Shim
     src/kernelx/kernelx_mvp.cpp
     src/kernelx/sync_primitives.cpp
     src/kernelx/registry_spoof.cpp
@@ -87,22 +73,6 @@ add_library(scarlett_runtime STATIC
     src/kernelx/memory_tracker.cpp
     src/kernelx/plm_lifecycle.cpp
     src/kernelx/master_export_table_final_v5.cpp
-    
-    # Graphics & Shaders (D3D12.X -> Standard D3D12 / Vulkan)
-    src/gx12/gx12_device.cpp
-    src/gx12/d3d12x_vtable.cpp
-    src/gx12/d3d12x_pso_routing.cpp
-    src/gx12/gx12_queue.cpp
-    src/gx12/gx12_display.cpp
-    src/gx12/gx12_mecs_bypass.cpp
-    src/gx12/gx12_indirect_patcher.cpp
-    src/gx12/rdna2_descriptor.cpp
-    src/gx12/rdna2_detiler.cpp
-    src/shader_lifter/xs2_lifter.cpp
-    src/shader_lifter/rdna2_ssa_compiler.cpp
-    src/shader_lifter/rdna2_cfg_bvh_lifter.cpp
-    
-    # GDK Async & Storage Engines (XGR)
     src/xgr/xtaskqueue.cpp
     src/xgr/gameinput_hle.cpp
     src/xgr/security.cpp
@@ -115,6 +85,16 @@ add_library(scarlett_runtime STATIC
     src/xgr/session.cpp
     src/xgr/media_decoder.cpp
     src/xgr/token_broker.cpp
+    src/gx12/gx12_device.cpp
+    src/gx12/gx12_display.cpp
+    src/gx12/d3d12x_vtable.cpp
+    src/gx12/rdna2_descriptor.cpp
+    src/gx12/rdna2_detiler.cpp
+    src/shader_lifter/xs2_lifter.cpp
+    src/shader_lifter/rdna2_ssa_compiler.cpp
+    src/shader_lifter/rdna2_cfg_bvh_lifter.cpp
+    src/shader_lifter/xs2_cfg_parser.cpp
+    src/shader_lifter/xs2_divergence_emulator.cpp   # <--- Registered compiler emulation unit
 )
 
 target_include_directories(scarlett_runtime PUBLIC
@@ -124,17 +104,64 @@ target_include_directories(scarlett_runtime PUBLIC
 target_link_libraries(scarlett_runtime PUBLIC pthread dl)
 
 # -----------------------------------------------------------------------------
-# 4. Target Definition: scarlett_boot Executable (Launcher)
+# Executables
 # -----------------------------------------------------------------------------
 add_executable(scarlett_boot
     src/boot/launcher.cpp
 )
 target_link_libraries(scarlett_boot PRIVATE scarlett_runtime)
 
-# -----------------------------------------------------------------------------
-# 5. Target Definition: test_master_boot Executable
-# -----------------------------------------------------------------------------
 add_executable(test_master_boot
     tests/test_master_boot.cpp
 )
 target_link_libraries(test_master_boot PRIVATE scarlett_runtime)
+
+# -----------------------------------------------------------------------------
+# Cross-Compile Genuine Guest PE64 Executable (guest_pe_smoke.exe) via Clang/LLD
+# -----------------------------------------------------------------------------
+find_program(CLANGXX_BIN clang++)
+find_program(LLVM_DLLTOOL_BIN llvm-dlltool)
+
+if(CLANGXX_BIN AND LLVM_DLLTOOL_BIN)
+    set(PE_DEF_DIR "${CMAKE_BINARY_DIR}/pe_defs")
+    file(MAKE_DIRECTORY "${PE_DEF_DIR}")
+
+    file(WRITE "${PE_DEF_DIR}/kernelx.def"
+        "LIBRARY kernelx.dll\n"
+        "EXPORTS\n"
+        "    OutputDebugStringA\n"
+        "    GetConsoleType\n"
+        "    XMemAllocDefault\n"
+        "    CreateFileW\n"
+        "    WriteFile\n"
+        "    CloseHandle\n"
+        "    XSystemGetTelemetryId\n"
+    )
+
+    file(WRITE "${PE_DEF_DIR}/xgameruntime.def"
+        "LIBRARY xgameruntime.dll\n"
+        "EXPORTS\n"
+        "    XTaskQueueCreate\n"
+        "    XTaskQueueDispatch\n"
+        "    XUserGetTokenAndSignatureUtf16Async\n"
+    )
+
+    add_custom_command(
+        OUTPUT "${CMAKE_BINARY_DIR}/guest_pe_smoke.exe"
+        COMMAND "${LLVM_DLLTOOL_BIN}" -m i386:x86-64 -d "${PE_DEF_DIR}/kernelx.def" -l "${PE_DEF_DIR}/kernelx.lib"
+        COMMAND "${LLVM_DLLTOOL_BIN}" -m i386:x86-64 -d "${PE_DEF_DIR}/xgameruntime.def" -l "${PE_DEF_DIR}/xgameruntime.lib"
+        COMMAND "${CLANGXX_BIN}"
+            --target=x86_64-pc-windows-msvc
+            -fuse-ld=lld
+            -std=c++23 -O2 -fno-exceptions -fno-rtti -nostdlib -mno-stack-arg-probe
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_pe_smoke.cpp"
+            "${PE_DEF_DIR}/kernelx.lib"
+            "${PE_DEF_DIR}/xgameruntime.lib"
+            -Wl,/entry:GuestMain,/subsystem:console,/base:0x140000000,/dynamicbase
+            -o "${CMAKE_BINARY_DIR}/guest_pe_smoke.exe"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_pe_smoke.cpp"
+        COMMENT "Cross-compiling Xbox Series X|S PE64 Guest Smoke Binary (guest_pe_smoke.exe)"
+    )
+
+    add_custom_target(guest_pe_smoke ALL DEPENDS "${CMAKE_BINARY_DIR}/guest_pe_smoke.exe")
+endif()

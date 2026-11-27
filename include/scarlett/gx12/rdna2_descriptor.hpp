@@ -1,101 +1,197 @@
 #pragma once
+#include "scarlett/win32_compat.hpp"
+#include "scarlett/d3d12_compat.hpp"
 #include "scarlett/gx12/gx12_device.hpp"
 #include <cstdint>
-#include <expected>
-#include <unordered_map>
 #include <mutex>
+#include <unordered_map>
 
 namespace scarlett::gx12 {
 
-// Exact RDNA2 (GFX10.3 / Scarlett) SQ_BUF_RSRC_WORD0..3 (16 bytes + 16 bytes Xbox padding = 32 bytes)
-struct Rdna2BufferDescriptor {
-    uint64_t base_address : 48; // [47:0] Byte-aligned GPU virtual address
-    uint64_t stride       : 14; // [61:48] Byte stride (0 for raw ByteAddressBuffer)
-    uint64_t swizzle_en   : 1;  // [62]
-    uint64_t              : 1;  // [63]
-    uint32_t num_records;       // WORD2: Size in bytes (if stride==0) or element count
-    uint32_t dst_sel_x    : 3;  // WORD3 [2:0]
-    uint32_t dst_sel_y    : 3;  // [5:3]
-    uint32_t dst_sel_z    : 3;  // [8:6]
-    uint32_t dst_sel_w    : 3;  // [11:9]
-    uint32_t num_format   : 3;  // [14:12]
-    uint32_t data_format  : 4;  // [18:15]
-    uint32_t              : 13; // [31:19]
-
-    // Clean-Room Tag embedded in trailing 16-byte Xbox software extension region:
-    uint32_t hle_magic;         // 0x53434152 ('SCAR')
-    uint32_t bindless_srv_idx;  // Index into Host 1M SM 6.6 ResourceDescriptorHeap
-    uint32_t bindless_uav_idx;  // Index into Host 1M SM 6.6 ResourceDescriptorHeap (UAV)
-    uint32_t reserved;
+enum class Rdna2ResourceType : uint8_t {
+    Buffer         = 0,
+    Tex1D          = 8,
+    Tex2D          = 9,
+    Tex3D          = 10,
+    TexCube        = 11,
+    Tex1DArray     = 12,
+    Tex2DArray     = 13,
+    Tex2DMsaa      = 14,
+    Tex2DMsaaArray = 15
 };
-static_assert(sizeof(Rdna2BufferDescriptor) == 32, "Rdna2BufferDescriptor must be 32 bytes");
 
-// Exact RDNA2 (GFX10.3 / Scarlett) SQ_IMG_RSRC_WORD0..7 (32 bytes HW + 32 bytes Xbox = 64 bytes)
-struct Rdna2ImageDescriptor {
-    // WORD0 & WORD1
-    uint64_t base_address_256b : 40; // [39:0] Address >> 8 (256-byte aligned)
-    uint64_t max_mip           : 4;  // [43:40]
-    uint64_t min_lod_hi        : 4;  // [47:44]
-    uint64_t data_format       : 6;  // [53:48] RDNA2 IMG_DATA_FORMAT
-    uint64_t num_format        : 4;  // [57:54] RDNA2 IMG_NUM_FORMAT
-    uint64_t                   : 1;  // [58]
-    uint64_t compression_en    : 1;  // [59] DCC enabled
-    uint64_t meta_pipe_aligned : 1;  // [60]
-    uint64_t                   : 3;  // [63:61]
-
-    // WORD2
-    uint32_t width_lo          : 2;  // [1:0]  Width bits [1:0] ( rest in WORD1/WORD2 )
-    uint32_t width_hi          : 12; // [13:2] (Width - 1) total 14 bits (up to 16384)
-    uint32_t height            : 14; // [27:14] (Height - 1) up to 16384
-    uint32_t                   : 4;  // [31:28]
-
-    // WORD3
-    uint32_t dst_sel_x         : 3;  // [2:0]
-    uint32_t dst_sel_y         : 3;  // [5:3]
-    uint32_t dst_sel_z         : 3;  // [8:6]
-    uint32_t dst_sel_w         : 3;  // [11:9]
-    uint32_t base_level        : 4;  // [15:12]
-    uint32_t last_level        : 4;  // [19:16]
-    uint32_t swizzle_mode      : 5;  // [24:20] Tile Swizzle Mode
-    uint32_t bc_swizzle        : 3;  // [27:25]
-    uint32_t rsrc_type         : 4;  // [31:28] 8=1D, 9=2D, 10=3D, 11=Cube, 13=2D_Array
-
-    // WORD4 & WORD5
-    uint32_t depth             : 13; // [12:0] (Depth - 1) or Array Slice Count - 1
-    uint32_t base_array        : 13; // [25:13]
-    uint32_t                   : 6;
-    uint32_t word5;
-
-    // WORD6 & WORD7 (Metadata / DCC address)
-    uint64_t meta_data_addr_256b;
-
-    // Clean-Room Tag embedded in trailing 32-byte Xbox software extension region (+32 bytes):
-    uint32_t hle_magic;              // +0x20: 0x53434152 ('SCAR')
-    uint32_t bindless_srv_idx;       // +0x24: Host SM 6.6 ResourceDescriptorHeap SRV index
-    uint32_t bindless_uav_idx;       // +0x28: Host SM 6.6 ResourceDescriptorHeap UAV index
-    uint32_t dxgi_format;            // +0x2C: Translated DXGI_FORMAT
-    uint64_t guest_base_va;          // +0x30: Full 64-bit Guest Unified VA
-    uint64_t reserved_pad;           // +0x38
+enum class Rdna2ImgDataFormat : uint8_t {
+    Invalid            = 0,
+    Format_8           = 1,
+    Format_16          = 2,
+    Format_8_8         = 3,
+    Format_32          = 4,
+    Format_16_16       = 5,
+    Format_10_11_11    = 6,
+    Format_11_11_10    = 7,
+    Format_10_10_10_2  = 8,
+    Format_2_10_10_10  = 9,
+    Format_8_8_8_8     = 10,
+    Format_32_32       = 11,
+    Format_16_16_16_16 = 12,
+    Format_32_32_32    = 13,
+    Format_32_32_32_32 = 14,
+    Format_5_6_5       = 16,
+    Format_1_5_5_5     = 17,
+    Format_5_5_5_1     = 18,
+    Format_4_4_4_4     = 19,
+    Format_8_24        = 20,
+    Format_24_8        = 21,
+    Format_X24_8_32    = 22,
+    Format_Bc1         = 32,
+    Format_Bc2         = 33,
+    Format_Bc3         = 34,
+    Format_Bc4         = 35,
+    Format_Bc5         = 36,
+    Format_Bc6         = 37,
+    Format_Bc7         = 38
 };
-static_assert(sizeof(Rdna2ImageDescriptor) == 64, "Rdna2ImageDescriptor must be 64 bytes");
+
+enum class Rdna2ImgNumFormat : uint8_t {
+    Unorm   = 0,
+    Snorm   = 1,
+    Uscaled = 2,
+    Sscaled = 3,
+    Uint    = 4,
+    Sint    = 5,
+    Srgb    = 6,
+    Float   = 7
+};
+
+enum class Rdna2ChannelSwizzle : uint8_t {
+    Zero = 0,
+    One  = 1,
+    R    = 4,
+    G    = 5,
+    B    = 6,
+    A    = 7
+};
+
+// -----------------------------------------------------------------------------
+// GFX10.3 S# (SQ_IMG_SAMP_WORD0..3) 16-Byte Hardware Sampler State
+// -----------------------------------------------------------------------------
+enum class Rdna2ClampMode : uint8_t {
+    Wrap             = 0,
+    Mirror           = 1,
+    ClampLastTexel   = 2,
+    MirrorOnceLast   = 3,
+    ClampHalfBorder  = 4,
+    MirrorOnceHalf   = 5,
+    ClampBorder      = 6,
+    MirrorOnceBorder = 7
+};
+
+enum class Rdna2XyFilter : uint8_t {
+    Point       = 0,
+    Bilinear    = 1,
+    AnisoPoint  = 2,
+    AnisoLinear = 3
+};
+
+enum class Rdna2ZFilter : uint8_t {
+    None   = 0,
+    Point  = 1,
+    Linear = 2
+};
+
+struct alignas(16) Rdna2SamplerDescriptor16 {
+    uint32_t word0_clamp_aniso;    // [2:0] clamp_x, [5:3] clamp_y, [8:6] clamp_z, [11:9] max_aniso_ratio, [14:12] depth_compare_func
+    uint32_t word1_lod_bounds;     // [11:0] min_lod (U4.8), [23:12] max_lod (U4.8), [27:24] perf_mip
+    uint32_t word2_LodBiasFilter;  // [13:0] lod_bias (S6.8), [15:14] xy_mag_filter, [17:16] xy_min_filter, [19:18] z_filter, [21:20] mip_filter
+    uint32_t word3_bindless_stamp; // [15:0] 'SM' (0x534D), [31:16] Host SamplerDescriptorHeap Index
+};
+static_assert(sizeof(Rdna2SamplerDescriptor16) == 16, "RDNA2 S# Sampler Descriptor must be 16 bytes");
+
+struct DecodedRdna2Sampler {
+    Rdna2ClampMode clamp_x = Rdna2ClampMode::Wrap;
+    Rdna2ClampMode clamp_y = Rdna2ClampMode::Wrap;
+    Rdna2ClampMode clamp_z = Rdna2ClampMode::Wrap;
+    uint32_t       max_anisotropy = 1;
+    Rdna2XyFilter  mag_filter = Rdna2XyFilter::Bilinear;
+    Rdna2XyFilter  min_filter = Rdna2XyFilter::Bilinear;
+    Rdna2ZFilter   mip_filter = Rdna2ZFilter::Linear;
+    float          min_lod    = 0.0f;
+    float          max_lod    = 16.0f;
+    float          mip_lod_bias = 0.0f;
+    uint32_t       host_sampler_index = 0;
+};
+
+struct alignas(32) Rdna2BufferDescriptor32 {
+    uint32_t word0_base_lo;
+    uint32_t word1_base_hi_stride;
+    uint32_t word2_num_records;
+    uint32_t word3_flags_format;
+    uint32_t scarlett_magic;
+    uint32_t host_bindless_index;
+    uint64_t decoded_gpu_va;
+};
+static_assert(sizeof(Rdna2BufferDescriptor32) == 32, "RDNA2 V# Buffer Descriptor must be 32 bytes");
+
+struct alignas(64) Rdna2ImageDescriptor64 {
+    uint32_t word0_base_256b_lo;
+    uint32_t word1_base_hi_format;
+    uint32_t word2_width_height;
+    uint32_t word3_swizzle_type;
+    uint32_t word4_depth_pitch;
+    uint32_t word5_array_msaa;
+    uint32_t word6_min_lod_meta;
+    uint32_t word7_meta_addr_hi;
+    uint32_t scarlett_magic;
+    uint32_t host_bindless_index;
+    uint64_t decoded_gpu_va;
+    uint32_t decoded_dxgi_format;
+    uint32_t decoded_swizzle_mode;
+    uint32_t reserved_pad[2];
+};
+static_assert(sizeof(Rdna2ImageDescriptor64) == 64, "RDNA2 T# Image Descriptor must be 64 bytes");
+
+struct DecodedRdna2Descriptor {
+    bool                 is_buffer           = false;
+    Rdna2ResourceType    resource_type       = Rdna2ResourceType::Tex2D;
+    uint64_t             base_gpu_va         = 0;
+    uint32_t             width               = 1;
+    uint32_t             height              = 1;
+    uint32_t             depth_or_array_size = 1;
+    uint32_t             mip_levels          = 1;
+    uint32_t             base_mip_level      = 0;
+    uint32_t             byte_stride         = 0;
+    uint32_t             num_records         = 0;
+    uint8_t              swizzle_mode        = 0;
+    Rdna2ImgDataFormat   data_format         = Rdna2ImgDataFormat::Format_8_8_8_8;
+    Rdna2ImgNumFormat    num_format          = Rdna2ImgNumFormat::Unorm;
+    DXGI_FORMAT          dxgi_format         = DXGI_FORMAT_R8G8B8A8_UNORM;
+    uint32_t             d3d12_shader_4_comp = 0x1688;
+};
 
 class Rdna2DescriptorMaterializer {
 public:
-    explicit Rdna2DescriptorMaterializer(Gx12Context* ctx) : ctx_(ctx) {}
+    explicit Rdna2DescriptorMaterializer(Gx12Context* gx12_ctx) noexcept;
 
-    // Translates RDNA2 IMG_DATA_FORMAT + IMG_NUM_FORMAT to standard DXGI_FORMAT
-    static DXGI_FORMAT TranslateRdna2Format(uint32_t img_data_fmt, uint32_t img_num_fmt) noexcept;
+    static DecodedRdna2Descriptor DecodeRawDescriptor(const void* guest_descriptor_64b) noexcept;
+    static DecodedRdna2Sampler    DecodeRawSampler(const void* guest_sampler_16b) noexcept;
 
-    // Materializes a Host D3D12 SRV inside the 1M Bindless Heap and stamps the index at +0x24
-    // inside the guest's 64-byte descriptor in MEM_GRAPHICS so any guest memcpy preserves it.
-    uint32_t MaterializeImageSrvInPlace(Rdna2ImageDescriptor* guest_desc);
+    static DXGI_FORMAT TranslateFormatToDxgi(Rdna2ImgDataFormat dfmt, Rdna2ImgNumFormat nfmt) noexcept;
+    static void TranslateDxgiToRdna2Format(DXGI_FORMAT dxgi_fmt, Rdna2ImgDataFormat* out_dfmt, Rdna2ImgNumFormat* out_nfmt) noexcept;
+    static uint32_t TranslateSwizzleToD3D12(uint32_t dst_sel_12b) noexcept;
 
-    uint32_t MaterializeBufferSrvInPlace(Rdna2BufferDescriptor* guest_desc);
+    uint32_t MaterializeSrvInGuestMemory(
+        ID3D12Resource* resource,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* srv_desc,
+        void* guest_descriptor_dest_64b);
+
+    uint32_t MaterializeRawConsoleDescriptorInPlace(void* guest_descriptor_64b);
+    uint32_t MaterializeRawSamplerInPlace(void* guest_sampler_16b);
 
 private:
-    Gx12Context* ctx_;
+    Gx12Context* gx12_ctx_;
     std::mutex   cache_mtx_;
-    std::unordered_map<uint64_t, ComPtr<ID3D12Resource>> materialized_textures_;
+    std::unordered_map<uint64_t, uint32_t> descriptor_hash_cache_;
+    std::unordered_map<uint64_t, uint32_t> sampler_hash_cache_;
 };
 
 }

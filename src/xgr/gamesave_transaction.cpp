@@ -1,6 +1,5 @@
 #include "scarlett/xgr/gamesave_transaction.hpp"
 #include "scarlett/xgr/gamesave.hpp"
-#include <cwchar>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -14,16 +13,8 @@ HRESULT SCARLETT_MS_ABI HLE_XGameSaveCreateUpdate(
 
     if (!provider || !containerName || !update) return E_INVALIDARG;
 
-    auto* obj = new XboxGameSaveUpdateObject();
-
-    int len = MultiByteToWideChar(CP_UTF8, 0, containerName, -1, nullptr, 0);
-    std::wstring w_container(static_cast<size_t>(len), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, containerName, -1, w_container.data(), len);
-    if (!w_container.empty() && w_container.back() == L'\0') {
-        w_container.pop_back();
-    }
-
-    obj->container_name = w_container;
+    auto* obj           = new XboxGameSaveUpdateObject();
+    obj->container_name = utf::ToUtf16(containerName);
     obj->save_root_path = provider->save_directory_path;
 
     *update = obj;
@@ -66,7 +57,9 @@ HRESULT SCARLETT_MS_ABI HLE_XGameSaveSubmitUpdateAsync(
     std::atomic_ref<uintptr_t>(async->internal_state).store(0, std::memory_order_relaxed);
 
     namespace fs = std::filesystem;
-    fs::path container_path = fs::path(update->save_root_path) / update->container_name;
+    const std::string root_utf8      = utf::ToUtf8(update->save_root_path.c_str());
+    const std::string container_utf8 = utf::ToUtf8(update->container_name.c_str());
+    fs::path container_path          = fs::path(root_utf8) / container_utf8;
 
     try {
         fs::create_directories(container_path);
@@ -101,8 +94,8 @@ HRESULT SCARLETT_MS_ABI HLE_XGameSaveSubmitUpdateAsync(
         }
 
         std::fprintf(stdout,
-                     "[XGAMESAVE] Transaction committed atomically for container '%ls' (%zu writes, %zu deletes).\n",
-                     update->container_name.c_str(),
+                     "[XGAMESAVE] Transaction committed atomically for container '%s' (%zu writes, %zu deletes).\n",
+                     container_utf8.c_str(),
                      update->staged_writes.size(),
                      update->staged_deletes.size());
 

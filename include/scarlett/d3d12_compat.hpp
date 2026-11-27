@@ -1,4 +1,3 @@
-// include/scarlett/d3d12_compat.hpp
 #pragma once
 #include "scarlett/win32_compat.hpp"
 #include <atomic>
@@ -63,23 +62,6 @@ private:
 
 using D3D12_GPU_VIRTUAL_ADDRESS = uint64_t;
 
-inline constexpr UINT DXGI_CREATE_FACTORY_DEBUG               = 0x01;
-inline constexpr UINT DXGI_USAGE_RENDER_TARGET_OUTPUT         = 0x20;
-inline constexpr UINT DXGI_MWA_NO_ALT_ENTER                   = 0x02;
-inline constexpr UINT DXGI_PRESENT_ALLOW_TEARING              = 0x00000200;
-inline constexpr UINT DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT = 0x40;
-inline constexpr UINT DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING      = 0x800;
-
-enum DXGI_GPU_PREFERENCE : uint32_t {
-    DXGI_GPU_PREFERENCE_UNSPECIFIED      = 0,
-    DXGI_GPU_PREFERENCE_MINIMUM_POWER    = 1,
-    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE = 2
-};
-
-enum DXGI_SCALING : uint32_t     { DXGI_SCALING_STRETCH = 0 };
-enum DXGI_SWAP_EFFECT : uint32_t { DXGI_SWAP_EFFECT_FLIP_DISCARD = 4 };
-enum DXGI_ALPHA_MODE : uint32_t  { DXGI_ALPHA_MODE_IGNORE = 3 };
-
 enum D3D_FEATURE_LEVEL : uint32_t {
     D3D_FEATURE_LEVEL_12_0 = 0xc000,
     D3D_FEATURE_LEVEL_12_1 = 0xc100,
@@ -87,32 +69,32 @@ enum D3D_FEATURE_LEVEL : uint32_t {
 };
 
 enum DXGI_FORMAT : uint32_t {
-    DXGI_FORMAT_UNKNOWN             = 0,
-    DXGI_FORMAT_R32G32B32A32_FLOAT  = 2,
-    DXGI_FORMAT_R32G32B32A32_UINT   = 3,
-    DXGI_FORMAT_R16G16B16A16_FLOAT  = 10,
-    DXGI_FORMAT_R16G16B16A16_UNORM  = 11,
-    DXGI_FORMAT_R10G10B10A2_UNORM   = 24,
-    DXGI_FORMAT_R11G11B10_FLOAT     = 26,
-    DXGI_FORMAT_R8G8B8A8_UNORM      = 28,
-    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB = 29,
-    DXGI_FORMAT_R8G8B8A8_UINT       = 30,
-    DXGI_FORMAT_R32_FLOAT           = 41,
-    DXGI_FORMAT_R32_UINT            = 42,
-    DXGI_FORMAT_R8_UNORM            = 61,
-    DXGI_FORMAT_R8_UINT             = 62,
-    DXGI_FORMAT_BC1_UNORM           = 71,
-    DXGI_FORMAT_BC1_UNORM_SRGB      = 72,
-    DXGI_FORMAT_BC3_UNORM           = 77,
-    DXGI_FORMAT_BC3_UNORM_SRGB      = 78,
-    DXGI_FORMAT_BC4_UNORM           = 80,
-    DXGI_FORMAT_BC4_SNORM           = 81,
-    DXGI_FORMAT_BC5_UNORM           = 83,
-    DXGI_FORMAT_BC5_SNORM           = 84,
-    DXGI_FORMAT_BC6H_UF16           = 95,
-    DXGI_FORMAT_BC6H_SF16           = 96,
-    DXGI_FORMAT_BC7_UNORM           = 98,
-    DXGI_FORMAT_BC7_UNORM_SRGB      = 99
+    DXGI_FORMAT_UNKNOWN            = 0,
+    DXGI_FORMAT_R32G32B32A32_FLOAT = 2,
+    DXGI_FORMAT_R32G32B32A32_UINT  = 3,
+    DXGI_FORMAT_R16G16B16A16_FLOAT = 10,
+    DXGI_FORMAT_R16G16B16A16_UNORM = 11,
+    DXGI_FORMAT_R10G10B10A2_UNORM  = 24,
+    DXGI_FORMAT_R11G11B10_FLOAT    = 26,
+    DXGI_FORMAT_R8G8B8A8_UNORM     = 28,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB= 29,
+    DXGI_FORMAT_R8G8B8A8_UINT      = 30,
+    DXGI_FORMAT_R32_FLOAT          = 41,
+    DXGI_FORMAT_R32_UINT           = 42,
+    DXGI_FORMAT_R8_UNORM           = 61,
+    DXGI_FORMAT_R8_UINT            = 62,
+    DXGI_FORMAT_BC1_UNORM          = 71,
+    DXGI_FORMAT_BC1_UNORM_SRGB     = 72,
+    DXGI_FORMAT_BC3_UNORM          = 77,
+    DXGI_FORMAT_BC3_UNORM_SRGB     = 78,
+    DXGI_FORMAT_BC4_UNORM          = 80,
+    DXGI_FORMAT_BC4_SNORM          = 81,
+    DXGI_FORMAT_BC5_UNORM          = 83,
+    DXGI_FORMAT_BC5_SNORM          = 84,
+    DXGI_FORMAT_BC6H_UF16          = 95,
+    DXGI_FORMAT_BC6H_SF16          = 96,
+    DXGI_FORMAT_BC7_UNORM          = 98,
+    DXGI_FORMAT_BC7_UNORM_SRGB     = 99
 };
 
 enum D3D12_COMMAND_LIST_TYPE : uint32_t {
@@ -185,32 +167,7 @@ inline constexpr uint64_t D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT = 65536ULL;
 inline constexpr uint32_t D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING   = 0x1688;
 inline constexpr uint32_t D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES    = 0xFFFFFFFF;
 
-struct DXGI_SAMPLE_DESC {
-    UINT Count;
-    UINT Quality;
-};
-
-struct DXGI_SWAP_CHAIN_DESC1 {
-    UINT             Width;
-    UINT             Height;
-    DXGI_FORMAT      Format;
-    BOOL             Stereo;
-    DXGI_SAMPLE_DESC SampleDesc;
-    UINT             BufferUsage;
-    UINT             BufferCount;
-    DXGI_SCALING     Scaling;
-    DXGI_SWAP_EFFECT SwapEffect;
-    DXGI_ALPHA_MODE  AlphaMode;
-    UINT             Flags;
-};
-
-struct DXGI_PRESENT_PARAMETERS {
-    UINT  DirtyRectsCount;
-    RECT* pDirtyRects;
-    RECT* pScrollRect;
-    void* pScrollOffset;
-};
-
+struct DXGI_SAMPLE_DESC { UINT Count; UINT Quality; };
 struct D3D12_CPU_DESCRIPTOR_HANDLE { SIZE_T ptr; };
 struct D3D12_GPU_DESCRIPTOR_HANDLE { UINT64 ptr; };
 
@@ -249,15 +206,8 @@ struct D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_FLAGS     Flags;
 };
 
-struct D3D12_RESOURCE_ALLOCATION_INFO {
-    UINT64 SizeInBytes;
-    UINT64 Alignment;
-};
-
-struct D3D12_CLEAR_VALUE {
-    DXGI_FORMAT Format;
-    float       Color[4];
-};
+struct D3D12_RESOURCE_ALLOCATION_INFO { UINT64 SizeInBytes; UINT64 Alignment; };
+struct D3D12_CLEAR_VALUE            { DXGI_FORMAT Format; float Color[4]; };
 
 struct D3D12_COMMAND_QUEUE_DESC {
     D3D12_COMMAND_LIST_TYPE Type;
@@ -460,32 +410,73 @@ struct ID3D12Device10 : IUnknown {
     virtual HRESULT SCARLETT_MS_ABI OpenExistingHeapFromAddress(const void* pAddress, REFIID riid, void** ppvHeap) = 0;
 };
 
+// --- DXGI & Win32 Windowing Shims for gx12_device.cpp and gx12_display.cpp ---
+inline constexpr UINT DXGI_CREATE_FACTORY_DEBUG                = 0x01;
+inline constexpr UINT DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE     = 2;
+inline constexpr UINT DXGI_USAGE_RENDER_TARGET_OUTPUT          = 0x20;
+inline constexpr UINT DXGI_SCALING_STRETCH                     = 0;
+inline constexpr UINT DXGI_SWAP_EFFECT_FLIP_DISCARD            = 4;
+inline constexpr UINT DXGI_ALPHA_MODE_IGNORE                   = 3;
+inline constexpr UINT DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT = 0x40;
+inline constexpr UINT DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING       = 0x800;
+inline constexpr UINT DXGI_MWA_NO_ALT_ENTER                    = 0x2;
+inline constexpr UINT DXGI_PRESENT_ALLOW_TEARING               = 0x200;
+
+struct DXGI_SWAP_CHAIN_DESC1 {
+    UINT             Width;
+    UINT             Height;
+    DXGI_FORMAT      Format;
+    BOOL             Stereo;
+    DXGI_SAMPLE_DESC SampleDesc;
+    UINT             BufferUsage;
+    UINT             BufferCount;
+    UINT             Scaling;
+    UINT             SwapEffect;
+    UINT             AlphaMode;
+    UINT             Flags;
+};
+
+struct DXGI_PRESENT_PARAMETERS {
+    UINT  DirtyRectsCount;
+    RECT* pDirtyRects;
+    RECT* pScrollRect;
+    void* pScrollOffset;
+};
+
 struct IDXGIAdapter4 : IUnknown {};
+
 struct IDXGISwapChain1 : IUnknown {
     virtual HRESULT SCARLETT_MS_ABI GetBuffer(UINT Buffer, REFIID riid, void** ppSurface) = 0;
     virtual HRESULT SCARLETT_MS_ABI Present1(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS* pPresentParameters) = 0;
 };
+
 struct IDXGISwapChain4 : IDXGISwapChain1 {
+    virtual UINT   SCARLETT_MS_ABI GetCurrentBackBufferIndex() = 0;
     virtual HRESULT SCARLETT_MS_ABI SetMaximumFrameLatency(UINT MaxLatency) = 0;
-    virtual HANDLE  SCARLETT_MS_ABI GetFrameLatencyWaitableObject() = 0;
-    virtual UINT    SCARLETT_MS_ABI GetCurrentBackBufferIndex() = 0;
+    virtual HANDLE SCARLETT_MS_ABI GetFrameLatencyWaitableObject() = 0;
 };
+
 struct IDXGIFactory7 : IUnknown {
-    virtual HRESULT SCARLETT_MS_ABI EnumAdapterByGpuPreference(UINT Adapter, DXGI_GPU_PREFERENCE GpuPreference, REFIID riid, void** ppvAdapter) = 0;
+    virtual HRESULT SCARLETT_MS_ABI EnumAdapterByGpuPreference(UINT Adapter, UINT GpuPreference, REFIID riid, void** ppvAdapter) = 0;
     virtual HRESULT SCARLETT_MS_ABI CreateSwapChainForHwnd(IUnknown* pDevice, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1* pDesc, const void* pFullscreenDesc, void* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) = 0;
     virtual HRESULT SCARLETT_MS_ABI MakeWindowAssociation(HWND WindowHandle, UINT Flags) = 0;
 };
 
-// --- Win32 Window Creation Shims for gx12_display.cpp ---
-using WNDPROC = LRESULT (SCARLETT_MS_ABI *)(HWND, UINT, WPARAM, LPARAM);
-inline constexpr UINT WM_DESTROY          = 0x0002;
-inline constexpr UINT CS_VREDRAW          = 0x0001;
-inline constexpr UINT CS_HREDRAW          = 0x0002;
+inline HRESULT D3D12GetDebugInterface(REFIID, void**) noexcept { return E_NOINTERFACE; }
+inline HRESULT CreateDXGIFactory2(UINT, REFIID, void**) noexcept { return S_OK; }
+inline HRESULT D3D12CreateDevice(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**) noexcept { return S_OK; }
+
+// Win32 Windowing Stubs for ScarlettDisplayEngine on Linux
+inline constexpr UINT  WM_DESTROY          = 0x0002;
+inline constexpr UINT  CS_HREDRAW          = 0x0002;
+inline constexpr UINT  CS_VREDRAW          = 0x0001;
 inline constexpr DWORD WS_OVERLAPPEDWINDOW = 0x00CF0000;
 inline constexpr DWORD WS_VISIBLE          = 0x10000000;
-inline constexpr int   CW_USEDEFAULT       = static_cast<int>(0x80000000);
+inline constexpr int   CW_USEDEFAULT       = 0x80000000;
 inline constexpr UINT  PM_REMOVE           = 0x0001;
-inline const LPCWSTR   IDC_ARROW           = reinterpret_cast<LPCWSTR>(static_cast<uintptr_t>(32512));
+inline const LPCWSTR   IDC_ARROW           = reinterpret_cast<LPCWSTR>(32512);
+
+using WNDPROC = LRESULT (SCARLETT_MS_ABI *)(HWND, UINT, WPARAM, LPARAM);
 
 struct WNDCLASSEXW {
     UINT      cbSize;
@@ -508,126 +499,19 @@ struct MSG {
     WPARAM wParam;
     LPARAM lParam;
     DWORD  time;
+    LONG   pt_x;
+    LONG   pt_y;
 };
 
-inline void PostQuitMessage(int) noexcept {}
+inline void    PostQuitMessage(int) noexcept {}
 inline LRESULT DefWindowProcW(HWND, UINT, WPARAM, LPARAM) noexcept { return 0; }
 inline HCURSOR LoadCursor(HINSTANCE, LPCWSTR) noexcept { return nullptr; }
-inline WORD RegisterClassExW(const WNDCLASSEXW*) noexcept { return 1; }
-inline BOOL AdjustWindowRect(RECT*, DWORD, BOOL) noexcept { return TRUE; }
-inline HWND CreateWindowExW(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID) noexcept {
-    return reinterpret_cast<HWND>(static_cast<intptr_t>(0x100));
+inline WORD    RegisterClassExW(const WNDCLASSEXW*) noexcept { return 1; }
+inline BOOL    AdjustWindowRect(RECT*, DWORD, BOOL) noexcept { return TRUE; }
+inline HWND    CreateWindowExW(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID) noexcept {
+    return reinterpret_cast<HWND>(0x1001);
 }
-inline BOOL DestroyWindow(HWND) noexcept { return TRUE; }
-inline BOOL PeekMessageW(MSG*, HWND, UINT, UINT, UINT) noexcept { return FALSE; }
-inline BOOL TranslateMessage(const MSG*) noexcept { return TRUE; }
+inline BOOL    DestroyWindow(HWND) noexcept { return TRUE; }
+inline BOOL    PeekMessageW(MSG*, HWND, UINT, UINT, UINT) noexcept { return FALSE; }
+inline BOOL    TranslateMessage(const MSG*) noexcept { return TRUE; }
 inline LRESULT DispatchMessageW(const MSG*) noexcept { return 0; }
-
-// --- Linux Host Stub Implementations for D3D12CreateDevice & CreateDXGIFactory2 ---
-inline HRESULT D3D12GetDebugInterface(REFIID, void** ppvDebug) noexcept {
-    if (ppvDebug) *ppvDebug = nullptr;
-    return E_NOINTERFACE;
-}
-
-inline HRESULT CreateDXGIFactory2(UINT /*Flags*/, REFIID /*riid*/, void** ppFactory) noexcept {
-    struct StubFactory final : IDXGIFactory7 {
-        std::atomic<ULONG> refs{1};
-        HRESULT SCARLETT_MS_ABI QueryInterface(REFIID, void** ppv) override { *ppv = this; AddRef(); return S_OK; }
-        ULONG   SCARLETT_MS_ABI AddRef() override { return refs.fetch_add(1) + 1; }
-        ULONG   SCARLETT_MS_ABI Release() override { ULONG r = refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
-        HRESULT SCARLETT_MS_ABI EnumAdapterByGpuPreference(UINT, DXGI_GPU_PREFERENCE, REFIID, void** ppvAdapter) override {
-            struct StubAdapter final : IDXGIAdapter4 {
-                std::atomic<ULONG> refs{1};
-                HRESULT SCARLETT_MS_ABI QueryInterface(REFIID, void** ppv) override { *ppv = this; AddRef(); return S_OK; }
-                ULONG   SCARLETT_MS_ABI AddRef() override { return refs.fetch_add(1) + 1; }
-                ULONG   SCARLETT_MS_ABI Release() override { ULONG r = refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
-            };
-            *ppvAdapter = new StubAdapter();
-            return S_OK;
-        }
-        HRESULT SCARLETT_MS_ABI CreateSwapChainForHwnd(IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const void*, void*, IDXGISwapChain1** ppSwapChain) override {
-            struct StubSwapChain final : IDXGISwapChain4 {
-                std::atomic<ULONG> refs{1};
-                HRESULT SCARLETT_MS_ABI QueryInterface(REFIID, void** ppv) override { *ppv = this; AddRef(); return S_OK; }
-                ULONG   SCARLETT_MS_ABI AddRef() override { return refs.fetch_add(1) + 1; }
-                ULONG   SCARLETT_MS_ABI Release() override { ULONG r = refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
-                HRESULT SCARLETT_MS_ABI GetBuffer(UINT, REFIID, void** ppSurface) override { *ppSurface = nullptr; return S_OK; }
-                HRESULT SCARLETT_MS_ABI Present1(UINT, UINT, const DXGI_PRESENT_PARAMETERS*) override { return S_OK; }
-                HRESULT SCARLETT_MS_ABI SetMaximumFrameLatency(UINT) override { return S_OK; }
-                HANDLE  SCARLETT_MS_ABI GetFrameLatencyWaitableObject() override { return reinterpret_cast<HANDLE>(0xE002); }
-                UINT    SCARLETT_MS_ABI GetCurrentBackBufferIndex() override { return 0; }
-            };
-            *ppSwapChain = new StubSwapChain();
-            return S_OK;
-        }
-        HRESULT SCARLETT_MS_ABI MakeWindowAssociation(HWND, UINT) override { return S_OK; }
-    };
-    if (!ppFactory) return E_POINTER;
-    *ppFactory = new StubFactory();
-    return S_OK;
-}
-
-inline HRESULT D3D12CreateDevice(IUnknown* /*pAdapter*/, D3D_FEATURE_LEVEL /*MinimumFeatureLevel*/, REFIID /*riid*/, void** ppDevice) noexcept {
-    struct StubResource final : ID3D12Resource {
-        std::atomic<ULONG> refs{1};
-        D3D12_GPU_VIRTUAL_ADDRESS gpu_va = 0x0000030000000000ULL;
-        HRESULT SCARLETT_MS_ABI QueryInterface(REFIID, void** ppv) override { *ppv = this; AddRef(); return S_OK; }
-        ULONG   SCARLETT_MS_ABI AddRef() override { return refs.fetch_add(1) + 1; }
-        ULONG   SCARLETT_MS_ABI Release() override { ULONG r = refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
-        HRESULT SCARLETT_MS_ABI Map(UINT, const void*, void** ppData) override { if (ppData) *ppData = nullptr; return S_OK; }
-        void    SCARLETT_MS_ABI Unmap(UINT, const void*) override {}
-        D3D12_GPU_VIRTUAL_ADDRESS SCARLETT_MS_ABI GetGPUVirtualAddress() override { return gpu_va; }
-    };
-    struct StubHeap final : ID3D12Heap {
-        std::atomic<ULONG> refs{1};
-        const void* base_addr = nullptr;
-        HRESULT SCARLETT_MS_ABI QueryInterface(REFIID, void** ppv) override { *ppv = this; AddRef(); return S_OK; }
-        ULONG   SCARLETT_MS_ABI AddRef() override { return refs.fetch_add(1) + 1; }
-        ULONG   SCARLETT_MS_ABI Release() override { ULONG r = refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
-    };
-    struct StubDescHeap final : ID3D12DescriptorHeap {
-        std::atomic<ULONG> refs{1};
-        HRESULT SCARLETT_MS_ABI QueryInterface(REFIID, void** ppv) override { *ppv = this; AddRef(); return S_OK; }
-        ULONG   SCARLETT_MS_ABI AddRef() override { return refs.fetch_add(1) + 1; }
-        ULONG   SCARLETT_MS_ABI Release() override { ULONG r = refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
-        D3D12_CPU_DESCRIPTOR_HANDLE SCARLETT_MS_ABI GetCPUDescriptorHandleForHeapStart() override { return {0x100000}; }
-        D3D12_GPU_DESCRIPTOR_HANDLE SCARLETT_MS_ABI GetGPUDescriptorHandleForHeapStart() override { return {0x100000}; }
-    };
-    struct StubDevice final : ID3D12Device10 {
-        std::atomic<ULONG> refs{1};
-        HRESULT SCARLETT_MS_ABI QueryInterface(REFIID, void** ppv) override { *ppv = this; AddRef(); return S_OK; }
-        ULONG   SCARLETT_MS_ABI AddRef() override { return refs.fetch_add(1) + 1; }
-        ULONG   SCARLETT_MS_ABI Release() override { ULONG r = refs.fetch_sub(1) - 1; if (!r) delete this; return r; }
-        HRESULT SCARLETT_MS_ABI CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC*, REFIID, void** ppQ) override { *ppQ = nullptr; return S_OK; }
-        HRESULT SCARLETT_MS_ABI CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE, REFIID, void** ppA) override { *ppA = nullptr; return S_OK; }
-        HRESULT SCARLETT_MS_ABI CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void** ppP) override { *ppP = nullptr; return S_OK; }
-        HRESULT SCARLETT_MS_ABI CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void** ppP) override { *ppP = nullptr; return S_OK; }
-        HRESULT SCARLETT_MS_ABI CreateCommandList(UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void** ppL) override { *ppL = nullptr; return S_OK; }
-        HRESULT SCARLETT_MS_ABI CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void** ppvHeap) override { *ppvHeap = new StubDescHeap(); return S_OK; }
-        UINT    SCARLETT_MS_ABI GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) override { return 32; }
-        void    SCARLETT_MS_ABI CreateShaderResourceView(ID3D12Resource*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE) override {}
-        HRESULT SCARLETT_MS_ABI CreateCommittedResource(const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void** ppvResource) override {
-            *ppvResource = new StubResource();
-            return S_OK;
-        }
-        HRESULT SCARLETT_MS_ABI CreatePlacedResource(ID3D12Heap* pHeap, UINT64 HeapOffset, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void** ppvResource) override {
-            auto* res = new StubResource();
-            auto* sh  = static_cast<StubHeap*>(pHeap);
-            if (sh && sh->base_addr) {
-                res->gpu_va = reinterpret_cast<uintptr_t>(sh->base_addr) + HeapOffset;
-            }
-            *ppvResource = res;
-            return S_OK;
-        }
-        HRESULT SCARLETT_MS_ABI CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC*, ID3D12RootSignature*, REFIID, void** ppv) override { *ppv = nullptr; return S_OK; }
-        HRESULT SCARLETT_MS_ABI OpenExistingHeapFromAddress(const void* pAddress, REFIID, void** ppvHeap) override {
-            auto* h = new StubHeap();
-            h->base_addr = pAddress;
-            *ppvHeap = h;
-            return S_OK;
-        }
-    };
-    if (!ppDevice) return E_POINTER;
-    *ppDevice = new StubDevice();
-    return S_OK;
-}

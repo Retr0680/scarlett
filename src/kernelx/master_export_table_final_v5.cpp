@@ -1,105 +1,105 @@
+#include "scarlett/win32_compat.hpp"
+#include "scarlett/kernelx/kernelx_mvp.hpp"
+#include "scarlett/kernelx/registry_spoof.hpp"
+#include "scarlett/xstorage/virtual_volume_router.hpp"
 #include "scarlett/xgr/xtaskqueue.hpp"
 #include "scarlett/xgr/gameinput_hle.hpp"
 #include "scarlett/xgr/security.hpp"
 #include "scarlett/xgr/gamesave.hpp"
 #include "scarlett/xgr/gamesave_transaction.hpp"
 #include "scarlett/xgr/spatial_audio.hpp"
-#include "scarlett/xgr/lifecycle.hpp"
-#include "scarlett/xgr/networking.hpp"
-#include "scarlett/xgr/session.hpp"
+#include "scarlett/xgr/acp_audio_hle.hpp"
+#include "scarlett/xgr/token_broker.hpp"
 #include "scarlett/gx12/d3d12x_vtable.hpp"
-#include "scarlett/xstorage/virtual_volume_router.hpp"
-#include "scarlett/kernelx/sync_primitives.hpp"
-#include "scarlett/kernelx/registry_spoof.hpp"
-#include "scarlett/kernelx/topology.hpp"
-#include "scarlett/kernelx/memory_tracker.hpp"
+#include <cctype>
 #include <string_view>
-#include <unordered_map>
 
 namespace scarlett::kernelx {
 
-HRESULT __stdcall HLE_XGameRuntimeInitialize();
-uint32_t __stdcall HLE_XSystemGetDeviceType();
-void* __stdcall HLE_VirtualAllocEx_X(HANDLE, void*, SIZE_T, DWORD, DWORD);
-BOOL __stdcall HLE_SetThreadpoolAffinityMask_X(HANDLE, DWORD_PTR);
-HRESULT __stdcall HLE_XSpatialAudioCreateClient(REFIID riid, void** ppClient);
+HRESULT SCARLETT_MS_ABI HLE_XSpatialAudioCreateClient(REFIID riid, void** ppClient);
 
-void* ResolveMasterScarlettExport(std::string_view dll_name, std::string_view func_name) {
-    static const std::unordered_map<std::string_view, void*> kMasterExports = {
-        // --- KernelX Threading, Identity, & Memory ---
-        {"XGameRuntimeInitialize",           reinterpret_cast<void*>(&HLE_XGameRuntimeInitialize)},
-        {"XSystemGetDeviceType",             reinterpret_cast<void*>(&HLE_XSystemGetDeviceType)},
-        {"VirtualAllocEx",                   reinterpret_cast<void*>(&HLE_VirtualAllocEx_X)},
-        {"SetThreadAffinityMask",            reinterpret_cast<void*>(&HLE_SetThreadpoolAffinityMask_X)},
-        {"XAcquireSpinLock",                 reinterpret_cast<void*>(&HLE_XAcquireSpinLock)},
-        {"XReleaseSpinLock",                 reinterpret_cast<void*>(&HLE_XReleaseSpinLock)},
-        {"XSystemGetActiveProcessorMask",    reinterpret_cast<void*>(&HLE_XSystemGetActiveProcessorMask)},
-        {"XSystemGetProcessorCount",         reinterpret_cast<void*>(&HLE_XSystemGetProcessorCount)},
-        {"XSystemGetProcessorIdForLogicalCore", reinterpret_cast<void*>(&HLE_XSystemGetProcessorIdForLogicalCore)},
-        {"GetTitleMemoryInfo",               reinterpret_cast<void*>(&HLE_GetTitleMemoryInfo)},
-        {"RegOpenKeyExW",                    reinterpret_cast<void*>(&HLE_RegOpenKeyExW)},
-        {"RegQueryValueExW",                 reinterpret_cast<void*>(&HLE_RegQueryValueExW)},
+struct ExportEntry {
+    std::string_view module_name;
+    std::string_view function_name;
+    void*            hle_func_ptr;
+};
 
-        // --- XTaskQueue & XAsync Engine ---
-        {"XTaskQueueCreate",                 reinterpret_cast<void*>(&xgr::HLE_XTaskQueueCreate)},
-        {"XTaskQueueCloseHandle",            reinterpret_cast<void*>(&xgr::HLE_XTaskQueueCloseHandle)},
-        {"XTaskQueueSubmitCallback",         reinterpret_cast<void*>(&xgr::HLE_XTaskQueueSubmitCallback)},
-        {"XTaskQueueDispatch",               reinterpret_cast<void*>(&xgr::HLE_XTaskQueueDispatch)},
-        {"XAsyncGetStatus",                  reinterpret_cast<void*>(&xgr::HLE_XAsyncGetStatus)},
-        {"XAsyncGetResult",                  reinterpret_cast<void*>(&xgr::HLE_XAsyncGetResult)},
-        {"XUserAddAsync",                    reinterpret_cast<void*>(&xgr::HLE_XUserAddAsync)},
-        {"XUserAddResult",                   reinterpret_cast<void*>(&xgr::HLE_XUserAddResult)},
+static const ExportEntry kMasterExports[] = {
+    // --- kernelx.dll (Core OS, Unified Memory, VFS, Registry, File I/O) ---
+    {"kernelx.dll", "GetConsoleType",            reinterpret_cast<void*>(&HLE_GetConsoleType)},
+    {"kernelx.dll", "XSystemGetDeviceType",      reinterpret_cast<void*>(&HLE_XSystemGetDeviceType)},
+    {"kernelx.dll", "XMemAllocDefault",          reinterpret_cast<void*>(&HLE_XMemAllocDefault)},
+    {"kernelx.dll", "XMemFreeDefault",           reinterpret_cast<void*>(&HLE_XMemFreeDefault)},
+    {"kernelx.dll", "VirtualAlloc",              reinterpret_cast<void*>(&HLE_VirtualAlloc)},
+    {"kernelx.dll", "VirtualFree",               reinterpret_cast<void*>(&HLE_VirtualFree)},
+    {"kernelx.dll", "MapTitlePhysicalPages",     reinterpret_cast<void*>(&HLE_MapTitlePhysicalPages)},
+    {"kernelx.dll", "QueryPerformanceCounter",   reinterpret_cast<void*>(&HLE_QueryPerformanceCounter)},
+    {"kernelx.dll", "QueryPerformanceFrequency", reinterpret_cast<void*>(&HLE_QueryPerformanceFrequency)},
+    {"kernelx.dll", "OutputDebugStringA",        reinterpret_cast<void*>(&HLE_OutputDebugStringA)},
+    {"kernelx.dll", "RegOpenKeyExW",             reinterpret_cast<void*>(&HLE_RegOpenKeyExW)},
+    {"kernelx.dll", "RegQueryValueExW",          reinterpret_cast<void*>(&HLE_RegQueryValueExW)},
+    {"kernelx.dll", "CreateFileW",               reinterpret_cast<void*>(&scarlett::xstorage::VirtualVolumeRouter::HLE_CreateFileW)},
+    {"kernelx.dll", "CreateFile2",               reinterpret_cast<void*>(&scarlett::xstorage::VirtualVolumeRouter::HLE_CreateFile2)},
+    {"kernelx.dll", "GetFileAttributesExW",      reinterpret_cast<void*>(&scarlett::xstorage::VirtualVolumeRouter::HLE_GetFileAttributesExW)},
+    {"kernelx.dll", "GetFileAttributesW",        reinterpret_cast<void*>(&scarlett::xstorage::VirtualVolumeRouter::HLE_GetFileAttributesW)},
+    {"kernelx.dll", "WriteFile",                 reinterpret_cast<void*>(&::WriteFile)},
+    {"kernelx.dll", "ReadFile",                  reinterpret_cast<void*>(&::ReadFile)},
+    {"kernelx.dll", "CloseHandle",               reinterpret_cast<void*>(&::CloseHandle)},
 
-        // --- GDK Store, Security, Save Management, Audio, Lifecycle, Networking & Sessions ---
-        {"XStoreQueryGameLicenseAsync",      reinterpret_cast<void*>(&xgr::HLE_XStoreQueryGameLicenseAsync)},
-        {"XStoreQueryGameLicenseResult",     reinterpret_cast<void*>(&xgr::HLE_XStoreQueryGameLicenseResult)},
-        {"XGameSaveInitializeProviderAsync",  reinterpret_cast<void*>(&xgr::HLE_XGameSaveInitializeProviderAsync)},
-        {"XGameSaveInitializeProviderResult", reinterpret_cast<void*>(&xgr::HLE_XGameSaveInitializeProviderResult)},
-        {"XGameSaveCloseProvider",            reinterpret_cast<void*>(&xgr::HLE_XGameSaveCloseProvider)},
-        {"XGameSaveCreateUpdate",            reinterpret_cast<void*>(&xgr::HLE_XGameSaveCreateUpdate)},
-        {"XGameSaveSubmitBlobWrite",         reinterpret_cast<void*>(&xgr::HLE_XGameSaveSubmitBlobWrite)},
-        {"XGameSaveSubmitBlobDelete",        reinterpret_cast<void*>(&xgr::HLE_XGameSaveSubmitBlobDelete)},
-        {"XGameSaveSubmitUpdateAsync",       reinterpret_cast<void*>(&xgr::HLE_XGameSaveSubmitUpdateAsync)},
-        {"XGameSaveSubmitUpdateResult",      reinterpret_cast<void*>(&xgr::HLE_XGameSaveSubmitUpdateResult)},
-        {"XGameSaveCloseUpdate",             reinterpret_cast<void*>(&xgr::HLE_XGameSaveCloseUpdate)},
-        {"XSpatialAudioCreateClient",        reinterpret_cast<void*>(&HLE_XSpatialAudioCreateClient)},
-        {"XPackageGetStatus",                reinterpret_cast<void*>(&xgr::HLE_XPackageGetStatus)},
-        {"XPackageGetCurrentProcessPackageIdentifier", reinterpret_cast<void*>(&xgr::HLE_XPackageGetCurrentProcessPackageIdentifier)},
-        {"XGameLifecycleRegisterCallbacks",  reinterpret_cast<void*>(&xgr::HLE_XGameLifecycleRegisterCallbacks)},
-        {"XGameLifecycleUnregisterCallbacks",reinterpret_cast<void*>(&xgr::HLE_XGameLifecycleUnregisterCallbacks)},
-        {"XNetworkingGetLinkState",          reinterpret_cast<void*>(&xgr::HLE_XNetworkingGetLinkState)},
-        {"XNetworkingQuerySecurityInformationAsync",  reinterpret_cast<void*>(&xgr::HLE_XNetworkingQuerySecurityInformationAsync)},
-        {"XNetworkingQuerySecurityInformationResult", reinterpret_cast<void*>(&xgr::HLE_XNetworkingQuerySecurityInformationResult)},
-        {"XGameSessionCreate",               reinterpret_cast<void*>(&xgr::HLE_XGameSessionCreate)},
-        {"XGameSessionCloseHandle",          reinterpret_cast<void*>(&xgr::HLE_XGameSessionCloseHandle)},
-        {"XGameSessionGetId",                reinterpret_cast<void*>(&xgr::HLE_XGameSessionGetId)},
+    // --- xgameruntime.dll (XTaskQueue, XAsync, XUser, XStore, XGameSave) ---
+    {"xgameruntime.dll", "XTaskQueueCreate",                     reinterpret_cast<void*>(&scarlett::xgr::HLE_XTaskQueueCreate)},
+    {"xgameruntime.dll", "XTaskQueueCloseHandle",                reinterpret_cast<void*>(&scarlett::xgr::HLE_XTaskQueueCloseHandle)},
+    {"xgameruntime.dll", "XTaskQueueSubmitCallback",             reinterpret_cast<void*>(&scarlett::xgr::HLE_XTaskQueueSubmitCallback)},
+    {"xgameruntime.dll", "XTaskQueueDispatch",                   reinterpret_cast<void*>(&scarlett::xgr::HLE_XTaskQueueDispatch)},
+    {"xgameruntime.dll", "XAsyncGetStatus",                      reinterpret_cast<void*>(&scarlett::xgr::HLE_XAsyncGetStatus)},
+    {"xgameruntime.dll", "XAsyncGetResult",                      reinterpret_cast<void*>(&scarlett::xgr::HLE_XAsyncGetResult)},
+    {"xgameruntime.dll", "XUserAddAsync",                        reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserAddAsync)},
+    {"xgameruntime.dll", "XUserAddResult",                       reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserAddResult)},
+    {"xgameruntime.dll", "XUserGetTokenAndSignatureUtf16Async",  reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Async)},
+    {"xgameruntime.dll", "XUserGetTokenAndSignatureUtf16Result", reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Result)},
+    {"xgameruntime.dll", "XStoreQueryGameLicenseAsync",          reinterpret_cast<void*>(&scarlett::xgr::HLE_XStoreQueryGameLicenseAsync)},
+    {"xgameruntime.dll", "XStoreQueryGameLicenseResult",         reinterpret_cast<void*>(&scarlett::xgr::HLE_XStoreQueryGameLicenseResult)},
+    {"xgameruntime.dll", "XGameSaveInitializeProviderAsync",     reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveInitializeProviderAsync)},
+    {"xgameruntime.dll", "XGameSaveInitializeProviderResult",    reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveInitializeProviderResult)},
+    {"xgameruntime.dll", "XGameSaveCloseProvider",               reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveCloseProvider)},
+    {"xgameruntime.dll", "XGameSaveCreateUpdate",                reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveCreateUpdate)},
+    {"xgameruntime.dll", "XGameSaveSubmitBlobWrite",             reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveSubmitBlobWrite)},
+    {"xgameruntime.dll", "XGameSaveSubmitBlobDelete",            reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveSubmitBlobDelete)},
+    {"xgameruntime.dll", "XGameSaveSubmitUpdateAsync",           reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveSubmitUpdateAsync)},
+    {"xgameruntime.dll", "XGameSaveSubmitUpdateResult",          reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveSubmitUpdateResult)},
+    {"xgameruntime.dll", "XGameSaveCloseUpdate",                 reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveCloseUpdate)},
 
-        // --- Virtual Volume Router (G:\, D:\, T:\ VFS) ---
-        {"CreateFileW",                      reinterpret_cast<void*>(&xstorage::VirtualVolumeRouter::HLE_CreateFileW)},
-        {"CreateFile2",                      reinterpret_cast<void*>(&xstorage::VirtualVolumeRouter::HLE_CreateFile2)},
-        {"GetFileAttributesExW",             reinterpret_cast<void*>(&xstorage::VirtualVolumeRouter::HLE_GetFileAttributesExW)},
-        {"GetFileAttributesW",               reinterpret_cast<void*>(&xstorage::VirtualVolumeRouter::HLE_GetFileAttributesW)},
+    // --- gameinput.dll / xaudio2_9.dll / mmdevapi.dll / d3d12_x.dll ---
+    {"gameinput.dll", "GameInputCreate",            reinterpret_cast<void*>(&scarlett::xgr::HLE_GameInputCreate)},
+    {"xaudio2_9.dll", "XAudio2Create",              reinterpret_cast<void*>(&scarlett::xgr::HLE_XAudio2Create)},
+    {"mmdevapi.dll",  "ActivateSpatialAudioClient", reinterpret_cast<void*>(&HLE_XSpatialAudioCreateClient)},
+    {"d3d12_x.dll",   "D3D12XboxCreateDevice",      reinterpret_cast<void*>(&scarlett::gx12::HLE_D3D12XboxCreateDevice)}
+};
 
-        // --- Monolithic D3D12.X & GameInput ---
-        {"D3D12XboxCreateDevice",            reinterpret_cast<void*>(&gx12::HLE_D3D12XboxCreateDevice)},
-        {"GameInputCreate",                  reinterpret_cast<void*>(&xgr::HLE_GameInputCreate)}
-    };
-
-    if (auto it = kMasterExports.find(func_name); it != kMasterExports.end()) {
-        return it->second;
-    }
-
-    // Default system dll fallback pass-through
-    if (dll_name == "KERNEL32.dll" || dll_name == "kernelx.dll" ||
-        dll_name.starts_with("api-ms-win-core-")) {
-        if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll")) {
-            if (void* p = reinterpret_cast<void*>(GetProcAddress(k32, func_name.data()))) {
-                return p;
-            }
+static bool CaseInsensitiveEquals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
         }
     }
+    return true;
+}
 
-    return nullptr; // Falls back to runtime diagnostic stub generation via SyscallTracer
+void* ResolveMasterScarlettExport(std::string_view dll_name, std::string_view func_name) noexcept {
+    for (const auto& entry : kMasterExports) {
+        if (CaseInsensitiveEquals(entry.module_name, dll_name) &&
+            entry.function_name == func_name) {
+            return entry.hle_func_ptr;
+        }
+    }
+    for (const auto& entry : kMasterExports) {
+        if (entry.function_name == func_name) {
+            return entry.hle_func_ptr;
+        }
+    }
+    return nullptr;
 }
 
 }

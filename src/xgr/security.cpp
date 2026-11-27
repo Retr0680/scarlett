@@ -4,17 +4,20 @@
 
 namespace scarlett::xgr {
 
-HRESULT __stdcall HLE_XStoreQueryGameLicenseAsync(XAsyncBlock* async) noexcept {
+HRESULT SCARLETT_MS_ABI HLE_XStoreQueryGameLicenseAsync(XAsyncBlock* async) noexcept {
     if (!async) return E_INVALIDARG;
     std::atomic_ref<uintptr_t>(async->internal_state).store(0, std::memory_order_relaxed);
 
     // Initialize a valid, retail console license structure
     XboxGameLicense fake_license{};
-    std::strncpy(fake_license.sku_id, "0010-RETAIL-PROD", 16);
+    static constexpr char kSkuId[]   = "0010-RETAIL-PROD";
+    static constexpr char kStoreId[] = "9NZSRET2026XBOX";
+
+    std::memcpy(fake_license.sku_id, kSkuId, sizeof(kSkuId));
     fake_license.is_trial             = false;
     fake_license.trial_time_remaining = 0;
     fake_license.is_active            = true;
-    std::strncpy(fake_license.store_id, "9NZSRET2026XBOX", 16);
+    std::memcpy(fake_license.store_id, kStoreId, sizeof(kStoreId));
 
     std::fprintf(stdout, "[XSTORE] QueryGameLicenseAsync called. Entitling retail play session.\n");
 
@@ -23,7 +26,7 @@ HRESULT __stdcall HLE_XStoreQueryGameLicenseAsync(XAsyncBlock* async) noexcept {
     return S_OK;
 }
 
-HRESULT __stdcall HLE_XStoreQueryGameLicenseResult(XAsyncBlock* async, XboxGameLicense* license) noexcept {
+HRESULT SCARLETT_MS_ABI HLE_XStoreQueryGameLicenseResult(XAsyncBlock* async, XboxGameLicense* license) noexcept {
     return HLE_XAsyncGetResult(async, nullptr, sizeof(XboxGameLicense), license, nullptr);
 }
 
