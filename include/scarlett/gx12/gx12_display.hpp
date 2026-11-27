@@ -45,6 +45,12 @@ struct D3D12XBOX_PRESENT_PARAMETERS {
 static_assert(sizeof(D3D12XBOX_PRESENT_PARAMETERS) == 0x10,
               "D3D12XBOX_PRESENT_PARAMETERS ABI layout mismatch");
 
+struct BindlessBufferResource {
+    VkBuffer       buffer     = VK_NULL_HANDLE;
+    VkDeviceMemory memory     = VK_NULL_HANDLE;
+    VkDeviceSize   byte_size  = 0;
+};
+
 struct BindlessTextureResource {
     VkImage        image      = VK_NULL_HANDLE;
     VkDeviceMemory memory     = VK_NULL_HANDLE;
@@ -53,6 +59,12 @@ struct BindlessTextureResource {
     uint32_t       height     = 0;
     VkFormat       format     = VK_FORMAT_R8G8B8A8_UNORM;
     size_t         vram_bytes = 0;
+};
+
+struct CachedGraphicsPipeline {
+    VkShaderModule vs_module = VK_NULL_HANDLE;
+    VkShaderModule ps_module = VK_NULL_HANDLE;
+    VkPipeline     pipeline  = VK_NULL_HANDLE;
 };
 
 struct CachedComputePipeline {
@@ -108,6 +120,11 @@ public:
         const std::vector<uint32_t>& sgpr_init,
         std::vector<uint32_t>& vgpr_inout) const;
 
+    [[nodiscard]] bool RegisterBindlessBuffer(
+        uint32_t slot,
+        const void* data,
+        size_t byte_size);
+
     [[nodiscard]] bool RegisterBindlessTexture2D(
         uint32_t slot,
         uint32_t width,
@@ -119,6 +136,16 @@ public:
     [[nodiscard]] bool RenderBindlessTexturedQuad(
         uint32_t texture_slot,
         uint32_t sampler_slot = 1);
+
+    [[nodiscard]] bool ExecuteGuestGraphicsDraw(
+        std::span<const uint32_t> vs_microcode,
+        std::span<const uint32_t> ps_microcode,
+        uint32_t vertex_count_per_instance,
+        uint32_t instance_count,
+        uint32_t start_vertex_location,
+        uint32_t start_instance_location,
+        const std::vector<uint32_t>& sgpr_state,
+        bool* out_cache_hit = nullptr);
 
     [[nodiscard]] bool ExecuteGuestComputeDispatch(
         std::span<const uint32_t> rdna2_microcode,
@@ -157,7 +184,11 @@ private:
     VkPipelineLayout                    vk_bindless_pipe_layout_  = VK_NULL_HANDLE;
     VkDescriptorSetLayout               vk_bindless_dsl_[3]       = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkSampler                           vk_default_bindless_sampler_ = VK_NULL_HANDLE;
+    std::unordered_map<uint32_t, BindlessBufferResource> bindless_buffers_;
     std::unordered_map<uint32_t, BindlessTextureResource> bindless_textures_;
+    VkPipelineLayout                    vk_gfx_bindless_pipe_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout               vk_gfx_bindless_dsl_[3]       = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    std::unordered_map<uint64_t, CachedGraphicsPipeline> graphics_pipeline_cache_;
     std::unordered_map<uint64_t, CachedComputePipeline> compute_pipeline_cache_;
     std::unique_ptr<VramBudgetManager>  vk_vram_budget_;
 

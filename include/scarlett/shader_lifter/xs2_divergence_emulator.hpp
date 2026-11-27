@@ -25,6 +25,14 @@ public:
     std::string EmulateDivergence(
         const std::vector<std::unique_ptr<BasicBlock>>& cfg_blocks);
 
+    // Lifts decoded RDNA2 Vertex Shader CFG blocks (VOP1/VOP2/EXP) into HLSL LiftedVertexEntry().
+    std::string LiftVertexShader(
+        const std::vector<std::unique_ptr<BasicBlock>>& cfg_blocks);
+
+    // Lifts decoded RDNA2 Pixel Shader CFG blocks (VINTRP/MIMG/VOP/EXP) into HLSL LiftedPixelEntry().
+    std::string LiftPixelShader(
+        const std::vector<std::unique_ptr<BasicBlock>>& cfg_blocks);
+
     // Wraps lifted RDNA2 HLSL body in a complete SM 6.6 Wave64 compute shader
     // with SGPR/VGPR register banks and bindless descriptor heaps for DXC -> SPIR-V.
     [[nodiscard]] static std::string WrapForSm66Compilation(const std::string& lifted_body);

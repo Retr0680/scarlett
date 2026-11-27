@@ -291,6 +291,77 @@ int main() {
     std::fprintf(stdout,
                  "[TEST] RDNA2 VS/PS Shader Lifting + Vulkan 1.3 SDL3 SwapChain Presentation Verified on RTX 3060.\n");
 
+    // Verify D3D12X Graphics Pipeline State + DrawInstanced -> FNV-1a VS+PS Cache (Miss -> Hit)
+    // Real RDNA2 Vertex Shader bytecode:
+    // v_mov_b32 v1, -0.5f | v_mov_b32 v2, 0.5f | v_mov_b32 v3, 0.0f | v_mov_b32 v4, 1.0f
+    // exp pos0 v1, v2, v3, v4 | exp param0 v2, v2, v3, v3 | s_endpgm
+    const uint32_t guest_vs_isa[] = {
+        0x7E0202F1u,              // v_mov_b32 v1, -0.5f
+        0x7E0402F0u,              // v_mov_b32 v2, 0.5f
+        0x7E060280u,              // v_mov_b32 v3, 0.0f
+        0x7E0802F2u,              // v_mov_b32 v4, 1.0f
+        0xF80000CFu, 0x04030201u, // exp pos0 v1, v2, v3, v4
+        0xF8000A0Fu, 0x03030202u, // exp param0 v2, v2, v3, v3 done
+        0xBF8C0000u               // s_endpgm
+    };
+    // Real RDNA2 Pixel Shader bytecode:
+    // v_interp_p1_f32 v4, attr0.x | v_interp_p2_f32 v5, attr0.y
+    // image_sample_lz v[0:3], v[4:5], s[8:15], s[16:19] | exp mrt0 v0, v1, v2, v3 done | s_endpgm
+    const uint32_t guest_ps_isa[] = {
+        0xC8100000u,              // v_interp_p1_f32 v4, attr0.x
+        0xC8154000u,              // v_interp_p2_f32 v5, attr0.y
+        0xF0881F00u, 0x00820004u, // image_sample_lz v[0:3], v[4:5], s[8:15], s[16:19]
+        0xF800080Fu, 0x03020100u, // exp mrt0 v0, v1, v2, v3 done
+        0xBF8C0000u               // s_endpgm
+    };
+    gx12_ctx.SetGraphicsShaderMicrocode(guest_vs_isa, guest_ps_isa);
+    gx12_ctx.SetGraphicsRoot32BitConstants(0, 1, &bound_slot1, 17);
+    gx12_ctx.SetGraphicsRoot32BitConstants(0, 1, &s19_val, 19);
+
+    bool gfx_cache_hit = true;
+    assert(gx12_ctx.DrawInstanced(6, 1, 0, 0, &gfx_cache_hit));
+    assert(!gfx_cache_hit); // First draw lifts & compiles VS+PS pipeline
+
+    // Switch texture slot to Slot #2 and draw again -> hits cached VS+PS VkPipeline
+    gx12_ctx.SetGraphicsRoot32BitConstants(0, 1, &bound_slot2, 17);
+    assert(gx12_ctx.DrawInstanced(6, 1, 0, 0, &gfx_cache_hit));
+    assert(gfx_cache_hit);  // Second draw reuses cached VS+PS VkPipeline
+    display.PumpHostWindowMessages();
+    std::fprintf(stdout,
+                 "[TEST] D3D12X DrawInstanced -> VS+PS Graphics Pipeline Cache (Miss -> Hit) Verified on RTX 3060.\n");
+
+    // Verify Guest V# Vertex Buffer (64-bit Guest GPU VA) + RDNA2 MUBUF/SMEM Vertex Shader Lifting
+    struct GuestVertex { float x, y, u, v; };
+    const GuestVertex quad_verts[6] = {
+        {-0.75f, -0.75f, 0.0f, 0.0f}, { 0.75f, -0.75f, 1.0f, 0.0f}, { 0.75f,  0.75f, 1.0f, 1.0f},
+        {-0.75f, -0.75f, 0.0f, 0.0f}, { 0.75f,  0.75f, 1.0f, 1.0f}, {-0.75f,  0.75f, 0.0f, 1.0f}
+    };
+    const uint32_t vbuf_slot = gx12_ctx.RegisterRdna2Buffer(0x020000030000ULL, quad_verts, sizeof(quad_verts));
+    assert(vbuf_slot == 3u);
+
+    // RDNA2 Vertex Shader fetching vertex attributes from V# (s[0:3], WORD3=s3=vbuf_slot) via buffer_load_format_xyzw:
+    // buffer_load_format_xyzw v[1:4], v0, s[0:3], 0 idxen:1 offset:0
+    // v_mov_b32 v5, 0.0f | v_mov_b32 v6, 1.0f
+    // exp pos0 v1, v2, v5, v6 | exp param0 v3, v4, v5, v5 done | s_endpgm
+    const uint32_t mubuf_vs_isa[] = {
+        0xE00C2000u, 0x00000100u, // buffer_load_format_xyzw v[1:4], v0, s[0:3], 0 idxen:1 offset:0
+        0x7E0A0280u,              // v_mov_b32 v5, 0.0f
+        0x7E0C02F2u,              // v_mov_b32 v6, 1.0f
+        0xF80000CFu, 0x06050201u, // exp pos0 v1, v2, v5, v6
+        0xF8000A0Fu, 0x05050403u, // exp param0 v3, v4, v5, v5 done
+        0xBF8C0000u               // s_endpgm
+    };
+    gx12_ctx.SetGraphicsShaderMicrocode(mubuf_vs_isa, guest_ps_isa);
+    gx12_ctx.SetGraphicsRoot32BitConstants(0, 1, &vbuf_slot, 3); // s3 = V# bindless slot #3
+    bool mubuf_cache_hit = true;
+    assert(gx12_ctx.DrawInstanced(6, 1, 0, 0, &mubuf_cache_hit));
+    assert(!mubuf_cache_hit);
+    assert(gx12_ctx.DrawInstanced(6, 1, 0, 0, &mubuf_cache_hit));
+    assert(mubuf_cache_hit);
+    display.PumpHostWindowMessages();
+    std::fprintf(stdout, "[TEST] Guest V# Vertex Buffer -> RDNA2 MUBUF VS Lifting -> RTX 3060 SwapChain Verified.
+
+");
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }

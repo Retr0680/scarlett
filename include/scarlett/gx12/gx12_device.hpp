@@ -84,6 +84,12 @@ public:
     // Allocates a slot in the global 1M SM 6.6 Bindless Resource Heap and returns the heap index
     uint32_t AllocateBindlessSrvSlot(D3D12_CPU_DESCRIPTOR_HANDLE* out_cpu_handle);
 
+    // Parses an RDNA2 V# Buffer Descriptor (guest GPU VA + stride/records) and binds a ByteAddressBuffer in ResourceDescriptorHeap
+    [[nodiscard]] uint32_t RegisterRdna2Buffer(
+        uint64_t guest_gpu_va,
+        const void* data,
+        size_t byte_size);
+
     // Parses an RDNA2 T# Image Descriptor, allocates a bindless SRV slot, and uploads guest texels to Vulkan 1.3 ResourceDescriptorHeap
     [[nodiscard]] uint32_t RegisterRdna2Texture(
         const Rdna2TextureDescriptor& t_desc,
@@ -104,6 +110,26 @@ public:
     void SetComputeShaderMicrocode(std::span<const uint32_t> rdna2_microcode) {
         bound_compute_microcode_.assign(rdna2_microcode.begin(), rdna2_microcode.end());
     }
+
+    void SetGraphicsRoot32BitConstants(
+        uint32_t root_parameter_index,
+        uint32_t num_32bit_values,
+        const void* src_data,
+        uint32_t dest_offset_in_32bit_values) noexcept;
+
+    void SetGraphicsShaderMicrocode(
+        std::span<const uint32_t> vs_microcode,
+        std::span<const uint32_t> ps_microcode) {
+        bound_vs_microcode_.assign(vs_microcode.begin(), vs_microcode.end());
+        bound_ps_microcode_.assign(ps_microcode.begin(), ps_microcode.end());
+    }
+
+    [[nodiscard]] bool DrawInstanced(
+        uint32_t vertex_count_per_instance,
+        uint32_t instance_count,
+        uint32_t start_vertex_location,
+        uint32_t start_instance_location,
+        bool* out_cache_hit = nullptr);
 
     [[nodiscard]] bool DispatchCompute(
         uint32_t thread_group_count_x,
@@ -131,6 +157,9 @@ private:
     std::unique_ptr<GpuPageMapping[]> page_table_;
     ScarlettDisplayEngine*           display_engine_ = nullptr;
     std::vector<uint32_t>            compute_sgpr_bank_ = std::vector<uint32_t>(128, 0u);
+    std::vector<uint32_t>            graphics_sgpr_bank_ = std::vector<uint32_t>(128, 0u);
+    std::vector<uint32_t>            bound_vs_microcode_;
+    std::vector<uint32_t>            bound_ps_microcode_;
     std::vector<uint32_t>            bound_compute_microcode_;
     VramBudgetManager vram_budget_; // Added line
     uint64_t frame_index_ = 0; // Added line

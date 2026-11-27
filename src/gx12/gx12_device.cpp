@@ -186,4 +186,59 @@ uint32_t Gx12Context::RegisterRdna2Texture(
     return slot;
 }
 
+
+void Gx12Context::SetGraphicsRoot32BitConstants(
+    uint32_t root_parameter_index,
+    uint32_t num_32bit_values,
+    const void* src_data,
+    uint32_t dest_offset_in_32bit_values) noexcept {
+    (void)root_parameter_index;
+    if (!src_data || num_32bit_values == 0) return;
+    const auto* words = static_cast<const uint32_t*>(src_data);
+    for (uint32_t i = 0; i < num_32bit_values; ++i) {
+        const size_t sgpr_idx = static_cast<size_t>(dest_offset_in_32bit_values) + i;
+        if (sgpr_idx < graphics_sgpr_bank_.size()) {
+            graphics_sgpr_bank_[sgpr_idx] = words[i];
+        }
+    }
+}
+
+bool Gx12Context::DrawInstanced(
+    uint32_t vertex_count_per_instance,
+    uint32_t instance_count,
+    uint32_t start_vertex_location,
+    uint32_t start_instance_location,
+    bool* out_cache_hit) {
+    if (!display_engine_ || bound_vs_microcode_.empty() || bound_ps_microcode_.empty()) {
+        return false;
+    }
+    return display_engine_->ExecuteGuestGraphicsDraw(
+        bound_vs_microcode_,
+        bound_ps_microcode_,
+        vertex_count_per_instance,
+        instance_count,
+        start_vertex_location,
+        start_instance_location,
+        graphics_sgpr_bank_,
+        out_cache_hit);
+}
+
+
+uint32_t Gx12Context::RegisterRdna2Buffer(
+    uint64_t guest_gpu_va,
+    const void* data,
+    size_t byte_size) {
+    const uint32_t slot = next_bindless_idx_.fetch_add(1, std::memory_order_relaxed);
+    const void* src_bytes = data ? data : reinterpret_cast<const void*>(guest_gpu_va);
+    if (display_engine_ && src_bytes && byte_size > 0) {
+        if (!display_engine_->RegisterBindlessBuffer(slot, src_bytes, byte_size)) {
+            return 0;
+        }
+    }
+    std::fprintf(stdout, "[GX12_V#] Bound Guest V# Vertex Buffer (GuestVA=0x%012llX, %zu bytes) -> Bindless Slot #%u.
+",
+                 static_cast<unsigned long long>(guest_gpu_va), byte_size, slot);
+    return slot;
+}
+
 } // namespace scarlett::gx12

@@ -20,10 +20,13 @@ Rdna2Instruction Xs2CfgParser::DecodeInstruction(
     std::memcpy(&word0, raw_rdna2_isa + pc, 4);
     inst.raw_bytes = word0;
 
-    // Check 64-bit encoding prefixes (VOP3: 0xD0, MIMG: 0xF0, DPP: 0xF4)
+    // Check 64-bit encoding prefixes (EXP: 0xF8/0xC4, VOP3: 0xD0, MIMG: 0xF0, DPP: 0xF4)
     const bool is_64 = ((word0 & 0xF0000000U) == 0xD0000000U) ||
                        ((word0 & 0xFC000000U) == 0xF0000000U) ||
-                       ((word0 & 0xFC000000U) == 0xF4000000U);
+                       ((word0 & 0xFC000000U) == 0xF4000000U) ||
+                       ((word0 & 0xFC000000U) == 0xF8000000U) ||
+                       ((word0 & 0xFC000000U) == 0xC4000000U) ||
+                       ((word0 & 0xFC000000U) == 0xE0000000U);
 
     if (is_64 && max_bytes >= 8) {
         inst.is_64bit = true;
@@ -65,6 +68,159 @@ Rdna2Instruction Xs2CfgParser::DecodeInstruction(
                 inst.mimg_vaddr, inst.mimg_vaddr + 2,
                 inst.mimg_srsrc, inst.mimg_srsrc + 7);
             inst.disassembly = buf;
+            return inst;
+        }
+    }
+
+    // A1. Parse 64-bit SMEM (Scalar Memory: [31:26] == 111101 -> 0xF4000000)
+    if ((word0 & 0xFC000000U) == 0xF4000000U && inst.is_64bit) {
+        const uint32_t word1   = static_cast<uint32_t>(inst.raw_bytes >> 32);
+        const uint32_t smem_op = (word0 >> 18) & 0xFFU;
+        if (smem_op == 0x08U || smem_op == 0x09U || smem_op == 0x0AU) {
+            inst.op_type    = Rdna2OpcodeType::SmemBufferLoad;
+            inst.buf_srsrc  = static_cast<uint8_t>((word0 & 0x3FU) * 2U);
+            inst.buf_dst    = static_cast<uint8_t>((word0 >> 6) & 0x7FU);
+            inst.buf_dwords = (smem_op == 0x08U) ? 1 : ((smem_op == 0x09U) ? 2 : 4);
+            inst.buf_offset = word1 & 0x1FFFFFU;
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "s_buffer_load_dword%s s[%u:%u], s[%u:%u], 0x%X",
+                          (inst.buf_dwords == 1) ? "" : ((inst.buf_dwords == 2) ? "x2" : "x4"),
+                          inst.buf_dst, inst.buf_dst + inst.buf_dwords - 1,
+                          inst.buf_srsrc, inst.buf_srsrc + 3, inst.buf_offset);
+            inst.disassembly = buf;
+            return inst;
+        }
+    }
+
+    // A1b. Parse 64-bit MUBUF (Untyped Buffer Load: [31:26] == 111000 -> 0xE0000000)
+    if ((word0 & 0xFC000000U) == 0xE0000000U && inst.is_64bit) {
+        const uint32_t word1    = static_cast<uint32_t>(inst.raw_bytes >> 32);
+        const uint32_t mubuf_op = (word0 >> 18) & 0x7FU;
+        if (mubuf_op == 0x03U || mubuf_op == 0x0FU) { // buffer_load_format_xyzw / buffer_load_dwordx4
+            inst.op_type    = Rdna2OpcodeType::MubufLoad;
+            inst.buf_offset = word0 & 0xFFFU;
+            inst.buf_idxen  = ((word0 >> 13) & 0x1U) != 0;
+            inst.buf_vaddr  = static_cast<uint8_t>(word1 & 0xFFU);
+            inst.buf_dst    = static_cast<uint8_t>((word1 >> 8) & 0xFFU);
+            inst.buf_srsrc  = static_cast<uint8_t>(((word1 >> 16) & 0x1FU) * 4U);
+            inst.buf_dwords = 4;
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "%s v[%u:%u], v%u, s[%u:%u], 0 idxen:%u offset:%u",
+                          (mubuf_op == 0x03U) ? "buffer_load_format_xyzw" : "buffer_load_dwordx4",
+                          inst.buf_dst, inst.buf_dst + 3, inst.buf_vaddr,
+                          inst.buf_srsrc, inst.buf_srsrc + 3,
+                          inst.buf_idxen ? 1u : 0u, inst.buf_offset);
+            inst.disassembly = buf;
+            return inst;
+        }
+    }
+
+    // A2. Parse 64-bit EXP (Shader Export: [31:26] == 111110 -> 0xF8000000 or 110001 -> 0xC4000000)
+    if (((word0 & 0xFC000000U) == 0xF8000000U || (word0 & 0xFC000000U) == 0xC4000000U) && inst.is_64bit) {
+        const uint32_t word1 = static_cast<uint32_t>(inst.raw_bytes >> 32);
+        inst.op_type     = Rdna2OpcodeType::Export;
+        inst.exp_en      = static_cast<uint8_t>(word0 & 0xFU);
+        inst.exp_target  = static_cast<uint8_t>((word0 >> 4) & 0x3FU);
+        inst.exp_done    = ((word0 >> 11) & 0x1U) != 0;
+        inst.exp_vsrc[0] = static_cast<uint8_t>((word1 >> 0) & 0xFFU);
+        inst.exp_vsrc[1] = static_cast<uint8_t>((word1 >> 8) & 0xFFU);
+        inst.exp_vsrc[2] = static_cast<uint8_t>((word1 >> 16) & 0xFFU);
+        inst.exp_vsrc[3] = static_cast<uint8_t>((word1 >> 24) & 0xFFU);
+
+        const char* tgt_name = "unknown";
+        char tgt_buf[24];
+        if (inst.exp_target == 0) tgt_name = "mrt0";
+        else if (inst.exp_target == 12) tgt_name = "pos0";
+        else if (inst.exp_target >= 32 && inst.exp_target < 64) {
+            std::snprintf(tgt_buf, sizeof(tgt_buf), "param%u", inst.exp_target - 32u);
+            tgt_name = tgt_buf;
+        }
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "exp %s v%u, v%u, v%u, v%u%s",
+                      tgt_name, inst.exp_vsrc[0], inst.exp_vsrc[1], inst.exp_vsrc[2], inst.exp_vsrc[3],
+                      inst.exp_done ? " done" : "");
+        inst.disassembly = buf;
+        return inst;
+    }
+
+    // A3. Parse 32-bit VINTRP (Pixel Attribute Interpolation: [31:26] == 110010 -> 0xC8000000)
+    if ((word0 & 0xFC000000U) == 0xC8000000U) {
+        inst.op_type     = Rdna2OpcodeType::Vinterp;
+        inst.vintrp_attr = static_cast<uint8_t>((word0 >> 8) & 0x3FU);
+        inst.vintrp_chan = static_cast<uint8_t>((word0 >> 14) & 0x3U);
+        inst.vintrp_op   = static_cast<uint8_t>((word0 >> 16) & 0x3U);
+        inst.alu_vdst    = static_cast<uint8_t>((word0 >> 18) & 0xFFU);
+        const char chans[4] = {'x', 'y', 'z', 'w'};
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "v_interp_p%u_f32 v%u, attr%u.%c",
+                      inst.vintrp_op + 1u, inst.alu_vdst, inst.vintrp_attr, chans[inst.vintrp_chan & 3u]);
+        inst.disassembly = buf;
+        return inst;
+    }
+
+    auto decode_src0 = [](uint32_t src0) -> std::string {
+        if (src0 >= 256u) {
+            char b[24];
+            std::snprintf(b, sizeof(b), "v[%u]", src0 - 256u);
+            return b;
+        }
+        switch (src0) {
+            case 128u: return "0.0f";
+            case 240u: return "0.5f";
+            case 241u: return "-0.5f";
+            case 242u: return "1.0f";
+            case 243u: return "-1.0f";
+            case 244u: return "2.0f";
+            case 245u: return "-2.0f";
+            case 246u: return "4.0f";
+            case 247u: return "-4.0f";
+            default: {
+                char b[24];
+                std::snprintf(b, sizeof(b), "asfloat(%uu)", src0);
+                return b;
+            }
+        }
+    };
+
+    // A4. Parse 32-bit VOP1 ([31:25] == 0111111 -> 0x7E000000)
+    if ((word0 & 0xFE000000U) == 0x7E000000U) {
+        const uint32_t src0 = word0 & 0x1FFU;
+        const uint32_t op   = (word0 >> 9) & 0xFFU;
+        const uint32_t vdst = (word0 >> 17) & 0xFFU;
+        if (op == 0x01U) { // v_mov_b32
+            inst.op_type  = Rdna2OpcodeType::VopAlu;
+            inst.alu_vdst = static_cast<uint8_t>(vdst);
+            inst.alu_expr = decode_src0(src0);
+            inst.disassembly = "v_mov_b32 v" + std::to_string(vdst) + ", " + inst.alu_expr;
+            return inst;
+        }
+    }
+
+    // A5. Parse 32-bit VOP2 ([31] == 0)
+    if ((word0 & 0x80000000U) == 0U) {
+        const uint32_t src0  = word0 & 0x1FFU;
+        const uint32_t vsrc1 = (word0 >> 9) & 0xFFU;
+        const uint32_t vdst  = (word0 >> 17) & 0xFFU;
+        const uint32_t op    = (word0 >> 25) & 0x3FU;
+        const std::string s0 = decode_src0(src0);
+        const std::string s1 = "v[" + std::to_string(vsrc1) + "]";
+        if (op == 0x03U) { // v_add_f32
+            inst.op_type  = Rdna2OpcodeType::VopAlu;
+            inst.alu_vdst = static_cast<uint8_t>(vdst);
+            inst.alu_expr = "(" + s0 + " + " + s1 + ")";
+            inst.disassembly = "v_add_f32 v" + std::to_string(vdst) + ", " + s0 + ", " + s1;
+            return inst;
+        } else if (op == 0x08U) { // v_mul_f32
+            inst.op_type  = Rdna2OpcodeType::VopAlu;
+            inst.alu_vdst = static_cast<uint8_t>(vdst);
+            inst.alu_expr = "(" + s0 + " * " + s1 + ")";
+            inst.disassembly = "v_mul_f32 v" + std::to_string(vdst) + ", " + s0 + ", " + s1;
+            return inst;
+        } else if (op == 0x2BU) { // v_fmac_f32
+            inst.op_type  = Rdna2OpcodeType::VopAlu;
+            inst.alu_vdst = static_cast<uint8_t>(vdst);
+            inst.alu_expr = "(v[" + std::to_string(vdst) + "] + (" + s0 + " * " + s1 + "))";
+            inst.disassembly = "v_fmac_f32 v" + std::to_string(vdst) + ", " + s0 + ", " + s1;
             return inst;
         }
     }
