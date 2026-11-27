@@ -93,7 +93,8 @@ add_library(scarlett_runtime STATIC
     src/shader_lifter/xs2_lifter.cpp
     src/shader_lifter/rdna2_ssa_compiler.cpp
     src/shader_lifter/rdna2_cfg_bvh_lifter.cpp
-    src/shader_lifter/xs2_cfg_parser.cpp   # <--- Registered parser unit
+    src/shader_lifter/xs2_cfg_parser.cpp
+    src/shader_lifter/xs2_divergence_emulator.cpp   # <--- Registered compiler emulation unit
 )
 
 target_include_directories(scarlett_runtime PUBLIC

@@ -5,6 +5,7 @@
 #include "scarlett/xgr/token_broker.hpp"
 #include "scarlett/xstorage/virtual_volume_router.hpp"
 #include "scarlett/shader_lifter/xs2_cfg_parser.hpp"
+#include "scarlett/shader_lifter/xs2_divergence_emulator.hpp" // <--- ADD THIS INCLUDE
 #include <cassert>
 #include <cstdio>
 #include <vector>
@@ -32,6 +33,12 @@ void TestShaderLifterCFG() {
     
     assert(!blocks.empty());
     std::fprintf(stdout, "[TEST] Shader CFG parser successfully built %zu Basic Blocks.\n", blocks.size());
+
+    // Run the divergence emulator pass over the CFG
+    std::fprintf(stdout, "\n=== RUNNING GFX10 DIVERGENCE MASK EMULATOR PASS ===\n");
+    scarlett::shader_lifter::Xs2DivergenceEmulator emulator;
+    std::string lifted_hlsl = emulator.EmulateDivergence(blocks);
+    std::fprintf(stdout, "%s\n", lifted_hlsl.c_str());
 }
 
 int main() {
