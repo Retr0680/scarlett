@@ -1,10 +1,12 @@
 #define VMA_IMPLEMENTATION
 #pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wconversion"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-function"
 #include <vk_mem_alloc.h>
 #pragma GCC diagnostic pop
 
-#include "gx12/vram_budget.hpp"
+#include "scarlett/gx12/vram_budget.hpp"
 
 namespace scarlett::gx12 {
 
@@ -28,6 +30,7 @@ void VramBudgetManager::UpdateBudget() {
 
 void VramBudgetManager::AllocateResource(uint64_t allocationId, size_t sizeBytes, vk::Format format) {
     VkMemoryRequirements memReq = {};
+    const size_t alignedSize = (sizeBytes + 255ULL) & ~255ULL;
     memReq.size = alignedSize;
     memReq.alignment = 256;
     memReq.memoryTypeBits = UINT32_MAX;
