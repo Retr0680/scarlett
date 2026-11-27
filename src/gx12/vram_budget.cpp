@@ -8,12 +8,17 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <limits>
 
 namespace scarlett::gx12 {
 
 VramBudgetManager::VramBudgetManager(
     vk::Instance instance, vk::PhysicalDevice physicalDevice, vk::Device device) {
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysicalDeviceMemoryProperties(static_cast<VkPhysicalDevice>(physicalDevice), &memProps);
+    validMemoryTypeBits_ = (memProps.memoryTypeCount >= 32)
+        ? 0xFFFFFFFFu
+        : ((1u << memProps.memoryTypeCount) - 1u);
+
     VmaAllocatorCreateInfo allocatorInfo{};
     allocatorInfo.instance         = static_cast<VkInstance>(instance);
     allocatorInfo.physicalDevice   = static_cast<VkPhysicalDevice>(physicalDevice);
@@ -82,13 +87,28 @@ bool VramBudgetManager::TryReserveBudget(uint64_t resourceId, size_t sizeBytes, 
         VkMemoryRequirements memReq{};
         memReq.size           = alignedSize;
         memReq.alignment      = 256;
-        memReq.memoryTypeBits = std::numeric_limits<uint32_t>::max();
+        memReq.memoryTypeBits = validMemoryTypeBits_;
 
         VmaAllocationCreateInfo allocInfo{};
-        allocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        allocInfo.usage         = VMA_MEMORY_USAGE_UNKNOWN;
+        allocInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
-        if (vmaAllocateMemory(vmaAllocator_, &memReq, &allocInfo, &vmaAlloc, nullptr) != VK_SUCCESS) {
-            return false;
+        while (vmaAllocateMemory(vmaAllocator_, &memReq, &allocInfo, &vmaAlloc, nullptr) != VK_SUCCESS) {
+            if (allocations_.empty()) {
+                return false;
+            }
+            auto oldestIt = std::min_element(
+                allocations_.begin(),
+                allocations_.end(),
+                [](const auto& a, const auto& b) {
+                    return a.second.lastUsedFrame < b.second.lastUsedFrame;
+                });
+            if (oldestIt == allocations_.end()) return false;
+            if (oldestIt->second.allocation != VK_NULL_HANDLE) {
+                vmaFreeMemory(vmaAllocator_, oldestIt->second.allocation);
+            }
+            currentUsage_ -= oldestIt->second.sizeBytes;
+            allocations_.erase(oldestIt);
         }
     }
 

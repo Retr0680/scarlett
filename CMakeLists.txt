@@ -60,6 +60,7 @@ endif()
 # Consolidated scarlett_runtime Static Library
 # -----------------------------------------------------------------------------
 find_package(Vulkan REQUIRED)
+find_package(SDL3 REQUIRED)
 add_library(scarlett_runtime STATIC
     src/loader/pe_mapper.cpp
     src/pal/linux/unified_memory_linux.cpp
@@ -93,6 +94,7 @@ add_library(scarlett_runtime STATIC
     src/gx12/rdna2_descriptor.cpp
     src/gx12/rdna2_detiler.cpp
     src/shader_lifter/xs2_lifter.cpp
+    src/shader_lifter/dxil_spirv_compiler.cpp  # <--- Added line
     src/shader_lifter/rdna2_ssa_compiler.cpp
     src/shader_lifter/rdna2_cfg_bvh_lifter.cpp
     src/shader_lifter/xs2_cfg_parser.cpp
@@ -104,7 +106,7 @@ target_include_directories(scarlett_runtime PUBLIC
     "${SHIM_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vma"  # <--- Added line
 )
-target_link_libraries(scarlett_runtime PUBLIC pthread dl Vulkan::Vulkan)
+target_link_libraries(scarlett_runtime PUBLIC pthread dl Vulkan::Vulkan SDL3::SDL3)
 
 # -----------------------------------------------------------------------------
 # Executables

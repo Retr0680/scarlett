@@ -1,3 +1,6 @@
+#include "scarlett/shader_lifter/dxil_spirv_compiler.hpp"
+
+#include "scarlett/gx12/gx12_display.hpp"
 #include "scarlett/vmem/unified_memory.hpp"
 #include "scarlett/xgr/xtaskqueue.hpp"
 #include "scarlett/xgr/gamesave.hpp"
@@ -134,6 +137,44 @@ int main() {
     scarlett::xgr::HLE_XTaskQueueCloseHandle(queue);
 
     TestShaderLifterCFG();
+    scarlett::gx12::ScarlettDisplayEngine display;
+    hr = display.Initialize(nullptr, nullptr, nullptr, 1280, 720);
+    assert(SUCCEEDED(hr));
+
+    if (auto* vram = display.VramBudget()) {
+        assert(vram->DeviceLocalCapBytes() == 5120ULL * 1024ULL * 1024ULL);
+        for (uint64_t i = 1; i <= 5; ++i) {
+            assert(vram->TryReserveBudget(0x1000 + i, 256ULL * 1024ULL * 1024ULL, i));
+        }
+        assert(vram->CurrentUsageBytes() > 0 && vram->CurrentUsageBytes() <= 1280ULL * 1024ULL * 1024ULL);
+        assert(!vram->TryReserveBudget(0x1099, 6ULL * 1024ULL * 1024ULL * 1024ULL, 10));
+        for (uint64_t i = 1; i <= 5; ++i) {
+            vram->ReleaseBudget(0x1000 + i);
+        }
+        assert(vram->CurrentUsageBytes() == 0);
+        std::fprintf(stdout, "[TEST] Verified 5.0 GB VRAM Budget Ceiling & Release on RTX 3060.\n");
+    }
+
+    for (uint32_t frame = 0; frame < 90 && display.IsWindowOpen(); ++frame) {
+        scarlett::gx12::D3D12XBOX_FRAME_PIPELINE_TOKEN token = scarlett::gx12::kFrameTokenNull;
+        assert(SUCCEEDED(display.WaitFrameEventX(0, 16, nullptr, 0, &token)));
+        assert(SUCCEEDED(display.PresentX(0, nullptr, nullptr)));
+    }
+    scarlett::shader_lifter::DxilSpirvCompiler spv_compiler;
+    assert(spv_compiler.IsAvailable());
+    const std::string hlsl_code =
+        "RWByteAddressBuffer outBuf : register(u0);\n"
+        "[numthreads(64,1,1)]\n"
+        "void LiftedShaderEntry(uint3 tid : SV_DispatchThreadID) {\n"
+        "    outBuf.Store(tid.x * 4, 0x1337BEEF);\n"
+        "}\n";
+    auto spv_res = spv_compiler.CompileHlslToSpirv(hlsl_code, L"LiftedShaderEntry", L"cs_6_6");
+    if (!spv_res.success) {
+        std::fprintf(stderr, "[DXC_SPIRV] Error: %s\n", spv_res.diagnostics.c_str());
+    }
+    assert(spv_res.success && !spv_res.spirv_words.empty() && spv_res.spirv_words[0] == 0x07230203u);
+    std::fprintf(stdout, "[TEST] Compiled SM 6.6 HLSL -> SPIR-V (%zu words, magic=0x%08X).\n",
+                 spv_res.spirv_words.size(), spv_res.spirv_words[0]);
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;

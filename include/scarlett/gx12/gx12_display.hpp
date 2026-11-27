@@ -1,6 +1,12 @@
 #pragma once
 #include "scarlett/gx12/gx12_device.hpp"
+#include "scarlett/gx12/vram_budget.hpp"
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#include <vulkan/vulkan.hpp>
 #include <atomic>
+#include <memory>
+#include <vector>
 
 namespace scarlett::gx12 {
 
@@ -9,32 +15,30 @@ constexpr D3D12XBOX_FRAME_PIPELINE_TOKEN kFrameTokenNull = 0ULL;
 
 enum D3D12XBOX_FRAME_INTERVAL_FLAGS : uint32_t {
     D3D12XBOX_FRAME_INTERVAL_FLAG_NONE            = 0,
-    D3D12XBOX_FRAME_INTERVAL_FLAG_VARIABLE_TIMING = 1 << 0 // VRR / FreeSync 40-120Hz
+    D3D12XBOX_FRAME_INTERVAL_FLAG_VARIABLE_TIMING = 1 << 0
 };
 
 enum D3D12XBOX_WAIT_FRAME_EVENT_FLAGS : uint32_t {
     D3D12XBOX_WAIT_FRAME_EVENT_FLAG_NONE = 0
 };
 
-// Clean-room ABI layout of D3D12XBOX_PRESENT_PLANE_PARAMETERS
 struct D3D12XBOX_PRESENT_PLANE_PARAMETERS {
-    D3D12XBOX_FRAME_PIPELINE_TOKEN Token;             // +0x00: Token obtained from WaitFrameEventX
-    uint32_t                       ResourceCount;     // +0x08: Usually 1 (or 2 for dynamic resolution)
-    uint32_t                       ReservedPad;       // +0x0C
-    ID3D12Resource* const*         ppResources;       // +0x10: Guest Backbuffer ID3D12Resource* array
-    const RECT*                    pSourceRect;       // +0x18: Optional dynamic resolution scaling rect
-    const RECT*                    pDestRect;         // +0x20: Optional output display rect
-    uint32_t                       ColorSpace;        // +0x28: DXGI_COLOR_SPACE_TYPE (RGB_FULL_G2084_NONE_P2020 for HDR10)
-    uint32_t                       Flags;             // +0x2C
+    D3D12XBOX_FRAME_PIPELINE_TOKEN Token;
+    uint32_t                       ResourceCount;
+    uint32_t                       ReservedPad;
+    ID3D12Resource* const*         ppResources;
+    const RECT*                    pSourceRect;
+    const RECT*                    pDestRect;
+    uint32_t                       ColorSpace;
+    uint32_t                       Flags;
 };
 static_assert(sizeof(D3D12XBOX_PRESENT_PLANE_PARAMETERS) == 0x30,
               "D3D12XBOX_PRESENT_PLANE_PARAMETERS ABI layout mismatch");
 
-// Clean-room ABI layout of D3D12XBOX_PRESENT_PARAMETERS
 struct D3D12XBOX_PRESENT_PARAMETERS {
-    uint32_t          Flags;                 // +0x00
-    uint32_t          ImmediateThresholdPercent; // +0x04
-    void*            pCustomPresentTarget;  // +0x08
+    uint32_t          Flags;
+    uint32_t          ImmediateThresholdPercent;
+    void*             pCustomPresentTarget;
 };
 static_assert(sizeof(D3D12XBOX_PRESENT_PARAMETERS) == 0x10,
               "D3D12XBOX_PRESENT_PARAMETERS ABI layout mismatch");
@@ -48,24 +52,21 @@ public:
         IDXGIFactory7* factory,
         ID3D12Device10* device,
         ID3D12CommandQueue* direct_queue,
-        uint32_t width  = 3840,
-        uint32_t height = 2160);
+        uint32_t width  = 1280,
+        uint32_t height = 720);
 
-    // Emulates ID3D12Device::SetFrameIntervalX
     HRESULT SetFrameIntervalX(
         ID3D12Resource* const* ppResources,
         uint32_t NumResources,
-        uint32_t FrameIntervalMicroSeconds, // e.g., 16667 us (60 FPS) or 8333 us (120 FPS)
+        uint32_t FrameIntervalMicroSeconds,
         uint32_t Flags);
 
-    // Emulates ID3D12Device::ScheduleFrameEventX
     HRESULT ScheduleFrameEventX(
         uint32_t Type,
         uint64_t MicrosecondsOffset,
         HANDLE hEventToSignal,
         uint32_t Flags);
 
-    // Emulates ID3D12Device::WaitFrameEventX (Blocks until VBlank/SwapChain Latency Object is ready)
     HRESULT WaitFrameEventX(
         uint32_t Type,
         uint32_t TimeoutInMs,
@@ -73,19 +74,43 @@ public:
         uint32_t Flags,
         D3D12XBOX_FRAME_PIPELINE_TOKEN* pFramePipelineToken);
 
-    // Emulates ID3D12CommandQueue::PresentX
     HRESULT PresentX(
         uint32_t PlaneCount,
         const D3D12XBOX_PRESENT_PLANE_PARAMETERS* pPlaneParameters,
         const D3D12XBOX_PRESENT_PARAMETERS* pPresentParameters);
 
-    // Pumps host Win32 window messages so the OS never marks the window "Not Responding"
     void PumpHostWindowMessages();
 
+    [[nodiscard]] bool IsWindowOpen() const noexcept { return !quit_requested_.load(std::memory_order_relaxed); }
+    [[nodiscard]] VramBudgetManager* VramBudget() noexcept { return vk_vram_budget_.get(); }
+
 private:
+    bool InitVulkanBackend(uint32_t width, uint32_t height);
+    void ShutdownVulkanBackend();
+
     static constexpr uint32_t kSwapChainBufferCount = 3;
 
-    HWND                                hwnd_                     = nullptr;
+    SDL_Window*                         sdl_window_               = nullptr;
+    bool                                sdl_initialized_          = false;
+    std::atomic<bool>                   quit_requested_{false};
+
+    VkInstance                          vk_instance_              = VK_NULL_HANDLE;
+    VkSurfaceKHR                        vk_surface_               = VK_NULL_HANDLE;
+    VkPhysicalDevice                    vk_physical_device_       = VK_NULL_HANDLE;
+    VkDevice                            vk_device_                = VK_NULL_HANDLE;
+    VkQueue                             vk_graphics_queue_        = VK_NULL_HANDLE;
+    uint32_t                            vk_graphics_family_       = 0;
+    VkSwapchainKHR                      vk_swapchain_             = VK_NULL_HANDLE;
+    VkFormat                            vk_swapchain_format_      = VK_FORMAT_B8G8R8A8_UNORM;
+    VkExtent2D                          vk_swapchain_extent_      {1280, 720};
+    std::vector<VkImage>                vk_swapchain_images_;
+    VkCommandPool                       vk_cmd_pool_              = VK_NULL_HANDLE;
+    std::vector<VkCommandBuffer>        vk_cmd_buffers_;
+    VkSemaphore                         vk_image_available_sem_   = VK_NULL_HANDLE;
+    VkSemaphore                         vk_render_finished_sem_   = VK_NULL_HANDLE;
+    VkFence                             vk_in_flight_fence_       = VK_NULL_HANDLE;
+    std::unique_ptr<VramBudgetManager>  vk_vram_budget_;
+
     ID3D12Device10*                     device_                   = nullptr;
     ID3D12CommandQueue*                 direct_queue_             = nullptr;
     ComPtr<IDXGISwapChain4>             swap_chain_;
@@ -95,9 +120,10 @@ private:
     ComPtr<ID3D12GraphicsCommandList6>  present_cmd_list_;
 
     std::atomic<uint64_t>               frame_counter_{1};
-    uint32_t                            target_interval_us_       = 16667; // Default 60 Hz
+    uint32_t                            target_interval_us_       = 16667;
     LARGE_INTEGER                       qpc_freq_{};
     LARGE_INTEGER                       last_frame_qpc_{};
 };
 
-}
+} // namespace scarlett::gx12
+

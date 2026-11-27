@@ -55,6 +55,7 @@ private:
     VmaAllocator vmaAllocator_ = VK_NULL_HANDLE;
     size_t deviceLocalCap_     = kDefaultDeviceLocalCapBytes;
     size_t currentUsage_       = 0;
+    uint32_t validMemoryTypeBits_ = 0xFFFFFFFFu;
     std::unordered_map<uint64_t, AllocationEntry> allocations_;
 };
 
