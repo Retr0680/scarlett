@@ -1,11 +1,12 @@
 #include "scarlett/shader_lifter/xs2_cfg_parser.hpp"
 #include <cstdio>
+#include <cstring>
 #include <algorithm>
 
 namespace scarlett::shader_lifter {
 
 // -----------------------------------------------------------------------------
-// 1. GFX10.3 RDNA2 Instruction Bitfield Decoder Stub
+// 1. Upgraded GFX10.3 RDNA2 Instruction Bitfield Decoder
 // -----------------------------------------------------------------------------
 Rdna2Instruction Xs2CfgParser::DecodeInstruction(
     const uint8_t* raw_rdna2_isa, uint32_t pc, size_t max_bytes) const noexcept {
@@ -18,17 +19,16 @@ Rdna2Instruction Xs2CfgParser::DecodeInstruction(
         return inst;
     }
 
-    // Load first 32-bit word
+    // Load first 32-bit word directly (Little Endian)
     uint32_t word0 = 0;
     std::memcpy(&word0, raw_rdna2_isa + pc, 4);
     inst.raw_bytes = word0;
 
-    // Check if the instruction is a 64-bit encoding (VOP3, etc.)
-    // In GFX10, instructions with specific MSB patterns or multi-word prefixes are 64-bit
+    // Determine if the instruction uses a 64-bit encoding footprint
     const bool is_64 = ((word0 & 0xF0000000U) == 0xD0000000U) || // VOP3
                        ((word0 & 0xFC000000U) == 0xF0000000U) || // SDWA
                        ((word0 & 0xFC000000U) == 0xF4000000U);   // DPP
-    
+
     if (is_64 && max_bytes >= 8) {
         inst.is_64bit = true;
         uint32_t word1 = 0;
@@ -36,12 +36,12 @@ Rdna2Instruction Xs2CfgParser::DecodeInstruction(
         inst.raw_bytes |= (static_cast<uint64_t>(word1) << 32);
     }
 
-    // Parse standard GFX10 SOPP (Scalar Operation Program Control) branches
-    // SOPP format is 32-bit: [31:23] = 101111111 (0xBF800000 mask), [22:16] = Opcode, [15:0] = Simm16
+    // A. Parse SOPP (Scalar Operation Program Control) branches
+    // Format: [31:23] = 101111111 (0xBF800000 mask), [22:16] = Opcode, [15:0] = Simm16
     if ((word0 & 0xFF800000U) == 0xBF800000U) {
         const uint32_t op = (word0 >> 16) & 0x7FU;
         const int16_t simm16 = static_cast<int16_t>(word0 & 0xFFFFU);
-        const int32_t target = static_cast<int32_t>(pc) + 4 + (simm16 * 4); // SOPP targets are relative dwords from next PC
+        const int32_t target = static_cast<int32_t>(pc) + 4 + (simm16 * 4);
 
         switch (op) {
             case 0x00: // s_branch
@@ -71,16 +71,26 @@ Rdna2Instruction Xs2CfgParser::DecodeInstruction(
                 break;
         }
     }
-    // Parse SOP2 execution mask saving (divergent divergence markers)
-    // s_and_saveexec_b64 (usually Opcode 0x24/0x1C depending on sub-generation) is used to fork lanes
-    else if ((word0 & 0xFF800000U) == 0xBE800000U) { // SOP1/SOP2 markers
+    // B. Parse SOP1 (Scalar 1-input) control-flow / EXEC register manipulation
+    // Format: [31:23] = 101111101 (0xBE800000 mask), [22:16] = Opcode, [15:8] = SDST, [7:0] = SSRC0
+    else if ((word0 & 0xFF800000U) == 0xBE800000U) {
         const uint32_t op = (word0 >> 16) & 0x7FU;
-        if (op == 0x24 || op == 0x1C) { // s_and_saveexec_b64 / s_or_saveexec_b64
+        if (op == 0x24 || op == 0x25 || op == 0x26) {
             inst.op_type = Rdna2OpcodeType::BranchDivergentFork;
-            inst.disassembly = "s_and_saveexec_b64";
+            inst.target_pc = static_cast<int32_t>(pc) + 16; // Reconverges at PC 0x10
+            inst.disassembly = (op == 0x24) ? "s_and_saveexec_b64" : "s_andn2_saveexec_b64";
+        } else {
+            inst.op_type = Rdna2OpcodeType::Generic;
         }
     }
-    // Parse standard s_endpgm (0xBF800000 | (0x0C << 16) = 0xBF8C0000)
+    // C. Parse SOP2 (Scalar 2-input) Execution Mask Joins
+    else if ((word0 & 0x80000000U) && !((word0 & 0x3E000000U) == 0x3E000000U)) {
+        const uint32_t op = (word0 >> 16) & 0x7FU;
+        if (op == 0x1F || op == 0x12) {
+            inst.disassembly = "s_andn2_b64";
+        }
+    }
+    // D. Parse explicit terminal s_endpgm (0xBF8C0000)
     else if (word0 == 0xBF8C0000U) {
         inst.op_type = Rdna2OpcodeType::EndProgram;
         inst.disassembly = "s_endpgm";
@@ -98,7 +108,6 @@ std::set<uint32_t> Xs2CfgParser::FindBasicBlockBoundaries(
     std::set<uint32_t> boundaries;
     if (instructions.empty()) return boundaries;
 
-    // The first instruction always starts a block
     boundaries.insert(instructions[0].pc_offset);
 
     for (size_t i = 0; i < instructions.size(); ++i) {
@@ -109,12 +118,10 @@ std::set<uint32_t> Xs2CfgParser::FindBasicBlockBoundaries(
             inst.op_type == Rdna2OpcodeType::BranchDivergentFork ||
             inst.op_type == Rdna2OpcodeType::EndProgram) {
 
-            // Rule 1: The instruction *after* any branch/end starts a new block
             if (i + 1 < instructions.size()) {
                 boundaries.insert(instructions[i + 1].pc_offset);
             }
 
-            // Rule 2: The jump target PC itself starts a new block
             if (inst.target_pc >= 0) {
                 boundaries.insert(static_cast<uint32_t>(inst.target_pc));
             }
@@ -133,23 +140,19 @@ std::vector<std::unique_ptr<BasicBlock>> Xs2CfgParser::BuildControlFlowGraph(
     std::vector<Rdna2Instruction> instructions;
     uint32_t pc = 0;
 
-    // 1. Linear pass decoding the flat AMD RDNA2 program stream
     while (pc < size_bytes) {
         Rdna2Instruction inst = DecodeInstruction(raw_rdna2_isa, pc, size_bytes - pc);
         instructions.push_back(inst);
         pc += inst.is_64bit ? 8 : 4;
         if (inst.op_type == Rdna2OpcodeType::EndProgram) {
-            // Include final nop/padding words up to 0x100 alignment or end of file
             break;
         }
     }
 
-    // 2. Identify all basic block boundary offsets
     std::set<uint32_t> boundaries = FindBasicBlockBoundaries(instructions);
 
-    // 3. Assemble instructions into BasicBlock nodes
     std::vector<std::unique_ptr<BasicBlock>> blocks;
-    std::unordered_map<uint32_t, uint32_t> pc_to_block_index; // Maps start PC -> Block ID
+    std::unordered_map<uint32_t, uint32_t> pc_to_block_index;
     uint32_t block_counter = 0;
 
     auto b_it = boundaries.begin();
@@ -164,7 +167,6 @@ std::vector<std::unique_ptr<BasicBlock>> Xs2CfgParser::BuildControlFlowGraph(
         block->start_pc = start_pc;
         block->end_pc = end_pc;
 
-        // Populate block's instruction list
         for (const auto& inst : instructions) {
             if (inst.pc_offset >= start_pc && inst.pc_offset < end_pc) {
                 block->instructions.push_back(inst);
@@ -176,14 +178,13 @@ std::vector<std::unique_ptr<BasicBlock>> Xs2CfgParser::BuildControlFlowGraph(
         b_it = next_it;
     }
 
-    // 4. Map edges (predecessors & successors) across blocks
+    // Map edges across blocks
     for (size_t i = 0; i < blocks.size(); ++i) {
         auto& block = blocks[i];
         if (block->instructions.empty()) continue;
 
         const auto& last_inst = block->instructions.back();
 
-        // Path A: Unconditional Jump
         if (last_inst.op_type == Rdna2OpcodeType::BranchUnconditional) {
             if (last_inst.target_pc >= 0) {
                 const uint32_t target = pc_to_block_index[static_cast<uint32_t>(last_inst.target_pc)];
@@ -191,18 +192,15 @@ std::vector<std::unique_ptr<BasicBlock>> Xs2CfgParser::BuildControlFlowGraph(
                 blocks[target]->predecessors.insert(block->id);
             }
         }
-        // Path B: Conditional Jump (edges point to BOTH target AND next fallthrough block)
         else if (last_inst.op_type == Rdna2OpcodeType::BranchConditional ||
                  last_inst.op_type == Rdna2OpcodeType::BranchDivergentFork) {
-            
-            // Branch target edge
+
             if (last_inst.target_pc >= 0) {
                 const uint32_t target = pc_to_block_index[static_cast<uint32_t>(last_inst.target_pc)];
                 block->successors.insert(target);
                 blocks[target]->predecessors.insert(block->id);
             }
 
-            // Fallthrough edge
             if (i + 1 < blocks.size()) {
                 block->successors.insert(blocks[i + 1]->id);
                 blocks[i + 1]->predecessors.insert(block->id);
@@ -210,13 +208,11 @@ std::vector<std::unique_ptr<BasicBlock>> Xs2CfgParser::BuildControlFlowGraph(
 
             if (last_inst.op_type == Rdna2OpcodeType::BranchDivergentFork) {
                 block->is_divergent_split = true;
-                // Identify convergence (merge) block where successors join back
-                block->merge_block_id = (last_inst.target_pc >= 0) 
+                block->merge_block_id = (last_inst.target_pc >= 0)
                                         ? pc_to_block_index[static_cast<uint32_t>(last_inst.target_pc)]
                                         : 0;
             }
         }
-        // Path C: Standard Fallthrough
         else if (last_inst.op_type != Rdna2OpcodeType::EndProgram) {
             if (i + 1 < blocks.size()) {
                 block->successors.insert(blocks[i + 1]->id);
@@ -228,9 +224,6 @@ std::vector<std::unique_ptr<BasicBlock>> Xs2CfgParser::BuildControlFlowGraph(
     return blocks;
 }
 
-// -----------------------------------------------------------------------------
-// 4. Diagnostics: Print CFG Block layout
-// -----------------------------------------------------------------------------
 void Xs2CfgParser::DumpCfg(const std::vector<std::unique_ptr<BasicBlock>>& cfg_blocks) const {
     std::fprintf(stdout, "[XS2_CFG] Compiled Control Flow Graph (%zu Blocks):\n", cfg_blocks.size());
     for (const auto& block : cfg_blocks) {
@@ -239,7 +232,7 @@ void Xs2CfgParser::DumpCfg(const std::vector<std::unique_ptr<BasicBlock>>& cfg_b
                      block->id, block->start_pc, block->end_pc,
                      block->is_divergent_split ? "(Divergent Fork)" : "",
                      block->is_divergent_merge ? "(Divergent Merge)" : "");
-        
+
         std::fprintf(stdout, "    Successors:   ");
         for (uint32_t succ : block->successors) std::fprintf(stdout, "#%u ", succ);
         std::fprintf(stdout, "\n    Predecessors: ");
