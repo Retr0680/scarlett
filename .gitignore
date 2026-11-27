@@ -6,3 +6,5 @@ _system_shared/
 build/CMakeCache.txt
 build/CMakeCache.txt
 .aider*
+build/CMakeFiles/CMakeConfigureLog.yaml
+build/CMakeCache.txt

@@ -1,3 +1,8 @@
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+
+#define VMA_IMPLEMENTATION
 #include "scarlett/gx12/vram_budget.hpp"
 
 namespace scarlett::gx12 {
@@ -53,3 +58,5 @@ void VramBudgetManager::FreeResource(uint64_t allocationId) {
 }
 
 } // namespace scarlett::gx12
+
+#pragma GCC diagnostic pop

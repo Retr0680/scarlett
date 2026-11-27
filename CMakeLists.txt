@@ -59,6 +59,7 @@ endif()
 # -----------------------------------------------------------------------------
 # Consolidated scarlett_runtime Static Library
 # -----------------------------------------------------------------------------
+find_package(Vulkan REQUIRED)
 add_library(scarlett_runtime STATIC
     src/loader/pe_mapper.cpp
     src/pal/linux/unified_memory_linux.cpp
