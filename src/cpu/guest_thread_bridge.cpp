@@ -186,6 +186,7 @@ struct GuestCmdListObject {
     GuestRootSignatureObject*  bound_compute_root_sig = nullptr;
     GuestDescriptorHeapObject* bound_srv_heap         = nullptr;
     GuestDescriptorHeapObject* bound_sampler_heap     = nullptr;
+    bool                       is_closed              = false;
     std::vector<RecordedCmd>   commands;
 };
 
@@ -487,6 +488,33 @@ extern "C" __attribute__((ms_abi)) void CmdList_CopyBufferRegion(
     });
 }
 
+extern "C" __attribute__((ms_abi)) int32_t CmdList_Close(void* self) {
+    auto* cl = static_cast<GuestCmdListObject*>(self);
+    if (tl_stats) ++tl_stats->com_close_cmdlist_calls;
+    if (!cl) return static_cast<int32_t>(0x80070057U);
+    cl->is_closed = true;
+    std::fprintf(stdout, "[COM_VTBL] ID3D12GraphicsCommandList::Close(CmdList=0x%012llX) -> Closed.\n", static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(cl))));
+    return 0;
+}
+
+extern "C" __attribute__((ms_abi)) int32_t CmdList_Reset(void* self, void* p_alloc, void* p_init_state) {
+    (void)p_alloc;
+    auto* cl = static_cast<GuestCmdListObject*>(self);
+    if (tl_stats) ++tl_stats->com_reset_cmdlist_calls;
+    if (!cl) return static_cast<int32_t>(0x80070057U);
+    cl->commands.clear();
+    cl->bound_root_sig = nullptr;
+    cl->bound_compute_root_sig = nullptr;
+    cl->bound_srv_heap = nullptr;
+    cl->bound_sampler_heap = nullptr;
+    cl->is_closed = false;
+    if (p_init_state) {
+        CmdList_SetPipelineState(cl, p_init_state);
+    }
+    std::fprintf(stdout, "[COM_VTBL] ID3D12GraphicsCommandList::Reset(CmdList=0x%012llX, InitPSO=0x%012llX) -> Ready.\n", static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(cl))), static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(p_init_state))));
+    return 0;
+}
+
 // ID3D12CommandQueue vtable methods (Slot 10 = ExecuteCommandLists, Slot 14 = Signal, Slot 15 = Wait)
 extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
     void* self, uint32_t num_cmd_lists, void* const* pp_cmd_lists) {
@@ -744,6 +772,8 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommandList(
     vtbl[0]  = reinterpret_cast<uint64_t>(&Com_QueryInterface);
     vtbl[1]  = reinterpret_cast<uint64_t>(&Com_AddRef);
     vtbl[2]  = reinterpret_cast<uint64_t>(&Com_Release);
+    vtbl[4]  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&CmdList_Reset));
+    vtbl[9]  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&CmdList_Close));
     vtbl[12] = reinterpret_cast<uint64_t>(&CmdList_DrawInstanced);
     vtbl[13] = reinterpret_cast<uint64_t>(&CmdList_DrawIndexedInstanced);
     vtbl[14] = reinterpret_cast<uint64_t>(&CmdList_Dispatch);

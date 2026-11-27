@@ -256,9 +256,16 @@ int main() {
         using FnExecLists = void (__attribute__((ms_abi)) *)(void*, uint32_t, void* const*);
         using FnSignal    = int32_t (__attribute__((ms_abi)) *)(void*, void*, uint64_t);
         using FnQueueWait = int32_t (__attribute__((ms_abi)) *)(void*, void*, uint64_t);
+        using FnCloseCmdList = int32_t (__attribute__((ms_abi)) *)(void*);
+        using FnResetCmdList = int32_t (__attribute__((ms_abi)) *)(void*, void*, void*);
+        assert(reinterpret_cast<FnCloseCmdList>(static_cast<uintptr_t>(reinterpret_cast<const uint64_t*>(cl_vtbl)[9]))(cmd_list) == 0);
         void* lists[1] = {cmd_list};
         reinterpret_cast<FnExecLists>(q_vtbl[10])(cmd_queue, 1U, lists);
         assert(std::memcmp(mapped_dst, mapped_src, 16) == 0);
+        assert(reinterpret_cast<FnResetCmdList>(static_cast<uintptr_t>(reinterpret_cast<const uint64_t*>(cl_vtbl)[4]))(cmd_list, nullptr, pso_obj) == 0);
+        assert(reinterpret_cast<FnCloseCmdList>(static_cast<uintptr_t>(reinterpret_cast<const uint64_t*>(cl_vtbl)[9]))(cmd_list) == 0);
+        assert(guest_thread.stats().com_close_cmdlist_calls == 2U);
+        assert(guest_thread.stats().com_reset_cmdlist_calls == 1U);
         assert(reinterpret_cast<FnSignal>(q_vtbl[14])(cmd_queue, fence_obj, 42ULL) == 0);
 
         const auto* f_vtbl = *reinterpret_cast<const uint64_t* const*>(fence_obj);

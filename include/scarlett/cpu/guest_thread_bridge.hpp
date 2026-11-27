@@ -49,6 +49,8 @@ struct HleBridgeStats {
     uint32_t com_set_compute_table_calls    = 0;
     uint32_t com_set_compute_consts_calls   = 0;
     uint32_t com_dispatch_calls             = 0;
+    uint32_t com_close_cmdlist_calls      = 0;
+    uint32_t com_reset_cmdlist_calls       = 0;
     uint32_t com_execute_cmdlists_calls     = 0;
     uint32_t last_bound_srv_slot            = 0;
     uint32_t last_sgpr_bound_slot           = 0;
