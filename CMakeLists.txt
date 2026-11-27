@@ -61,7 +61,7 @@ endif()
 # -----------------------------------------------------------------------------
 add_library(scarlett_runtime STATIC
     src/loader/pe_mapper.cpp
-    src/vmem/unified_memory_linux.cpp
+    src/pal/linux/unified_memory_linux.cpp
     src/xstorage/virtual_volume_router.cpp
     src/xstorage/xstorage_queue.cpp
     src/diag/thunk_tracer_v2.cpp
