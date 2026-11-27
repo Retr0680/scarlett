@@ -62,6 +62,7 @@ struct HleBridgeStats {
     uint32_t com_swapchain_present_calls   = 0;
     uint32_t com_factory_create_swapchain_calls = 0;
     uint32_t hle_create_dxgi_factory_calls       = 0;
+    uint32_t hle_create_d3d12_device_calls       = 0;
     uint32_t com_execute_cmdlists_calls     = 0;
     uint32_t last_bound_srv_slot            = 0;
     uint32_t last_sgpr_bound_slot           = 0;
@@ -78,7 +79,8 @@ void* CreateGuestSwapChain(scarlett::gx12::Gx12Context* gx12, uint32_t buffer_co
 void* CreateGuestDxgiFactory(scarlett::gx12::Gx12Context* gx12);
 extern "C" __attribute__((ms_abi)) int32_t Hle_CreateDXGIFactory1(const void* riid, void** pp_factory);
 extern "C" __attribute__((ms_abi)) int32_t Hle_CreateDXGIFactory2(uint32_t flags, const void* riid, void** pp_factory);
-
+extern "C" __attribute__((ms_abi)) int32_t Hle_D3D12CreateDevice(void* p_adapter, const void* p_create_params, const void* riid, void** pp_device);
+extern "C" __attribute__((ms_abi)) int32_t HleMsAbi_D3D12XboxCreateDevice(void* p_adapter, const void* p_create_params, const void* riid, void** pp_device);
 class GuestThreadContext {
 public:
     GuestThreadContext(uint64_t thread_arena_base, scarlett::gx12::Gx12Context* gx12_ctx);

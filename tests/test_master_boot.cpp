@@ -326,6 +326,21 @@ int main() {
         assert(reinterpret_cast<FnCreateFactory2>(reinterpret_cast<uintptr_t>(&scarlett::cpu::Hle_CreateDXGIFactory2))(0U, nullptr, &hle_f2) == 0);
         assert(hle_f2 != nullptr);
         assert(guest_thread.stats().hle_create_dxgi_factory_calls == 2U);
+        using FnD3D12CreateDevice = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, void**);
+        void* d3d12_dev = nullptr;
+        assert(reinterpret_cast<FnD3D12CreateDevice>(reinterpret_cast<uintptr_t>(&scarlett::cpu::Hle_D3D12CreateDevice))(nullptr, 0U, nullptr, &d3d12_dev) == 0);
+        assert(d3d12_dev != nullptr);
+        assert(guest_thread.stats().hle_create_d3d12_device_calls == 1U);
+        std::fprintf(stdout, "[TEST] D3D12CreateDevice ms_abi Thunk (Dev=0x%012llX, Calls=%u) Verified.\n\n",
+                     static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(d3d12_dev))),
+                     guest_thread.stats().hle_create_d3d12_device_calls);
+        using FnCreateDevice = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, void**);
+        assert(reinterpret_cast<FnCreateDevice>(reinterpret_cast<uintptr_t>(&scarlett::cpu::HleMsAbi_D3D12XboxCreateDevice))(nullptr, 0U, nullptr, &d3d12_dev) == 0);
+        assert(d3d12_dev != nullptr);
+        assert(guest_thread.stats().hle_create_d3d12_device_calls == 1U);
+        std::fprintf(stdout, "[TEST] D3D12CreateDevice ms_abi Thunk (Dev=0x%012llX, Calls=%u) Verified.\n\n",
+                     static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(d3d12_dev))),
+                     guest_thread.stats().hle_create_d3d12_device_calls);
         std::fprintf(stdout, "[TEST] CreateDXGIFactory1/2 ms_abi Thunks (Calls=%u) Verified.\n\n",
                      guest_thread.stats().hle_create_dxgi_factory_calls);
         assert(guest_thread.stats().com_swapchain_present_calls == 2U);

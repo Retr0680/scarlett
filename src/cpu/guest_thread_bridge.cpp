@@ -1132,16 +1132,27 @@ extern "C" __attribute__((ms_abi)) int32_t HleMsAbi_QueryPerformanceCounter(uint
     return 1;
 }
 
-extern "C" __attribute__((ms_abi)) int32_t HleMsAbi_D3D12XboxCreateDevice(
-    void* p_adapter,
-    const void* p_create_params,
-    const void* riid,
-    void** pp_device) {
+extern "C" __attribute__((ms_abi)) int32_t Hle_D3D12CreateDevice(void* p_adapter, const void* p_create_params, const void* riid, void** pp_device) {
+    if (tl_stats) ++tl_stats->hle_create_d3d12_device_calls;
+    if (!pp_device) return static_cast<int32_t>(0x80070057U);
+    if (!tl_gx12_ctx) return static_cast<int32_t>(0x80004005U);
+    const int32_t hr = HleMsAbi_D3D12XboxCreateDevice(p_adapter, p_create_params, riid, pp_device);
+    if (hr == 0 && *pp_device) {
+        std::fprintf(stdout, "[HLE_ABI] d3d12!D3D12CreateDevice -> Device=0x%012llX (Gx12=0x%012llX)\n",
+                     static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(*pp_device))),
+                     static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(tl_gx12_ctx))));
+    }
+    return hr;
+}
+
+extern "C" __attribute__((ms_abi)) int32_t HleMsAbi_D3D12XboxCreateDevice(void* p_adapter, const void* p_create_params, const void* riid, void** pp_device) {
     (void)p_adapter;
     (void)p_create_params;
     (void)riid;
     if (tl_stats) ++tl_stats->d3d12x_calls;
     if (!pp_device) return static_cast<int32_t>(0x80070057U);
+    scarlett::gx12::Gx12Context* gx12 = tl_gx12_ctx;
+    if (!gx12) return static_cast<int32_t>(0x80004005U);
 
     void* blk = AllocComArenaBlock(0x1000);
     if (!blk) return static_cast<int32_t>(0x8007000EU);
@@ -1166,7 +1177,7 @@ extern "C" __attribute__((ms_abi)) int32_t HleMsAbi_D3D12XboxCreateDevice(
     dev_obj->lp_vtbl   = vtbl;
     dev_obj->ref_count = 1U;
     dev_obj->magic     = 0x44334431U;
-    dev_obj->gx12      = tl_gx12_ctx;
+    dev_obj->gx12      = gx12;
 
     const uint64_t dev_token = reinterpret_cast<uint64_t>(dev_obj);
     *pp_device = dev_obj;
@@ -1176,7 +1187,6 @@ extern "C" __attribute__((ms_abi)) int32_t HleMsAbi_D3D12XboxCreateDevice(
                  static_cast<unsigned long long>(reinterpret_cast<uint64_t>(vtbl)));
     return 0;
 }
-
 } // namespace
 
 GuestThreadContext::GuestThreadContext(uint64_t thread_arena_base, scarlett::gx12::Gx12Context* gx12_ctx)
@@ -1191,8 +1201,11 @@ GuestThreadContext::~GuestThreadContext() {
 void GuestThreadContext::BindDefaultHleThunks(scarlett::loader::PeXvcLoader& loader) {
     loader.RegisterHleThunk("kernelx.dll", "VirtualAlloc", reinterpret_cast<uint64_t>(&HleMsAbi_VirtualAlloc));
     loader.RegisterHleThunk("kernelx.dll", "QueryPerformanceCounter", reinterpret_cast<uint64_t>(&HleMsAbi_QueryPerformanceCounter));
-    loader.RegisterHleThunk("d3d12_x.dll", "D3D12XboxCreateDevice", reinterpret_cast<uint64_t>(&HleMsAbi_D3D12XboxCreateDevice));
-    loader.RegisterHleThunk("d3d12.dll",   "D3D12CreateDevice", reinterpret_cast<uint64_t>(&HleMsAbi_D3D12XboxCreateDevice));
+    using FnDeviceCreate = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+    loader.RegisterHleThunk("d3d12_x.dll", "D3D12XboxCreateDevice", reinterpret_cast<uint64_t>(static_cast<FnDeviceCreate>(&HleMsAbi_D3D12XboxCreateDevice)));
+    loader.RegisterHleThunk("d3d12.dll",   "D3D12CreateDevice", reinterpret_cast<uint64_t>(static_cast<FnDeviceCreate>(&Hle_D3D12CreateDevice)));
+    loader.RegisterHleThunk("dxgi.dll",    "CreateDXGIFactory1",    reinterpret_cast<uint64_t>(&Hle_CreateDXGIFactory1));
+    loader.RegisterHleThunk("dxgi.dll",    "CreateDXGIFactory2",    reinterpret_cast<uint64_t>(&Hle_CreateDXGIFactory2));
 }
 
 bool GuestThreadContext::InitializeThreadEnvironment() {
