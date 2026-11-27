@@ -25,8 +25,8 @@ public:
     // Compiles lifted SM 6.6 HLSL into Vulkan 1.3 SPIR-V bytecode via libdxcompiler
     [[nodiscard]] SpirvCompileResult CompileHlslToSpirv(
         const std::string& hlsl_source,
-        const std::wstring& entry_point = L"LiftedShaderEntry",
-        const std::wstring& target_profile = L"cs_6_6") const;
+        const std::u16string& entry_point = u"LiftedShaderEntry",
+        const std::u16string& target_profile = u"cs_6_6") const;
 
 private:
     void* lib_handle_    = nullptr;

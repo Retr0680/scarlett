@@ -168,7 +168,7 @@ int main() {
         "void LiftedShaderEntry(uint3 tid : SV_DispatchThreadID) {\n"
         "    outBuf.Store(tid.x * 4, 0x1337BEEF);\n"
         "}\n";
-    auto spv_res = spv_compiler.CompileHlslToSpirv(hlsl_code, L"LiftedShaderEntry", L"cs_6_6");
+    auto spv_res = spv_compiler.CompileHlslToSpirv(hlsl_code, u"LiftedShaderEntry", u"cs_6_6");
     if (!spv_res.success) {
         std::fprintf(stderr, "[DXC_SPIRV] Error: %s\n", spv_res.diagnostics.c_str());
     }
