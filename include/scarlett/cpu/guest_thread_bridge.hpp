@@ -1,0 +1,70 @@
+#pragma once
+#include "scarlett/gx12/gx12_device.hpp"
+#include "scarlett/loader/pe_xvc_loader.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace scarlett::cpu {
+
+struct GuestTeb {
+    uint64_t exception_list;   // +0x00
+    uint64_t stack_base;       // +0x08
+    uint64_t stack_limit;      // +0x10
+    uint64_t sub_system_tib;   // +0x18
+    uint64_t fiber_data;       // +0x20
+    uint64_t arbitrary_user;   // +0x28
+    uint64_t self_teb;         // +0x30 (gs:[0x30])
+    uint64_t env_pointer;      // +0x38
+    uint64_t process_id;       // +0x40
+    uint64_t thread_id;        // +0x48
+    uint64_t rpc_handle;       // +0x50
+    uint64_t tls_array;        // +0x58
+    uint64_t peb_address;      // +0x60 (gs:[0x60])
+};
+
+struct HleBridgeStats {
+    uint32_t kernelx_calls              = 0;
+    uint32_t d3d12x_calls               = 0;
+    uint32_t com_create_queue_calls     = 0;
+    uint32_t com_create_pso_calls       = 0;
+    uint32_t com_create_resource_calls  = 0;
+    uint32_t com_create_descheap_calls  = 0;
+    uint32_t com_create_srv_calls       = 0;
+    uint32_t com_create_rootsig_calls   = 0;
+    uint32_t com_set_descheaps_calls    = 0;
+    uint32_t com_set_rootsig_calls      = 0;
+    uint32_t com_set_root_table_calls   = 0;
+    uint32_t com_execute_cmdlists_calls = 0;
+    uint32_t last_bound_srv_slot        = 0;
+    uint32_t last_sgpr_bound_slot       = 0;
+    uint64_t last_device_handle         = 0;
+};
+
+class GuestThreadContext {
+public:
+    GuestThreadContext(uint64_t thread_arena_base, scarlett::gx12::Gx12Context* gx12_ctx);
+    ~GuestThreadContext();
+
+    void BindDefaultHleThunks(scarlett::loader::PeXvcLoader& loader);
+
+    [[nodiscard]] bool InitializeThreadEnvironment();
+    [[nodiscard]] uint64_t ExecuteEntryPoint(uint64_t entry_point_va, uint64_t hinstance_va);
+
+    [[nodiscard]] const HleBridgeStats& stats() const noexcept { return stats_; }
+    [[nodiscard]] uint64_t teb_va() const noexcept { return teb_va_; }
+    [[nodiscard]] uint64_t stack_top_va() const noexcept { return stack_top_va_; }
+
+private:
+    uint64_t                     arena_base_   = 0;
+    uint64_t                     teb_va_       = 0;
+    uint64_t                     peb_va_       = 0;
+    uint64_t                     stack_base_va_= 0;
+    uint64_t                     stack_top_va_ = 0;
+    uint64_t                     saved_host_gs_= 0;
+    bool                         env_ready_    = false;
+    scarlett::gx12::Gx12Context* gx12_ctx_     = nullptr;
+    HleBridgeStats               stats_{};
+};
+
+} // namespace scarlett::cpu

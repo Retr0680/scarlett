@@ -89,6 +89,7 @@ add_library(scarlett_runtime STATIC
     src/xgr/token_broker.cpp
     src/gx12/gx12_device.cpp
     src/loader/pe_xvc_loader.cpp
+    src/cpu/guest_thread_bridge.cpp
     src/gx12/vram_budget.cpp  # <--- Added line
     src/gx12/gx12_display.cpp
     src/gx12/d3d12x_vtable.cpp
@@ -175,3 +176,4 @@ set_source_files_properties(src/shader_lifter/dxil_spirv_compiler.cpp PROPERTIES
     COMPILE_DEFINITIONS "SCARLETT_SKIP_WIN32_COMPAT"
     
 )
+
