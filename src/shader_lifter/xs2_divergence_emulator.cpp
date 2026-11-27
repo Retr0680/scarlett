@@ -26,70 +26,90 @@ std::string Xs2DivergenceEmulator::EmulateDivergence(
 
     for (size_t i = 0; i < cfg_blocks.size(); ++i) {
         const auto& block = cfg_blocks[i];
-        
-        // 1. Check if we have hit a merge (reconvergence) point for the top stack frame
+
         if (!divergence_stack_.empty() && block->id == divergence_stack_.back().merge_block_id) {
             indent_level_--;
             hlsl << GetIndent() << "} // Reconverge at Block #" << block->id << "\n\n";
             divergence_stack_.pop_back();
         }
 
-        hlsl << GetIndent() << "// Basic Block #" << block->id << " [PC: 0x" 
+        hlsl << GetIndent() << "// Basic Block #" << block->id << " [PC: 0x"
              << std::hex << block->start_pc << " - 0x" << block->end_pc << std::dec << "]\n";
 
         for (const auto& inst : block->instructions) {
-            // Emulate divergent fork: s_and_saveexec_b64 (usually saves mask to s[4:5], vcc)
             if (inst.op_type == Rdna2OpcodeType::BranchDivergentFork) {
-                // Determine target scalar register range index (e.g. s[4] at offset 4)
-                uint32_t saved_s_reg = 4; // Default fallback to s[4:5]
-                
-                // Track dynamic GFX10 opcode fields to extract source variables
-                uint32_t src_vcc = 106; // Standard VCC register alias in GFX10.3
-                
-                hlsl << GetIndent() << "uint2 " << MapRegisterToVariable(saved_s_reg, false) 
+                uint32_t saved_s_reg = 4;
+                uint32_t src_vcc = 106;
+
+                hlsl << GetIndent() << "uint2 " << MapRegisterToVariable(saved_s_reg, false)
                      << "_" << MapRegisterToVariable(saved_s_reg + 1, false) << " = EXEC;\n";
-                
+
                 hlsl << GetIndent() << "EXEC = EXEC & " << MapRegisterToVariable(src_vcc, false) << ";\n";
                 hlsl << GetIndent() << "if (any(EXEC != 0)) {\n";
-                
-                // Push onto emulated compiler divergence stack
+
                 DivergentStackFrame frame{};
                 frame.saved_exec_reg_idx = saved_s_reg;
                 frame.fork_block_id = block->id;
                 frame.merge_block_id = block->merge_block_id;
                 frame.is_else_path_active = false;
                 divergence_stack_.push_back(frame);
-                
+
                 indent_level_++;
             }
-            // Emulate divergent join/else: s_or_b64 / s_xor_b64 exec, exec, saved_s_reg
-            else if (!divergence_stack_.empty() && 
-                     inst.disassembly == "s_andn2_b64" && 
+            else if (!divergence_stack_.empty() &&
+                     inst.disassembly == "s_andn2_b64" &&
                      !divergence_stack_.back().is_else_path_active) {
-                
-                // Turn the path inside the divergence frame into an 'else' block
+
                 indent_level_--;
                 hlsl << GetIndent() << "} else {\n";
                 indent_level_++;
-                
+
                 uint32_t saved_s_reg = divergence_stack_.back().saved_exec_reg_idx;
-                hlsl << GetIndent() << "EXEC = " << MapRegisterToVariable(saved_s_reg, false) 
+                hlsl << GetIndent() << "EXEC = " << MapRegisterToVariable(saved_s_reg, false)
                      << "_" << MapRegisterToVariable(saved_s_reg + 1, false) << " & ~EXEC;\n";
-                
+
                 divergence_stack_.back().is_else_path_active = true;
             }
-            // Emit normal scalar/vector instruction stubs
+            // Emit SM 6.6 Bindless Texture Sample from T# (s[srsrc+9]) and S# (s[ssamp+3])
+            else if (inst.op_type == Rdna2OpcodeType::ImageSample) {
+                const uint32_t t_bindless_sgpr = inst.mimg_srsrc + 9; // WORD9 holds host ResourceDescriptorHeap index
+                const uint32_t s_bindless_sgpr = inst.mimg_ssamp + 3; // WORD3 high 16b holds SamplerDescriptorHeap index
+                hlsl << GetIndent() << "// " << inst.disassembly << "\n";
+                hlsl << GetIndent() << "Texture2D<float4> tex_" << inst.pc_offset
+                     << " = ResourceDescriptorHeap[s" << t_bindless_sgpr << "];\n";
+                hlsl << GetIndent() << "SamplerState samp_" << inst.pc_offset
+                     << " = SamplerDescriptorHeap[s" << s_bindless_sgpr << " >> 16];\n";
+                if (inst.mimg_lz) {
+                    hlsl << GetIndent() << "float4 v" << static_cast<uint32_t>(inst.mimg_vdst)
+                         << "_rgba = tex_" << inst.pc_offset << ".SampleLevel(samp_" << inst.pc_offset
+                         << ", float2(v" << static_cast<uint32_t>(inst.mimg_vaddr)
+                         << ", v" << static_cast<uint32_t>(inst.mimg_vaddr + 1) << "), 0.0f);\n";
+                } else {
+                    hlsl << GetIndent() << "float4 v" << static_cast<uint32_t>(inst.mimg_vdst)
+                         << "_rgba = tex_" << inst.pc_offset << ".Sample(samp_" << inst.pc_offset
+                         << ", float2(v" << static_cast<uint32_t>(inst.mimg_vaddr)
+                         << ", v" << static_cast<uint32_t>(inst.mimg_vaddr + 1) << "));\n";
+                }
+            }
+            else if (inst.op_type == Rdna2OpcodeType::ImageLoad) {
+                const uint32_t t_bindless_sgpr = inst.mimg_srsrc + 9;
+                hlsl << GetIndent() << "// " << inst.disassembly << "\n";
+                hlsl << GetIndent() << "Texture2D<float4> tex_" << inst.pc_offset
+                     << " = ResourceDescriptorHeap[s" << t_bindless_sgpr << "];\n";
+                hlsl << GetIndent() << "float4 v" << static_cast<uint32_t>(inst.mimg_vdst)
+                     << "_rgba = tex_" << inst.pc_offset << ".Load(int3(v"
+                     << static_cast<uint32_t>(inst.mimg_vaddr) << ", v"
+                     << static_cast<uint32_t>(inst.mimg_vaddr + 1) << ", 0));\n";
+            }
             else if (inst.op_type == Rdna2OpcodeType::Generic) {
                 hlsl << GetIndent() << "/* Emulated GFX10 ISA: 0x" << std::hex << inst.raw_bytes << std::dec << " */\n";
             }
-            // Terminate program
             else if (inst.op_type == Rdna2OpcodeType::EndProgram) {
                 hlsl << GetIndent() << "return;\n";
             }
         }
     }
 
-    // Clean up any remaining unclosed stack frames
     while (!divergence_stack_.empty()) {
         indent_level_--;
         hlsl << GetIndent() << "} // Forced Reconverge on Stack Exit\n";

@@ -5,6 +5,7 @@
 namespace scarlett::gx12 {
 
 static constexpr uint32_t kScarlettDescriptorMagic = 0x5343524CU; // 'SCRL'
+static constexpr uint16_t kScarlettSamplerMagic16  = 0x534DU;     // 'SM'
 
 static uint64_t HashRdna2HwWords(const void* data_32b) noexcept {
     const auto* bytes = static_cast<const uint8_t*>(data_32b);
@@ -265,6 +266,74 @@ uint32_t Rdna2DescriptorMaterializer::MaterializeRawConsoleDescriptorInPlace(
         decoded.swizzle_mode);
 
     return bindless_idx;
+}
+
+DecodedRdna2Sampler Rdna2DescriptorMaterializer::DecodeRawSampler(
+    const void* guest_sampler_16b) noexcept {
+
+    DecodedRdna2Sampler out{};
+    if (!guest_sampler_16b) return out;
+
+    const auto* samp = static_cast<const Rdna2SamplerDescriptor16*>(guest_sampler_16b);
+
+    out.clamp_x = static_cast<Rdna2ClampMode>((samp->word0_clamp_aniso >> 0) & 0x7U);
+    out.clamp_y = static_cast<Rdna2ClampMode>((samp->word0_clamp_aniso >> 3) & 0x7U);
+    out.clamp_z = static_cast<Rdna2ClampMode>((samp->word0_clamp_aniso >> 6) & 0x7U);
+
+    const uint32_t aniso_log2 = (samp->word0_clamp_aniso >> 9) & 0x7U;
+    out.max_anisotropy = 1U << (aniso_log2 > 4U ? 4U : aniso_log2);
+
+    const uint32_t min_lod_u4_8 = (samp->word1_lod_bounds >> 0) & 0xFFFU;
+    const uint32_t max_lod_u4_8 = (samp->word1_lod_bounds >> 12) & 0xFFFU;
+    out.min_lod = static_cast<float>(min_lod_u4_8) / 256.0f;
+    out.max_lod = static_cast<float>(max_lod_u4_8) / 256.0f;
+
+    int16_t bias_s6_8 = static_cast<int16_t>((samp->word2_LodBiasFilter & 0x3FFFU) << 2) >> 2;
+    out.mip_lod_bias = static_cast<float>(bias_s6_8) / 256.0f;
+
+    out.mag_filter = static_cast<Rdna2XyFilter>((samp->word2_LodBiasFilter >> 14) & 0x3U);
+    out.min_filter = static_cast<Rdna2XyFilter>((samp->word2_LodBiasFilter >> 16) & 0x3U);
+    out.mip_filter = static_cast<Rdna2ZFilter>((samp->word2_LodBiasFilter >> 20) & 0x3U);
+
+    if ((samp->word3_bindless_stamp & 0xFFFFU) == kScarlettSamplerMagic16) {
+        out.host_sampler_index = samp->word3_bindless_stamp >> 16;
+    }
+
+    return out;
+}
+
+uint32_t Rdna2DescriptorMaterializer::MaterializeRawSamplerInPlace(void* guest_sampler_16b) {
+    if (!guest_sampler_16b) return 0;
+
+    auto* raw_samp = static_cast<Rdna2SamplerDescriptor16*>(guest_sampler_16b);
+    if ((raw_samp->word3_bindless_stamp & 0xFFFFU) == kScarlettSamplerMagic16 &&
+        (raw_samp->word3_bindless_stamp >> 16) != 0) {
+        return raw_samp->word3_bindless_stamp >> 16;
+    }
+
+    const DecodedRdna2Sampler decoded = DecodeRawSampler(guest_sampler_16b);
+    const uint64_t hash = (static_cast<uint64_t>(raw_samp->word0_clamp_aniso) << 32) |
+                          static_cast<uint64_t>(raw_samp->word1_lod_bounds ^ raw_samp->word2_LodBiasFilter);
+
+    uint32_t sampler_idx = 0;
+    {
+        std::scoped_lock lock(cache_mtx_);
+        if (auto it = sampler_hash_cache_.find(hash); it != sampler_hash_cache_.end()) {
+            sampler_idx = it->second;
+        } else {
+            sampler_idx = static_cast<uint32_t>(sampler_hash_cache_.size() + 1);
+            sampler_hash_cache_.emplace(hash, sampler_idx);
+        }
+    }
+
+    raw_samp->word3_bindless_stamp = static_cast<uint32_t>(kScarlettSamplerMagic16) |
+                                     (sampler_idx << 16);
+
+    std::fprintf(stdout,
+        "[RDNA2_SAMP] Materialized S# Sampler -> SamplerHeapIdx=%u | Aniso=%ux | LOD=[%.1f..%.1f] | Bias=%.2f\n",
+        sampler_idx, decoded.max_anisotropy, decoded.min_lod, decoded.max_lod, decoded.mip_lod_bias);
+
+    return sampler_idx;
 }
 
 }
