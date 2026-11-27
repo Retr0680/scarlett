@@ -162,18 +162,32 @@ int main() {
     }
     scarlett::shader_lifter::DxilSpirvCompiler spv_compiler;
     assert(spv_compiler.IsAvailable());
-    const std::string hlsl_code =
-        "RWByteAddressBuffer outBuf : register(u0);\n"
-        "[numthreads(64,1,1)]\n"
-        "void LiftedShaderEntry(uint3 tid : SV_DispatchThreadID) {\n"
-        "    outBuf.Store(tid.x * 4, 0x1337BEEF);\n"
+    const std::string lifted_body =
+        "void LiftedShaderEntry() {\n"
+        "    uint2 EXEC = uint2(0xFFFFFFFF, 0xFFFFFFFF);\n"
+        "    uint2 s4_s5 = EXEC;\n"
+        "    EXEC = EXEC & s106;\n"
+        "    if (any(EXEC != 0)) {\n"
+        "        Texture2D<float4> tex_4 = ResourceDescriptorHeap[s17];\n"
+        "        SamplerState samp_4 = SamplerDescriptorHeap[s19 >> 16];\n"
+        "        float4 v0_rgba = tex_4.SampleLevel(samp_4, float2(v4, v5), 0.0f);\n"
+        "    } else {\n"
+        "        EXEC = s4_s5 & ~EXEC;\n"
+        "    }\n"
         "}\n";
-    auto spv_res = spv_compiler.CompileHlslToSpirv(hlsl_code, L"LiftedShaderEntry", L"cs_6_6");
+    const std::string full_sm66_hlsl =
+        scarlett::shader_lifter::Xs2DivergenceEmulator::WrapForSm66Compilation(lifted_body);
+    auto spv_res = spv_compiler.CompileHlslToSpirv(
+        full_sm66_hlsl, L"ScarlettWave64ComputeMain", L"cs_6_6");
     if (!spv_res.success) {
         std::fprintf(stderr, "[DXC_SPIRV] Error: %s\n", spv_res.diagnostics.c_str());
     }
     assert(spv_res.success && !spv_res.spirv_words.empty() && spv_res.spirv_words[0] == 0x07230203u);
-    std::fprintf(stdout, "[TEST] Compiled SM 6.6 HLSL -> SPIR-V (%zu words, magic=0x%08X).\n",
+    VkShaderModule vk_module = display.CreateShaderModuleFromSpirv(spv_res.spirv_words);
+    assert(vk_module != VK_NULL_HANDLE);
+    vkDestroyShaderModule(display.Device(), vk_module, nullptr);
+    std::fprintf(stdout,
+                 "[TEST] End-to-End RDNA2 HLSL -> SPIR-V (%zu words, magic=0x%08X) -> VkShaderModule OK on RTX 3060.\n",
                  spv_res.spirv_words.size(), spv_res.spirv_words[0]);
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");

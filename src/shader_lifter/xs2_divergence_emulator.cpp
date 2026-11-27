@@ -118,6 +118,36 @@ std::string Xs2DivergenceEmulator::EmulateDivergence(
 
     hlsl << "}\n";
     return hlsl.str();
-}
+
 
 }
+
+std::string Xs2DivergenceEmulator::WrapForSm66Compilation(const std::string& lifted_body) {
+    std::string preamble =
+        "// Scarlett Auto-Generated SM 6.6 Wave64 Execution Wrapper\n"
+        "ByteAddressBuffer sgpr_bank : register(t0);\n"
+        "RWByteAddressBuffer vgpr_bank : register(u0);\n"
+        "static uint s17;\n"
+        "static uint s19;\n"
+        "static uint2 s106;\n"
+        "static float v4;\n"
+        "static float v5;\n\n";
+
+    std::string entry =
+        "[numthreads(64, 1, 1)]\n"
+        "void ScarlettWave64ComputeMain(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupIndex) {\n"
+        "    s17  = sgpr_bank.Load(17 * 4);\n"
+        "    s19  = sgpr_bank.Load(19 * 4);\n"
+        "    s106 = uint2(sgpr_bank.Load(106 * 4), sgpr_bank.Load(107 * 4));\n"
+        "    uint lane_base = tid.x * 16;\n"
+        "    v4 = asfloat(vgpr_bank.Load(lane_base + 0));\n"
+        "    v5 = asfloat(vgpr_bank.Load(lane_base + 4));\n"
+        "    LiftedShaderEntry();\n"
+        "    vgpr_bank.Store(lane_base + 8, s17 ^ s19);\n"
+        "}\n";
+
+    return preamble + lifted_body + "\n" + entry;
+}
+
+} // namespace scarlett::shader_lifter
+

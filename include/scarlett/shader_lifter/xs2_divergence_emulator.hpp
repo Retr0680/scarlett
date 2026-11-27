@@ -25,16 +25,21 @@ public:
     std::string EmulateDivergence(
         const std::vector<std::unique_ptr<BasicBlock>>& cfg_blocks);
 
+    // Wraps lifted RDNA2 HLSL body in a complete SM 6.6 Wave64 compute shader
+    // with SGPR/VGPR register banks and bindless descriptor heaps for DXC -> SPIR-V.
+    [[nodiscard]] static std::string WrapForSm66Compilation(const std::string& lifted_body);
+
 private:
     std::vector<DivergentStackFrame> divergence_stack_;
     uint32_t indent_level_ = 2;
 
     std::string GetIndent() const noexcept {
         return std::string(indent_level_ * 4, ' ');
-    }
+}
 
-    // Helper to translate scalar/vector GFX10 register indices to variable strings
-    std::string MapRegisterToVariable(uint32_t reg_idx, bool is_vector) const;
+// Helper to translate scalar/vector GFX10 register indices to variable strings
+std::string MapRegisterToVariable(uint32_t reg_idx, bool is_vector) const;
 };
 
-}
+} // namespace scarlett::shader_lifter
+

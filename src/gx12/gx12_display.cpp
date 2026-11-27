@@ -422,5 +422,22 @@ void ScarlettDisplayEngine::PumpHostWindowMessages() {
     }
 }
 
-} // namespace scarlett::gx12
 
+VkShaderModule ScarlettDisplayEngine::CreateShaderModuleFromSpirv(
+    const std::vector<uint32_t>& spirv_words) const {
+    if (vk_device_ == VK_NULL_HANDLE || spirv_words.empty()) {
+        return VK_NULL_HANDLE;
+    }
+    VkShaderModuleCreateInfo create_info{};
+    create_info.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    create_info.codeSize = spirv_words.size() * sizeof(uint32_t);
+    create_info.pCode    = spirv_words.data();
+
+    VkShaderModule shader_module = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(vk_device_, &create_info, nullptr, &shader_module) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    return shader_module;
+}
+
+} // namespace scarlett::gx12
