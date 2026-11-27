@@ -5,3 +5,4 @@ _title_scratch/
 _system_shared/
 build/CMakeCache.txt
 build/CMakeCache.txt
+.aider*
