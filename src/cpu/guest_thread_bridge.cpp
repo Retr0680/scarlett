@@ -34,6 +34,14 @@ struct GuestGraphicsPsoDesc {
     GuestShaderBytecode gs;
 };
 
+struct GuestComputePsoDesc {
+    void*               p_root_signature;
+    GuestShaderBytecode cs;
+    uint32_t            node_mask;
+    GuestShaderBytecode cached_pso;
+    uint32_t            flags;
+};
+
 struct GuestResourceDesc {
     uint32_t dimension;
     uint64_t alignment;
@@ -93,8 +101,10 @@ struct GuestRootSignatureObject {
 
 struct GuestPsoObject {
     GuestComHeader header;
+    bool                  is_compute = false;
     std::vector<uint32_t> vs_isa;
     std::vector<uint32_t> ps_isa;
+    std::vector<uint32_t> cs_isa;
 };
 
 struct GuestResourceObject {
@@ -127,11 +137,15 @@ struct RecordedCmd {
     enum class Kind {
         SetPso,
         SetRootSig,
+        SetComputeRootSig,
         SetDescriptorHeaps,
         SetGraphicsRootTable,
+        SetComputeRootTable,
+        SetComputeRootConstants,
         SetIb,
         DrawInstanced,
-        DrawIndexedInstanced
+        DrawIndexedInstanced,
+        Dispatch
     } kind;
     GuestPsoObject* pso = nullptr;
     GuestRootSignatureObject* root_sig = nullptr;
@@ -141,13 +155,15 @@ struct RecordedCmd {
     uint64_t gpu_desc_handle = 0;
     uint32_t a = 0, b = 0, c = 0, e = 0;
     int32_t  d = 0;
+    std::vector<uint32_t> constants{};
 };
 
 struct GuestCmdListObject {
     GuestComHeader header;
-    GuestRootSignatureObject*  bound_root_sig     = nullptr;
-    GuestDescriptorHeapObject* bound_srv_heap     = nullptr;
-    GuestDescriptorHeapObject* bound_sampler_heap = nullptr;
+    GuestRootSignatureObject*  bound_root_sig         = nullptr;
+    GuestRootSignatureObject*  bound_compute_root_sig = nullptr;
+    GuestDescriptorHeapObject* bound_srv_heap         = nullptr;
+    GuestDescriptorHeapObject* bound_sampler_heap     = nullptr;
     std::vector<RecordedCmd>   commands;
 };
 
@@ -237,6 +253,17 @@ extern "C" __attribute__((ms_abi)) void CmdList_DrawIndexedInstanced(
     });
 }
 
+extern "C" __attribute__((ms_abi)) void CmdList_Dispatch(
+    void* self, uint32_t group_x, uint32_t group_y, uint32_t group_z) {
+    auto* cl = static_cast<GuestCmdListObject*>(self);
+    if (tl_stats) ++tl_stats->com_dispatch_calls;
+    if (!cl) return;
+    cl->commands.push_back(RecordedCmd{
+        .kind = RecordedCmd::Kind::Dispatch,
+        .a = group_x, .b = group_y, .c = group_z
+    });
+}
+
 extern "C" __attribute__((ms_abi)) void CmdList_SetPipelineState(void* self, void* p_pso) {
     auto* cl = static_cast<GuestCmdListObject*>(self);
     if (!cl) return;
@@ -272,6 +299,20 @@ extern "C" __attribute__((ms_abi)) void CmdList_SetDescriptorHeaps(
                  static_cast<unsigned long long>(reinterpret_cast<uint64_t>(srv_h)));
 }
 
+extern "C" __attribute__((ms_abi)) void CmdList_SetComputeRootSignature(void* self, void* p_root_sig) {
+    auto* cl = static_cast<GuestCmdListObject*>(self);
+    if (tl_stats) ++tl_stats->com_set_compute_rootsig_calls;
+    if (!cl) return;
+    auto* rs = static_cast<GuestRootSignatureObject*>(p_root_sig);
+    cl->bound_compute_root_sig = rs;
+    cl->commands.push_back(RecordedCmd{
+        .kind = RecordedCmd::Kind::SetComputeRootSig,
+        .root_sig = rs
+    });
+    std::fprintf(stdout, "[COM_VTBL] ID3D12GraphicsCommandList::SetComputeRootSignature(RootSig=0x%012llX)\n",
+                 static_cast<unsigned long long>(reinterpret_cast<uint64_t>(rs)));
+}
+
 extern "C" __attribute__((ms_abi)) void CmdList_SetGraphicsRootSignature(void* self, void* p_root_sig) {
     auto* cl = static_cast<GuestCmdListObject*>(self);
     if (tl_stats) ++tl_stats->com_set_rootsig_calls;
@@ -286,6 +327,18 @@ extern "C" __attribute__((ms_abi)) void CmdList_SetGraphicsRootSignature(void* s
                  static_cast<unsigned long long>(reinterpret_cast<uint64_t>(rs)));
 }
 
+extern "C" __attribute__((ms_abi)) void CmdList_SetComputeRootDescriptorTable(
+    void* self, uint32_t root_parameter_index, uint64_t base_descriptor_ptr) {
+    auto* cl = static_cast<GuestCmdListObject*>(self);
+    if (tl_stats) ++tl_stats->com_set_compute_table_calls;
+    if (!cl || base_descriptor_ptr == 0ULL) return;
+    cl->commands.push_back(RecordedCmd{
+        .kind = RecordedCmd::Kind::SetComputeRootTable,
+        .gpu_desc_handle = base_descriptor_ptr,
+        .a = root_parameter_index
+    });
+}
+
 extern "C" __attribute__((ms_abi)) void CmdList_SetGraphicsRootDescriptorTable(
     void* self, uint32_t root_parameter_index, uint64_t base_descriptor_ptr) {
     auto* cl = static_cast<GuestCmdListObject*>(self);
@@ -296,6 +349,20 @@ extern "C" __attribute__((ms_abi)) void CmdList_SetGraphicsRootDescriptorTable(
         .gpu_desc_handle = base_descriptor_ptr,
         .a = root_parameter_index
     });
+}
+
+extern "C" __attribute__((ms_abi)) void CmdList_SetComputeRoot32BitConstants(
+    void* self, uint32_t root_parameter_index, uint32_t num_values, const void* p_src_data, uint32_t dest_offset) {
+    auto* cl = static_cast<GuestCmdListObject*>(self);
+    if (tl_stats) ++tl_stats->com_set_compute_consts_calls;
+    if (!cl || !p_src_data || num_values == 0U) return;
+    const auto* words = static_cast<const uint32_t*>(p_src_data);
+    RecordedCmd cmd{};
+    cmd.kind = RecordedCmd::Kind::SetComputeRootConstants;
+    cmd.a    = root_parameter_index;
+    cmd.b    = dest_offset;
+    cmd.constants.assign(words, words + num_values);
+    cl->commands.push_back(std::move(cmd));
 }
 
 extern "C" __attribute__((ms_abi)) void CmdList_IASetIndexBuffer(void* self, const GuestIndexBufferView* p_view) {
@@ -319,7 +386,11 @@ extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
         if (!cl) continue;
         for (const auto& cmd : cl->commands) {
             if (cmd.kind == RecordedCmd::Kind::SetPso && cmd.pso) {
-                q->gx12->SetGraphicsShaderMicrocode(cmd.pso->vs_isa, cmd.pso->ps_isa);
+                if (cmd.pso->is_compute) {
+                    q->gx12->SetComputeShaderMicrocode(cmd.pso->cs_isa);
+                } else {
+                    q->gx12->SetGraphicsShaderMicrocode(cmd.pso->vs_isa, cmd.pso->ps_isa);
+                }
             } else if (cmd.kind == RecordedCmd::Kind::SetGraphicsRootTable && cmd.gpu_desc_handle != 0ULL) {
                 const auto* entry = reinterpret_cast<const GuestDescriptorEntry*>(cmd.gpu_desc_handle);
                 const uint32_t slot = (entry->magic == 0x53525631U) ? entry->bindless_slot : 0U;
@@ -330,6 +401,24 @@ extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
                              static_cast<unsigned long long>(cmd.gpu_desc_handle),
                              cmd.a,
                              slot);
+            } else if (cmd.kind == RecordedCmd::Kind::SetComputeRootTable && cmd.gpu_desc_handle != 0ULL) {
+                const auto* entry = reinterpret_cast<const GuestDescriptorEntry*>(cmd.gpu_desc_handle);
+                const uint32_t slot = (entry->magic == 0x53525631U) ? entry->bindless_slot : 0U;
+                q->gx12->SetComputeRoot32BitConstants(cmd.a, 1U, &slot, 0U);
+                if (tl_stats) tl_stats->last_compute_sgpr_slot = slot;
+                std::fprintf(stdout, "[COM_VTBL] ID3D12GraphicsCommandList::SetComputeRootDescriptorTable(RootParam=%u, Desc=0x%012llX) -> CS_SGPR[%u]=#%u\n",
+                             cmd.a,
+                             static_cast<unsigned long long>(cmd.gpu_desc_handle),
+                             cmd.a,
+                             slot);
+            } else if (cmd.kind == RecordedCmd::Kind::SetComputeRootConstants && !cmd.constants.empty()) {
+                q->gx12->SetComputeRoot32BitConstants(
+                    cmd.a,
+                    static_cast<uint32_t>(cmd.constants.size()),
+                    cmd.constants.data(),
+                    cmd.b);
+                std::fprintf(stdout, "[COM_VTBL] ID3D12GraphicsCommandList::SetComputeRoot32BitConstants(RootParam=%u, Words=%zu, Offset=%u)\n",
+                             cmd.a, cmd.constants.size(), cmd.b);
             } else if (cmd.kind == RecordedCmd::Kind::SetIb) {
                 q->gx12->IASetIndexBuffer(
                     cmd.ib.buffer_location,
@@ -340,6 +429,11 @@ extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
                 (void)q->gx12->DrawInstanced(cmd.a, cmd.b, cmd.c, cmd.e);
             } else if (cmd.kind == RecordedCmd::Kind::DrawIndexedInstanced) {
                 (void)q->gx12->DrawIndexedInstanced(cmd.a, cmd.b, cmd.c, cmd.d, cmd.e);
+            } else if (cmd.kind == RecordedCmd::Kind::Dispatch) {
+                std::vector<uint32_t> vgpr_inout(64, 0u);
+                (void)q->gx12->DispatchCompute(cmd.a, cmd.b, cmd.c, vgpr_inout);
+                std::fprintf(stdout, "[COM_VTBL] ID3D12GraphicsCommandList::Dispatch(%u, %u, %u) -> Executed on RTX 3060.\n",
+                             cmd.a, cmd.b, cmd.c);
             }
         }
         cl->commands.clear();
@@ -397,6 +491,7 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateGraphicsPipelineState(
     pso->header.ref_count = 1U;
     pso->header.magic     = 0x44335031U;
     pso->header.gx12      = dev->gx12;
+    pso->is_compute       = false;
 
     if (p_desc->vs.p_shader_bytecode && p_desc->vs.bytecode_length >= 4) {
         const size_t dwords = p_desc->vs.bytecode_length / 4;
@@ -414,6 +509,43 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateGraphicsPipelineState(
     *pp_pipeline_state = pso;
     std::fprintf(stdout, "[COM_VTBL] ID3D12Device::CreateGraphicsPipelineState(VS=%zuB, PS=%zuB) -> PsoHandle=0x%012llX\n",
                  p_desc->vs.bytecode_length, p_desc->ps.bytecode_length,
+                 static_cast<unsigned long long>(reinterpret_cast<uint64_t>(pso)));
+    return 0;
+}
+
+extern "C" __attribute__((ms_abi)) int32_t Dev_CreateComputePipelineState(
+    void* self, const GuestComputePsoDesc* p_desc, const void* riid, void** pp_pipeline_state) {
+    (void)riid;
+    auto* dev = static_cast<GuestComHeader*>(self);
+    if (tl_stats) ++tl_stats->com_create_compute_pso_calls;
+    if (!dev || !p_desc || !pp_pipeline_state) return static_cast<int32_t>(0x80070057U);
+
+    void* blk = AllocComArenaBlock(0x1000);
+    if (!blk) return static_cast<int32_t>(0x8007000EU);
+    auto* pso = new (blk) GuestPsoObject{};
+    auto* vtbl = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(blk) + 0x200);
+    for (int i = 0; i < 16; ++i) vtbl[i] = reinterpret_cast<uint64_t>(&Com_NotImplemented);
+    vtbl[0] = reinterpret_cast<uint64_t>(&Com_QueryInterface);
+    vtbl[1] = reinterpret_cast<uint64_t>(&Com_AddRef);
+    vtbl[2] = reinterpret_cast<uint64_t>(&Com_Release);
+
+    pso->header.lp_vtbl   = vtbl;
+    pso->header.ref_count = 1U;
+    pso->header.magic     = 0x44334331U;
+    pso->header.gx12      = dev->gx12;
+    pso->is_compute       = true;
+
+    if (p_desc->cs.p_shader_bytecode && p_desc->cs.bytecode_length >= 4) {
+        const size_t dwords = p_desc->cs.bytecode_length / 4;
+        const auto* src = static_cast<const uint32_t*>(p_desc->cs.p_shader_bytecode);
+        pso->cs_isa.assign(src, src + dwords);
+    }
+    if (dev->gx12 && !pso->cs_isa.empty()) {
+        dev->gx12->SetComputeShaderMicrocode(pso->cs_isa);
+    }
+    *pp_pipeline_state = pso;
+    std::fprintf(stdout, "[COM_VTBL] ID3D12Device::CreateComputePipelineState(CS=%zuB) -> ComputePsoHandle=0x%012llX\n",
+                 p_desc->cs.bytecode_length,
                  static_cast<unsigned long long>(reinterpret_cast<uint64_t>(pso)));
     return 0;
 }
@@ -437,10 +569,14 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommandList(
     vtbl[2]  = reinterpret_cast<uint64_t>(&Com_Release);
     vtbl[12] = reinterpret_cast<uint64_t>(&CmdList_DrawInstanced);
     vtbl[13] = reinterpret_cast<uint64_t>(&CmdList_DrawIndexedInstanced);
+    vtbl[14] = reinterpret_cast<uint64_t>(&CmdList_Dispatch);
     vtbl[25] = reinterpret_cast<uint64_t>(&CmdList_SetPipelineState);
     vtbl[28] = reinterpret_cast<uint64_t>(&CmdList_SetDescriptorHeaps);
+    vtbl[29] = reinterpret_cast<uint64_t>(&CmdList_SetComputeRootSignature);
     vtbl[30] = reinterpret_cast<uint64_t>(&CmdList_SetGraphicsRootSignature);
+    vtbl[31] = reinterpret_cast<uint64_t>(&CmdList_SetComputeRootDescriptorTable);
     vtbl[32] = reinterpret_cast<uint64_t>(&CmdList_SetGraphicsRootDescriptorTable);
+    vtbl[35] = reinterpret_cast<uint64_t>(&CmdList_SetComputeRoot32BitConstants);
     vtbl[43] = reinterpret_cast<uint64_t>(&CmdList_IASetIndexBuffer);
 
     cl->header.lp_vtbl   = vtbl;
@@ -691,6 +827,7 @@ extern "C" __attribute__((ms_abi)) int32_t HleMsAbi_D3D12XboxCreateDevice(
     vtbl[2]  = reinterpret_cast<uint64_t>(&Com_Release);
     vtbl[8]  = reinterpret_cast<uint64_t>(&Dev_CreateCommandQueue);
     vtbl[10] = reinterpret_cast<uint64_t>(&Dev_CreateGraphicsPipelineState);
+    vtbl[11] = reinterpret_cast<uint64_t>(&Dev_CreateComputePipelineState);
     vtbl[12] = reinterpret_cast<uint64_t>(&Dev_CreateCommandList);
     vtbl[14] = reinterpret_cast<uint64_t>(&Dev_CreateDescriptorHeap);
     vtbl[15] = reinterpret_cast<uint64_t>(&Dev_GetDescriptorHandleIncrementSize);

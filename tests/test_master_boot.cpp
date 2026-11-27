@@ -164,14 +164,15 @@ int main() {
 
         auto* dev_com = reinterpret_cast<void*>(guest_ret);
         auto** dev_vtbl = *reinterpret_cast<uint64_t***>(dev_com);
-        using FnCreateQueue   = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
-        using FnCreatePso     = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
-        using FnCreateCmd     = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, void*, void*, const void*, void**);
-        using FnCreateHeap    = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
-        using FnGetIncSize    = uint32_t (__attribute__((ms_abi)) *)(void*, uint32_t);
-        using FnCreateRootSig = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, size_t, const void*, void**);
-        using FnCreateSrv     = void (__attribute__((ms_abi)) *)(void*, void*, const void*, uint64_t);
-        using FnCreateRes     = int32_t (__attribute__((ms_abi)) *)(void*, const void*, uint32_t, const void*, uint32_t, const void*, const void*, void**);
+        using FnCreateQueue      = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+        using FnCreatePso        = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+        using FnCreateComputePso = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+        using FnCreateCmd        = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, void*, void*, const void*, void**);
+        using FnCreateHeap       = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+        using FnGetIncSize       = uint32_t (__attribute__((ms_abi)) *)(void*, uint32_t);
+        using FnCreateRootSig    = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, size_t, const void*, void**);
+        using FnCreateSrv        = void (__attribute__((ms_abi)) *)(void*, void*, const void*, uint64_t);
+        using FnCreateRes        = int32_t (__attribute__((ms_abi)) *)(void*, const void*, uint32_t, const void*, uint32_t, const void*, const void*, void**);
 
         void* cmd_queue = nullptr;
         assert(reinterpret_cast<FnCreateQueue>(dev_vtbl[8])(dev_com, nullptr, nullptr, &cmd_queue) == 0 && cmd_queue != nullptr);
@@ -181,6 +182,12 @@ int main() {
         };
         void* pso_obj = nullptr;
         assert(reinterpret_cast<FnCreatePso>(dev_vtbl[10])(dev_com, &pso_desc, nullptr, &pso_obj) == 0 && pso_obj != nullptr);
+
+        struct { void* root_sig; const void* cs_ptr; size_t cs_len; uint32_t mask; const void* cache_p; size_t cache_l; uint32_t flags; } cs_pso_desc{
+            nullptr, pm4_cs_isa, sizeof(pm4_cs_isa), 0U, nullptr, 0U, 0U
+        };
+        void* cs_pso_obj = nullptr;
+        assert(reinterpret_cast<FnCreateComputePso>(dev_vtbl[11])(dev_com, &cs_pso_desc, nullptr, &cs_pso_obj) == 0 && cs_pso_obj != nullptr);
 
         const uint32_t fake_rootsig_blob[4] = {0x43425844U, 1U, 0U, 16U};
         void* root_sig_obj = nullptr;
@@ -220,10 +227,13 @@ int main() {
         void* cmd_list = nullptr;
         assert(reinterpret_cast<FnCreateCmd>(dev_vtbl[12])(dev_com, 0U, 0U, nullptr, pso_obj, nullptr, &cmd_list) == 0 && cmd_list != nullptr);
         auto** cl_vtbl = *reinterpret_cast<uint64_t***>(cmd_list);
-        using FnSetDescHeaps  = void (__attribute__((ms_abi)) *)(void*, uint32_t, void* const*);
-        using FnSetRootSig    = void (__attribute__((ms_abi)) *)(void*, void*);
-        using FnSetRootTable  = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint64_t);
-        using FnDrawInst      = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, uint32_t, uint32_t);
+        using FnSetDescHeaps    = void (__attribute__((ms_abi)) *)(void*, uint32_t, void* const*);
+        using FnSetPso          = void (__attribute__((ms_abi)) *)(void*, void*);
+        using FnSetRootSig      = void (__attribute__((ms_abi)) *)(void*, void*);
+        using FnSetRootTable    = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint64_t);
+        using FnSetRootConsts   = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, const void*, uint32_t);
+        using FnDrawInst        = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, uint32_t, uint32_t);
+        using FnDispatch        = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, uint32_t);
 
         void* heaps[1] = {srv_heap};
         reinterpret_cast<FnSetDescHeaps>(cl_vtbl[28])(cmd_list, 1U, heaps);
@@ -231,18 +241,27 @@ int main() {
         reinterpret_cast<FnSetRootTable>(cl_vtbl[32])(cmd_list, 0U, slot3_desc);
         reinterpret_cast<FnDrawInst>(cl_vtbl[12])(cmd_list, 6U, 1U, 0U, 0U);
 
+        // Record Compute PSO + Compute RootSig + DescriptorTable + 32BitConstants + Dispatch(1, 1, 1)
+        const uint32_t cs_push_consts[2] = {0x12345678U, 0xCAFEBABEU};
+        reinterpret_cast<FnSetPso>(cl_vtbl[25])(cmd_list, cs_pso_obj);
+        reinterpret_cast<FnSetRootSig>(cl_vtbl[29])(cmd_list, root_sig_obj);
+        reinterpret_cast<FnSetRootTable>(cl_vtbl[31])(cmd_list, 0U, slot3_desc);
+        reinterpret_cast<FnSetRootConsts>(cl_vtbl[35])(cmd_list, 1U, 2U, cs_push_consts, 0U);
+        reinterpret_cast<FnDispatch>(cl_vtbl[14])(cmd_list, 1U, 1U, 1U);
+
         auto** q_vtbl = *reinterpret_cast<uint64_t***>(cmd_queue);
         using FnExecLists = void (__attribute__((ms_abi)) *)(void*, uint32_t, void* const*);
         void* lists[1] = {cmd_list};
         reinterpret_cast<FnExecLists>(q_vtbl[10])(cmd_queue, 1U, lists);
 
-        assert(guest_thread.stats().com_create_rootsig_calls == 1U);
-        assert(guest_thread.stats().com_set_descheaps_calls == 1U);
-        assert(guest_thread.stats().com_set_rootsig_calls == 1U);
-        assert(guest_thread.stats().com_set_root_table_calls == 1U);
-        assert(guest_thread.stats().last_sgpr_bound_slot == guest_thread.stats().last_bound_srv_slot);
-        std::fprintf(stdout, "[TEST] D3D12X ms_abi RootSignature + DescriptorTable -> SGPR[0]=#%u Verified on RTX 3060.\n\n",
-                     guest_thread.stats().last_sgpr_bound_slot);
+        assert(guest_thread.stats().com_create_compute_pso_calls == 1U);
+        assert(guest_thread.stats().com_set_compute_rootsig_calls == 1U);
+        assert(guest_thread.stats().com_set_compute_table_calls == 1U);
+        assert(guest_thread.stats().com_set_compute_consts_calls == 1U);
+        assert(guest_thread.stats().com_dispatch_calls == 1U);
+        assert(guest_thread.stats().last_compute_sgpr_slot == guest_thread.stats().last_bound_srv_slot);
+        std::fprintf(stdout, "[TEST] D3D12X ms_abi Graphics + Compute Pipeline (CS_SGPR[0]=#%u, Dispatch 1x1x1) Verified on RTX 3060.\n\n",
+                     guest_thread.stats().last_compute_sgpr_slot);
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");

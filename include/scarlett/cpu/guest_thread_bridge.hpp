@@ -24,21 +24,27 @@ struct GuestTeb {
 };
 
 struct HleBridgeStats {
-    uint32_t kernelx_calls              = 0;
-    uint32_t d3d12x_calls               = 0;
-    uint32_t com_create_queue_calls     = 0;
-    uint32_t com_create_pso_calls       = 0;
-    uint32_t com_create_resource_calls  = 0;
-    uint32_t com_create_descheap_calls  = 0;
-    uint32_t com_create_srv_calls       = 0;
-    uint32_t com_create_rootsig_calls   = 0;
-    uint32_t com_set_descheaps_calls    = 0;
-    uint32_t com_set_rootsig_calls      = 0;
-    uint32_t com_set_root_table_calls   = 0;
-    uint32_t com_execute_cmdlists_calls = 0;
-    uint32_t last_bound_srv_slot        = 0;
-    uint32_t last_sgpr_bound_slot       = 0;
-    uint64_t last_device_handle         = 0;
+    uint32_t kernelx_calls                  = 0;
+    uint32_t d3d12x_calls                   = 0;
+    uint32_t com_create_queue_calls         = 0;
+    uint32_t com_create_pso_calls           = 0;
+    uint32_t com_create_compute_pso_calls   = 0;
+    uint32_t com_create_resource_calls      = 0;
+    uint32_t com_create_descheap_calls      = 0;
+    uint32_t com_create_srv_calls           = 0;
+    uint32_t com_create_rootsig_calls       = 0;
+    uint32_t com_set_descheaps_calls        = 0;
+    uint32_t com_set_rootsig_calls          = 0;
+    uint32_t com_set_compute_rootsig_calls  = 0;
+    uint32_t com_set_root_table_calls       = 0;
+    uint32_t com_set_compute_table_calls    = 0;
+    uint32_t com_set_compute_consts_calls   = 0;
+    uint32_t com_dispatch_calls             = 0;
+    uint32_t com_execute_cmdlists_calls     = 0;
+    uint32_t last_bound_srv_slot            = 0;
+    uint32_t last_sgpr_bound_slot           = 0;
+    uint32_t last_compute_sgpr_slot         = 0;
+    uint64_t last_device_handle             = 0;
 };
 
 class GuestThreadContext {
