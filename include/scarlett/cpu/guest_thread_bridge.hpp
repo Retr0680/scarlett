@@ -39,6 +39,9 @@ struct HleBridgeStats {
     uint32_t com_fence_signal_calls         = 0;
     uint32_t com_fence_get_val_calls        = 0;
     uint32_t com_fence_set_event_calls      = 0;
+    uint32_t com_copy_resource_calls        = 0;
+    uint32_t com_copy_buffer_region_calls   = 0;
+    uint32_t com_resource_barrier_calls     = 0;
     uint32_t com_set_descheaps_calls        = 0;
     uint32_t com_set_rootsig_calls          = 0;
     uint32_t com_set_compute_rootsig_calls  = 0;
@@ -50,6 +53,9 @@ struct HleBridgeStats {
     uint32_t last_bound_srv_slot            = 0;
     uint32_t last_sgpr_bound_slot           = 0;
     uint32_t last_compute_sgpr_slot         = 0;
+    uint32_t last_barrier_type              = 0;
+    uint64_t last_barrier_resource_va       = 0;
+    uint64_t last_copied_bytes              = 0;
     uint64_t last_fence_value               = 0;
     uint64_t last_device_handle             = 0;
 };

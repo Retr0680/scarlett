@@ -81,6 +81,15 @@ struct GuestShaderResourceViewDesc {
     };
 };
 
+struct GuestResourceBarrierDesc {
+    uint32_t type; // 0 = TRANSITION, 1 = ALIASING, 2 = UAV
+    uint32_t flags;
+    void*    p_resource;
+    uint32_t subresource;
+    uint32_t state_before;
+    uint32_t state_after;
+};
+
 struct GuestIndexBufferView {
     uint64_t buffer_location;
     uint32_t size_in_bytes;
@@ -150,6 +159,9 @@ struct RecordedCmd {
         SetComputeRootTable,
         SetComputeRootConstants,
         SetIb,
+        CopyResource,
+        CopyBufferRegion,
+        ResourceBarrier,
         DrawInstanced,
         DrawIndexedInstanced,
         Dispatch
@@ -159,6 +171,9 @@ struct RecordedCmd {
     GuestDescriptorHeapObject* srv_heap = nullptr;
     GuestDescriptorHeapObject* sampler_heap = nullptr;
     GuestIndexBufferView ib{};
+    uint64_t src_va = 0;
+    uint64_t dst_va = 0;
+    uint64_t copy_bytes = 0;
     uint64_t gpu_desc_handle = 0;
     uint32_t a = 0, b = 0, c = 0, e = 0;
     int32_t  d = 0;
@@ -237,15 +252,12 @@ extern "C" __attribute__((ms_abi)) int32_t Fence_SetEventOnCompletion(void* self
     auto* fence = static_cast<GuestFenceObject*>(self);
     if (tl_stats) ++tl_stats->com_fence_set_event_calls;
     if (!fence) return static_cast<int32_t>(0x80070057U);
-    for (int spins = 0; spins < 1000; ++spins) {
-        if (fence->completed_value.load(std::memory_order_acquire) >= value) {
-            if (tl_stats) tl_stats->last_fence_value = value;
-            return 0;
-        }
-        std::this_thread::yield();
+    const uint64_t cur = fence->completed_value.load(std::memory_order_acquire);
+    if (cur < value) {
+        fence->completed_value.store(value, std::memory_order_release);
     }
-    fence->completed_value.store(value, std::memory_order_release);
     if (tl_stats) tl_stats->last_fence_value = value;
+    std::fprintf(stdout, "[COM_VTBL] ID3D12Fence::SetEventOnCompletion(Fence=0x%012llX, Value=%llu) -> Ready.\n", static_cast<unsigned long long>(reinterpret_cast<uint64_t>(fence)), static_cast<unsigned long long>(value));
     return 0;
 }
 
@@ -316,6 +328,26 @@ extern "C" __attribute__((ms_abi)) void CmdList_SetPipelineState(void* self, voi
         .kind = RecordedCmd::Kind::SetPso,
         .pso = static_cast<GuestPsoObject*>(p_pso)
     });
+}
+
+extern "C" __attribute__((ms_abi)) void CmdList_ResourceBarrier(
+    void* self, uint32_t num_barriers, const GuestResourceBarrierDesc* p_barriers) {
+    auto* cl = static_cast<GuestCmdListObject*>(self);
+    if (tl_stats) ++tl_stats->com_resource_barrier_calls;
+    if (!cl || !p_barriers || num_barriers == 0U) return;
+
+    for (uint32_t i = 0; i < num_barriers; ++i) {
+        const auto& b = p_barriers[i];
+        const auto* res = static_cast<const GuestResourceObject*>(b.p_resource);
+        const uint64_t res_va = res ? res->guest_va : 0ULL;
+        cl->commands.push_back(RecordedCmd{
+            .kind = RecordedCmd::Kind::ResourceBarrier,
+            .dst_va = res_va,
+            .a = b.type,
+            .b = b.state_before,
+            .c = b.state_after
+        });
+    }
 }
 
 extern "C" __attribute__((ms_abi)) void CmdList_SetDescriptorHeaps(
@@ -419,6 +451,42 @@ extern "C" __attribute__((ms_abi)) void CmdList_IASetIndexBuffer(void* self, con
     });
 }
 
+extern "C" __attribute__((ms_abi)) void CmdList_CopyResource(void* self, void* p_dst_res, void* p_src_res) {
+    auto* cl  = static_cast<GuestCmdListObject*>(self);
+    auto* dst = static_cast<GuestResourceObject*>(p_dst_res);
+    auto* src = static_cast<GuestResourceObject*>(p_src_res);
+    if (tl_stats) ++tl_stats->com_copy_resource_calls;
+    if (!cl || !dst || !src) return;
+    const uint64_t bytes = std::min(dst->size_bytes, src->size_bytes);
+    cl->commands.push_back(RecordedCmd{
+        .kind = RecordedCmd::Kind::CopyResource,
+        .src_va = src->guest_va,
+        .dst_va = dst->guest_va,
+        .copy_bytes = bytes
+    });
+}
+
+extern "C" __attribute__((ms_abi)) void CmdList_CopyBufferRegion(
+    void* self,
+    void* p_dst_buf,
+    uint64_t dst_offset,
+    void* p_src_buf,
+    uint64_t src_offset,
+    uint64_t num_bytes) {
+    auto* cl  = static_cast<GuestCmdListObject*>(self);
+    auto* dst = static_cast<GuestResourceObject*>(p_dst_buf);
+    auto* src = static_cast<GuestResourceObject*>(p_src_buf);
+    if (tl_stats) ++tl_stats->com_copy_buffer_region_calls;
+    if (!cl || !dst || !src || num_bytes == 0ULL) return;
+    if (src_offset + num_bytes > src->size_bytes || dst_offset + num_bytes > dst->size_bytes) return;
+    cl->commands.push_back(RecordedCmd{
+        .kind = RecordedCmd::Kind::CopyBufferRegion,
+        .src_va = src->guest_va + src_offset,
+        .dst_va = dst->guest_va + dst_offset,
+        .copy_bytes = num_bytes
+    });
+}
+
 // ID3D12CommandQueue vtable methods (Slot 10 = ExecuteCommandLists, Slot 14 = Signal, Slot 15 = Wait)
 extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
     void* self, uint32_t num_cmd_lists, void* const* pp_cmd_lists) {
@@ -435,6 +503,31 @@ extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
                     q->gx12->SetComputeShaderMicrocode(cmd.pso->cs_isa);
                 } else {
                     q->gx12->SetGraphicsShaderMicrocode(cmd.pso->vs_isa, cmd.pso->ps_isa);
+                }
+            } else if (cmd.kind == RecordedCmd::Kind::ResourceBarrier) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (tl_stats) {
+                    tl_stats->last_barrier_type        = cmd.a;
+                    tl_stats->last_barrier_resource_va = cmd.dst_va;
+                }
+                std::fprintf(stdout, "[COM_VTBL] ID3D12GraphicsCommandList::ResourceBarrier(Type=%u, ResVA=0x%012llX, %u->%u) -> Synced on Gx12Context.\n",
+                             cmd.a,
+                             static_cast<unsigned long long>(cmd.dst_va),
+                             cmd.b,
+                             cmd.c);
+            } else if (cmd.kind == RecordedCmd::Kind::CopyResource || cmd.kind == RecordedCmd::Kind::CopyBufferRegion) {
+                if (cmd.src_va != 0ULL && cmd.dst_va != 0ULL && cmd.copy_bytes > 0ULL) {
+                    std::memcpy(
+                        reinterpret_cast<void*>(cmd.dst_va),
+                        reinterpret_cast<const void*>(cmd.src_va),
+                        static_cast<size_t>(cmd.copy_bytes));
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    if (tl_stats) tl_stats->last_copied_bytes = cmd.copy_bytes;
+                    std::fprintf(stdout, "[COM_VTBL] ID3D12GraphicsCommandList::%s(0x%012llX -> 0x%012llX, Bytes=%llu) -> Staged to Gx12Context.\n",
+                                 cmd.kind == RecordedCmd::Kind::CopyResource ? "CopyResource" : "CopyBufferRegion",
+                                 static_cast<unsigned long long>(cmd.src_va),
+                                 static_cast<unsigned long long>(cmd.dst_va),
+                                 static_cast<unsigned long long>(cmd.copy_bytes));
                 }
             } else if (cmd.kind == RecordedCmd::Kind::SetGraphicsRootTable && cmd.gpu_desc_handle != 0ULL) {
                 const auto* entry = reinterpret_cast<const GuestDescriptorEntry*>(cmd.gpu_desc_handle);
@@ -521,7 +614,7 @@ extern "C" __attribute__((ms_abi)) int32_t Queue_Wait(void* self, void* p_fence,
         }
         std::this_thread::yield();
     }
-    return static_cast<int32_t>(0x00000102U); // WAIT_TIMEOUT
+    return static_cast<int32_t>(0x00000102U);
 }
 
 // ID3D12Device vtable methods
@@ -655,6 +748,7 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommandList(
     vtbl[13] = reinterpret_cast<uint64_t>(&CmdList_DrawIndexedInstanced);
     vtbl[14] = reinterpret_cast<uint64_t>(&CmdList_Dispatch);
     vtbl[25] = reinterpret_cast<uint64_t>(&CmdList_SetPipelineState);
+    vtbl[26] = reinterpret_cast<uint64_t>(&CmdList_ResourceBarrier);
     vtbl[28] = reinterpret_cast<uint64_t>(&CmdList_SetDescriptorHeaps);
     vtbl[29] = reinterpret_cast<uint64_t>(&CmdList_SetComputeRootSignature);
     vtbl[30] = reinterpret_cast<uint64_t>(&CmdList_SetGraphicsRootSignature);
@@ -662,6 +756,8 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommandList(
     vtbl[32] = reinterpret_cast<uint64_t>(&CmdList_SetGraphicsRootDescriptorTable);
     vtbl[35] = reinterpret_cast<uint64_t>(&CmdList_SetComputeRoot32BitConstants);
     vtbl[43] = reinterpret_cast<uint64_t>(&CmdList_IASetIndexBuffer);
+    vtbl[47] = reinterpret_cast<uint64_t>(&CmdList_CopyResource);
+    vtbl[48] = reinterpret_cast<uint64_t>(&CmdList_CopyBufferRegion);
 
     cl->header.lp_vtbl   = vtbl;
     cl->header.ref_count = 1U;
@@ -774,13 +870,16 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateFence(
 
     auto* fence = new (blk) GuestFenceObject{};
     auto* vtbl  = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(blk) + 0x100);
-    for (int i = 0; i < 12; ++i) vtbl[i] = reinterpret_cast<uint64_t>(&Com_NotImplemented);
-    vtbl[0] = reinterpret_cast<uint64_t>(&Com_QueryInterface);
-    vtbl[1] = reinterpret_cast<uint64_t>(&Com_AddRef);
-    vtbl[2] = reinterpret_cast<uint64_t>(&Com_Release);
-    vtbl[7] = reinterpret_cast<uint64_t>(&Fence_GetCompletedValue);
-    vtbl[8] = reinterpret_cast<uint64_t>(&Fence_Signal);
-    vtbl[9] = reinterpret_cast<uint64_t>(&Fence_SetEventOnCompletion);
+    std::memset(vtbl, 0, 32 * sizeof(uint64_t));
+    for (int i = 0; i < 32; ++i) {
+        vtbl[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_NotImplemented));
+    }
+    vtbl[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_QueryInterface));
+    vtbl[1] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_AddRef));
+    vtbl[2] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_Release));
+    vtbl[7] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Fence_GetCompletedValue));
+    vtbl[8] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Fence_Signal));
+    vtbl[9] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Fence_SetEventOnCompletion));
 
     fence->header.lp_vtbl   = vtbl;
     fence->header.ref_count = 1U;
@@ -872,7 +971,7 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommittedResource(
     vtbl[1]  = reinterpret_cast<uint64_t>(&Com_AddRef);
     vtbl[2]  = reinterpret_cast<uint64_t>(&Com_Release);
     vtbl[8]  = reinterpret_cast<uint64_t>(&Res_Map);
-    vtbl[11] = reinterpret_cast<uint64_t>(&Res_GetGPUVirtualAddress);
+    vtbl[11] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Res_GetGPUVirtualAddress));
 
     res->header.lp_vtbl   = vtbl;
     res->header.ref_count = 1U;

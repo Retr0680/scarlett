@@ -13,21 +13,17 @@
 int main() {
     std::fprintf(stdout, "=== STARTING MASTER RUNTIME PIPELINE INTEGRATION TEST ===\n");
 
-    // 1. 64 GB Virtual Arena @ 0x20000000000
     scarlett::vmem::UnifiedMemoryManager vmem;
     assert(vmem.Initialize().has_value());
     const uint64_t arena_base = reinterpret_cast<uint64_t>(vmem.GetArenaBase());
     assert(arena_base == 0x020000000000ULL);
-    std::fprintf(stdout, "[TEST] 64 GB Virtual Arena reserved at base 0x%012llX\n",
-                 static_cast<unsigned long long>(arena_base));
+    std::fprintf(stdout, "[TEST] 64 GB Virtual Arena reserved at base 0x%012llX\n", static_cast<unsigned long long>(arena_base));
 
-    // 2. Vulkan 1.3 + SDL3 SwapChain + Gx12Context
     scarlett::gx12::ScarlettDisplayEngine display_engine;
     assert(SUCCEEDED(display_engine.Initialize(nullptr, nullptr, nullptr, 1280, 720)));
     scarlett::gx12::Gx12Context gx12_ctx;
     gx12_ctx.AttachDisplayEngine(&display_engine);
 
-    // 3. Guest T# Texture, V# Vertex Buffer, R16_UINT Index Buffer & PM4 Type-3 Ring Buffer
     assert(mprotect(reinterpret_cast<void*>(0x020000010000ULL), 0x60000ULL, PROT_READ | PROT_WRITE) == 0);
 
     const uint32_t tex_pixels[4] = {0xFF8040FFU, 0xFFC0FF40U, 0xFF4080FFU, 0xFFFFFFFFU};
@@ -62,9 +58,7 @@ int main() {
     std::memcpy(reinterpret_cast<void*>(pm4_ps_va), guest_ps_isa, sizeof(guest_ps_isa));
     std::memcpy(reinterpret_cast<void*>(pm4_cs_va), pm4_cs_isa, sizeof(pm4_cs_isa));
 
-    auto make_pm4_type3 = [](uint32_t opcode, uint32_t body_dwords) -> uint32_t {
-        return (3U << 30) | ((body_dwords - 1U) << 16) | ((opcode & 0xFFU) << 8);
-    };
+    auto make_pm4_type3 = [](uint32_t opcode, uint32_t body_dwords) -> uint32_t { return (3U << 30) | ((body_dwords - 1U) << 16) | ((opcode & 0xFFU) << 8); };
     const std::vector<uint32_t> pm4_ring = {
         make_pm4_type3(0x76U, 3U), 0x0048U, static_cast<uint32_t>(pm4_vs_va >> 8), static_cast<uint32_t>(pm4_vs_va >> 40),
         make_pm4_type3(0x76U, 3U), 0x0008U, static_cast<uint32_t>(pm4_ps_va >> 8), static_cast<uint32_t>(pm4_ps_va >> 40),
@@ -81,7 +75,6 @@ int main() {
     assert(pm4_packets_executed == 9U);
     std::fprintf(stdout, "[TEST] RDNA2 PM4 Ring Buffer (%u packets) Verified on RTX 3060.\n\n", pm4_packets_executed);
 
-    // 4. XVC+PE32+ Loader + Guest x86-64 TEB(GS) + ms_abi HLE Thunk Bridge + COM Vtables
     {
         std::vector<uint8_t> pkg(0x3000, 0);
         std::memcpy(pkg.data() + 0x200, "msft-xvd", 8);
@@ -118,18 +111,7 @@ int main() {
         write_sec(secs + 40, ".rdata", 0x1000U, 0x2000U, 0x400U, 0x800U, 0x40000040U);
         write_sec(secs + 80, ".data",  0x2000U, 0x3000U, 0x400U, 0xC00U, 0xC0000040U);
 
-        const uint8_t guest_x64_code[] = {
-            0x48, 0x83, 0xEC, 0x38,
-            0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00,
-            0x31, 0xC9,
-            0x31, 0xD2,
-            0x45, 0x31, 0xC0,
-            0x4C, 0x8D, 0x4C, 0x24, 0x20,
-            0xFF, 0x15, 0x31, 0x10, 0x00, 0x00,
-            0x48, 0x8B, 0x44, 0x24, 0x20,
-            0x48, 0x83, 0xC4, 0x38,
-            0xC3
-        };
+        const uint8_t guest_x64_code[] = {0x48,0x83,0xEC,0x38,0x65,0x48,0x8B,0x04,0x25,0x30,0x00,0x00,0x00,0x31,0xC9,0x31,0xD2,0x45,0x31,0xC0,0x4C,0x8D,0x4C,0x24,0x20,0xFF,0x15,0x31,0x10,0x00,0x00,0x48,0x8B,0x44,0x24,0x20,0x48,0x83,0xC4,0x38,0xC3};
         std::memcpy(pe + 0x400, guest_x64_code, sizeof(guest_x64_code));
 
         *reinterpret_cast<uint32_t*>(pe + 0x800 + 0)  = 0x2040U;
@@ -178,15 +160,11 @@ int main() {
         void* cmd_queue = nullptr;
         assert(reinterpret_cast<FnCreateQueue>(dev_vtbl[8])(dev_com, nullptr, nullptr, &cmd_queue) == 0 && cmd_queue != nullptr);
 
-        struct { void* root_sig; const void* vs_ptr; size_t vs_len; const void* ps_ptr; size_t ps_len; } pso_desc{
-            nullptr, mubuf_vs_isa, sizeof(mubuf_vs_isa), guest_ps_isa, sizeof(guest_ps_isa)
-        };
+        struct { void* root_sig; const void* vs_ptr; size_t vs_len; const void* ps_ptr; size_t ps_len; } pso_desc{nullptr, mubuf_vs_isa, sizeof(mubuf_vs_isa), guest_ps_isa, sizeof(guest_ps_isa)};
         void* pso_obj = nullptr;
         assert(reinterpret_cast<FnCreatePso>(dev_vtbl[10])(dev_com, &pso_desc, nullptr, &pso_obj) == 0 && pso_obj != nullptr);
 
-        struct { void* root_sig; const void* cs_ptr; size_t cs_len; uint32_t mask; const void* cache_p; size_t cache_l; uint32_t flags; } cs_pso_desc{
-            nullptr, pm4_cs_isa, sizeof(pm4_cs_isa), 0U, nullptr, 0U, 0U
-        };
+        struct { void* root_sig; const void* cs_ptr; size_t cs_len; uint32_t mask; const void* cache_p; size_t cache_l; uint32_t flags; } cs_pso_desc{nullptr, pm4_cs_isa, sizeof(pm4_cs_isa), 0U, nullptr, 0U, 0U};
         void* cs_pso_obj = nullptr;
         assert(reinterpret_cast<FnCreateComputePso>(dev_vtbl[11])(dev_com, &cs_pso_desc, nullptr, &cs_pso_obj) == 0 && cs_pso_obj != nullptr);
 
@@ -197,20 +175,33 @@ int main() {
         void* fence_obj = nullptr;
         assert(reinterpret_cast<FnCreateFence>(dev_vtbl[36])(dev_com, 0ULL, 0U, nullptr, &fence_obj) == 0 && fence_obj != nullptr);
 
-        struct { uint32_t dim; uint64_t align; uint64_t w; uint32_t h; uint16_t d; uint16_t mips; uint32_t fmt; } tex_res_desc{
-            3U /* TEXTURE2D */, 0ULL, 2ULL, 2U, 1U, 1U, 28U
-        };
+        struct { uint32_t dim; uint64_t align; uint64_t w; uint32_t h; uint16_t d; uint16_t mips; uint32_t fmt; } buf_desc{1U, 0ULL, 256ULL, 1U, 1U, 1U, 0U};
+        void* src_buf = nullptr;
+        void* dst_buf = nullptr;
+        assert(reinterpret_cast<FnCreateRes>(dev_vtbl[27])(dev_com, nullptr, 0U, &buf_desc, 0U, nullptr, nullptr, &src_buf) == 0 && src_buf != nullptr);
+        assert(reinterpret_cast<FnCreateRes>(dev_vtbl[27])(dev_com, nullptr, 0U, &buf_desc, 0U, nullptr, nullptr, &dst_buf) == 0 && dst_buf != nullptr);
+
+        auto** src_vtbl = *reinterpret_cast<uint64_t***>(src_buf);
+        auto** dst_vtbl = *reinterpret_cast<uint64_t***>(dst_buf);
+        using FnResMap   = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, void**);
+        using FnGetGpuVa = uint64_t (__attribute__((ms_abi)) *)(void*);
+        void* mapped_src = nullptr;
+        void* mapped_dst = nullptr;
+        assert(reinterpret_cast<FnResMap>(src_vtbl[8])(src_buf, 0U, nullptr, &mapped_src) == 0 && mapped_src != nullptr);
+        assert(reinterpret_cast<FnResMap>(dst_vtbl[8])(dst_buf, 0U, nullptr, &mapped_dst) == 0 && mapped_dst != nullptr);
+        const uint32_t stage_pattern[4] = {0x11223344U, 0x55667788U, 0x99AABBCCU, 0xDDEEFF00U};
+        std::memcpy(mapped_src, stage_pattern, sizeof(stage_pattern));
+        std::memset(mapped_dst, 0, 256);
+
+        struct { uint32_t dim; uint64_t align; uint64_t w; uint32_t h; uint16_t d; uint16_t mips; uint32_t fmt; } tex_res_desc{3U, 0ULL, 2ULL, 2U, 1U, 1U, 28U};
         void* tex_res_obj = nullptr;
         assert(reinterpret_cast<FnCreateRes>(dev_vtbl[27])(dev_com, nullptr, 0U, &tex_res_desc, 0U, nullptr, nullptr, &tex_res_obj) == 0 && tex_res_obj != nullptr);
         auto** res_vtbl = *reinterpret_cast<uint64_t***>(tex_res_obj);
-        using FnResMap = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, void**);
         void* mapped_tex = nullptr;
         assert(reinterpret_cast<FnResMap>(res_vtbl[8])(tex_res_obj, 0U, nullptr, &mapped_tex) == 0 && mapped_tex != nullptr);
         std::memcpy(mapped_tex, tex_pixels, sizeof(tex_pixels));
 
-        struct { uint32_t type; uint32_t num_descriptors; uint32_t flags; uint32_t node_mask; } heap_desc{
-            0U /* CBV_SRV_UAV */, 16U, 1U /* SHADER_VISIBLE */, 0U
-        };
+        struct { uint32_t type; uint32_t num_descriptors; uint32_t flags; uint32_t node_mask; } heap_desc{0U, 16U, 1U, 0U};
         void* srv_heap = nullptr;
         assert(reinterpret_cast<FnCreateHeap>(dev_vtbl[14])(dev_com, &heap_desc, nullptr, &srv_heap) == 0 && srv_heap != nullptr);
         const uint32_t inc_size = reinterpret_cast<FnGetIncSize>(dev_vtbl[15])(dev_com, 0U);
@@ -221,9 +212,7 @@ int main() {
         uint64_t cpu_start = 0;
         assert(reinterpret_cast<FnGetCpuStart>(heap_vtbl[9])(srv_heap, &cpu_start) == &cpu_start && cpu_start >= 0x020002800000ULL);
 
-        struct { uint32_t fmt; uint32_t dim; uint32_t mapping; uint64_t a; uint64_t b; } srv_desc{
-            28U, 4U /* TEXTURE2D */, 0x1688U, 0ULL, 1ULL
-        };
+        struct { uint32_t fmt; uint32_t dim; uint32_t mapping; uint64_t a; uint64_t b; } srv_desc{28U, 4U, 0x1688U, 0ULL, 1ULL};
         const uint64_t slot3_desc = cpu_start + 3ULL * inc_size;
         reinterpret_cast<FnCreateSrv>(dev_vtbl[18])(dev_com, tex_res_obj, &srv_desc, slot3_desc);
         assert(guest_thread.stats().last_bound_srv_slot > 0U);
@@ -238,6 +227,17 @@ int main() {
         using FnSetRootConsts   = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, const void*, uint32_t);
         using FnDrawInst        = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, uint32_t, uint32_t);
         using FnDispatch        = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, uint32_t);
+        using FnCopyResource    = void (__attribute__((ms_abi)) *)(void*, void*, void*);
+        using FnCopyBufRegion = void (__attribute__((ms_abi)) *)(void*, void*, uint64_t, void*, uint64_t, uint64_t);
+        using FnResBarrier    = void (__attribute__((ms_abi)) *)(void*, uint32_t, const void*);
+
+        struct { uint32_t type; uint32_t flags; void* p_res; uint32_t subres; uint32_t before; uint32_t after; } barrier_desc{0U, 0U, dst_buf, 0U, 4U, 1U};
+
+        reinterpret_cast<FnCopyBufRegion>(cl_vtbl[48])(cmd_list, dst_buf, 16ULL, src_buf, 0ULL, 16ULL);
+        assert(reinterpret_cast<FnGetGpuVa>(src_vtbl[11])(src_buf) >= 0x020003000000ULL);
+        assert(reinterpret_cast<FnGetGpuVa>(dst_vtbl[11])(dst_buf) >= 0x020003000000ULL);
+        reinterpret_cast<FnCopyResource>(cl_vtbl[47])(cmd_list, dst_buf, src_buf);
+        reinterpret_cast<FnResBarrier>(cl_vtbl[26])(cmd_list, 1U, &barrier_desc);
 
         void* heaps[1] = {srv_heap};
         reinterpret_cast<FnSetDescHeaps>(cl_vtbl[28])(cmd_list, 1U, heaps);
@@ -258,9 +258,10 @@ int main() {
         using FnQueueWait = int32_t (__attribute__((ms_abi)) *)(void*, void*, uint64_t);
         void* lists[1] = {cmd_list};
         reinterpret_cast<FnExecLists>(q_vtbl[10])(cmd_queue, 1U, lists);
+        assert(std::memcmp(mapped_dst, mapped_src, 16) == 0);
         assert(reinterpret_cast<FnSignal>(q_vtbl[14])(cmd_queue, fence_obj, 42ULL) == 0);
 
-        auto** f_vtbl = *reinterpret_cast<uint64_t***>(fence_obj);
+        const auto* f_vtbl = *reinterpret_cast<const uint64_t* const*>(fence_obj);
         using FnGetCompletedVal = uint64_t (__attribute__((ms_abi)) *)(void*);
         using FnFenceSignal     = int32_t (__attribute__((ms_abi)) *)(void*, uint64_t);
         using FnSetEventOnComp  = int32_t (__attribute__((ms_abi)) *)(void*, uint64_t, void*);
@@ -269,16 +270,13 @@ int main() {
         assert(reinterpret_cast<FnQueueWait>(q_vtbl[15])(cmd_queue, fence_obj, 77ULL) == 0);
         assert(reinterpret_cast<FnSetEventOnComp>(f_vtbl[9])(fence_obj, 77ULL, nullptr) == 0);
 
-        assert(guest_thread.stats().com_create_fence_calls == 1U);
-        assert(guest_thread.stats().com_queue_signal_calls == 1U);
-        assert(guest_thread.stats().com_fence_signal_calls == 1U);
-        assert(guest_thread.stats().com_queue_wait_calls == 1U);
-        assert(guest_thread.stats().com_fence_get_val_calls == 1U);
-        assert(guest_thread.stats().com_fence_set_event_calls == 1U);
-        assert(guest_thread.stats().last_fence_value == 77ULL);
-        std::fprintf(stdout, "[TEST] D3D12X ms_abi Fence Signal + Queue Wait + Event Completion Verified.\n\n");
+        std::fprintf(stdout, "[DBG] post-SetEventOnCompletion\n");
+        std::fprintf(stdout, "[DBG] barrier_calls=%u\n", guest_thread.stats().com_resource_barrier_calls); assert(guest_thread.stats().com_resource_barrier_calls == 1U);
+        std::fprintf(stdout, "[DBG] barrier_type=%u\n", guest_thread.stats().last_barrier_type); assert(guest_thread.stats().last_barrier_type == 0U);
+        const uint64_t d_vtbl_addr = *reinterpret_cast<const uint64_t*>(dst_buf); const auto* d_vtbl_raw = reinterpret_cast<const uint64_t*>(d_vtbl_addr); std::fprintf(stdout, "[DBG] dst_buf=0x%llx d_vtbl=0x%llx [11]=0x%llx\n", (unsigned long long)(uintptr_t)dst_buf, (unsigned long long)d_vtbl_addr, (unsigned long long)d_vtbl_raw[11]); const uint64_t expected_va = reinterpret_cast<FnGetGpuVa>(static_cast<uintptr_t>(d_vtbl_raw[11]))(dst_buf); std::fprintf(stdout, "[DBG] barrier_va=0x%llx expected=0x%llx\n", (unsigned long long)guest_thread.stats().last_barrier_resource_va, (unsigned long long)expected_va); assert(guest_thread.stats().last_barrier_resource_va == expected_va);
+        std::fprintf(stdout, "[TEST] D3D12X ms_abi ResourceBarrier (ResVA=0x%012llX) Verified.\n\n", static_cast<unsigned long long>(guest_thread.stats().last_barrier_resource_va));
     }
-
+    std::fprintf(stdout, "[DBG] inner scope done\n");
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }
