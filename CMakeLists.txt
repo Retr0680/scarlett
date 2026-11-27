@@ -56,6 +56,9 @@ if(NOT MSVC)
     )
 endif()
 
+# -----------------------------------------------------------------------------
+# Consolidated scarlett_runtime Static Library
+# -----------------------------------------------------------------------------
 add_library(scarlett_runtime STATIC
     src/loader/pe_mapper.cpp
     src/vmem/unified_memory_linux.cpp
@@ -90,6 +93,7 @@ add_library(scarlett_runtime STATIC
     src/shader_lifter/xs2_lifter.cpp
     src/shader_lifter/rdna2_ssa_compiler.cpp
     src/shader_lifter/rdna2_cfg_bvh_lifter.cpp
+    src/shader_lifter/xs2_cfg_parser.cpp   # <--- Registered parser unit
 )
 
 target_include_directories(scarlett_runtime PUBLIC
@@ -98,6 +102,9 @@ target_include_directories(scarlett_runtime PUBLIC
 )
 target_link_libraries(scarlett_runtime PUBLIC pthread dl)
 
+# -----------------------------------------------------------------------------
+# Executables
+# -----------------------------------------------------------------------------
 add_executable(scarlett_boot
     src/boot/launcher.cpp
 )

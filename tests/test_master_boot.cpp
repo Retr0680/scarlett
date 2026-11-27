@@ -4,9 +4,35 @@
 #include "scarlett/xgr/gamesave_transaction.hpp"
 #include "scarlett/xgr/token_broker.hpp"
 #include "scarlett/xstorage/virtual_volume_router.hpp"
+#include "scarlett/shader_lifter/xs2_cfg_parser.hpp"
 #include <cassert>
 #include <cstdio>
 #include <vector>
+
+void TestShaderLifterCFG() {
+    std::fprintf(stdout, "\n=== TESTING RDNA2 MACHINE CODE CFG RECONSTRUCTION ===\n");
+
+    // Simulated RDNA2 hardware bytecode stream:
+    // PC 0x00: s_and_saveexec_b64 s[4:5], s[4:5] -> Divergent Fork
+    // PC 0x04: s_cbranch_vccnz relative offset to target PC 0x14
+    // PC 0x08: s_branch relative offset to target PC 0x14
+    // PC 0x0C: s_nop (generic)
+    // PC 0x10: s_endpgm
+    static const uint8_t mock_rdna2_shader[] = {
+        0x00, 0x00, 0x80, 0xBE, 
+        0x03, 0x00, 0x82, 0xBF, 
+        0x01, 0x00, 0x80, 0xBF, 
+        0x00, 0x00, 0x00, 0x00, 
+        0x0C, 0x00, 0x8C, 0xBF  
+    };
+
+    scarlett::shader_lifter::Xs2CfgParser parser;
+    auto blocks = parser.BuildControlFlowGraph(mock_rdna2_shader, sizeof(mock_rdna2_shader));
+    parser.DumpCfg(blocks);
+    
+    assert(!blocks.empty());
+    std::fprintf(stdout, "[TEST] Shader CFG parser successfully built %zu Basic Blocks.\n", blocks.size());
+}
 
 int main() {
     std::fprintf(stdout, "=== STARTING MASTER RUNTIME PIPELINE INTEGRATION TEST ===\n");
@@ -40,7 +66,7 @@ int main() {
     scarlett::xgr::HLE_XTaskQueueDispatch(queue, scarlett::xgr::XTaskQueuePort::Work, 0);
     scarlett::xgr::HLE_XTaskQueueDispatch(queue, scarlett::xgr::XTaskQueuePort::Completion, 0);
 
-    // Retrieve and verify payload (now 340 bytes with true 2-byte char16_t!)
+    // Retrieve and verify payload
     std::vector<uint8_t> buffer(512);
     scarlett::xgr::XboxTokenAndSignature* token_data = nullptr;
     size_t used_bytes = 0;
@@ -88,6 +114,9 @@ int main() {
     scarlett::xgr::HLE_XGameSaveCloseUpdate(update);
     scarlett::xgr::HLE_XGameSaveCloseProvider(provider);
     scarlett::xgr::HLE_XTaskQueueCloseHandle(queue);
+
+    // 7. Exercise GFX10.3 RDNA2 Machine Code Parser
+    TestShaderLifterCFG();
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
