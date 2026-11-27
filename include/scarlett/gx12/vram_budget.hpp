@@ -11,12 +11,16 @@ namespace scarlett::gx12 {
 
 class VramBudgetManager {
 public:
+    VramBudgetManager() = default;
     VramBudgetManager(vk::Instance instance, vk::PhysicalDevice physicalDevice, vk::Device device);
     ~VramBudgetManager();
 
     void UpdateBudget();
     void AllocateResource(uint64_t allocationId, size_t sizeBytes, vk::Format format);
     void FreeResource(uint64_t allocationId);
+
+    bool TryReserveBudget(uint64_t resourceId, size_t sizeBytes, uint64_t currentFrame);
+    void ReleaseBudget(uint64_t resourceId);
 
 private:
     vk::Device device_;
