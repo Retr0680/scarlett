@@ -1,3 +1,5 @@
+#include "scarlett/loader/pe_xvc_loader.hpp"
+#include <sys/mman.h>
 #include "scarlett/shader_lifter/dxil_spirv_compiler.hpp"
 
 #include "scarlett/gx12/gx12_display.hpp"
@@ -360,6 +362,128 @@ int main() {
     assert(mubuf_cache_hit);
     display.PumpHostWindowMessages();
     std::fprintf(stdout, "[TEST] Guest V# Vertex Buffer -> RDNA2 MUBUF VS Lifting -> RTX 3060 SwapChain Verified.\n\n");
+    // Verify Guest Index Buffer (R16_UINT) + DrawIndexedInstanced + D32_SFLOAT Depth Attachment
+    const uint16_t quad_indices[6] = {0, 1, 2, 0, 2, 3};
+    gx12_ctx.IASetIndexBuffer(0x020000040000ULL, quad_indices, sizeof(quad_indices), false);
+    bool idx_cache_hit = false;
+    assert(gx12_ctx.DrawIndexedInstanced(6, 1, 0, 0, 0, &idx_cache_hit));
+    assert(idx_cache_hit); // Reuses cached MUBUF VS+PS pipeline with D32_SFLOAT depth attachment
+    std::fprintf(stdout, "[TEST] D3D12X DrawIndexedInstanced (R16_UINT) + D32_SFLOAT Depth Attachment Verified on RTX 3060.\n\n");
+    // Verify RDNA2 PM4 Type-3 Command Ring-Buffer Processor (IT_SET_SH_REG + IT_DRAW_INDEX_2 + IT_DRAW_INDEX_AUTO + IT_DISPATCH_DIRECT)
+    // Place VS, PS, CS microcode and 16-bit index buffer inside the 64 GB guest virtual arena (0x20000050000+)
+    assert(mprotect(reinterpret_cast<void*>(0x020000050000ULL), 0x10000ULL, PROT_READ | PROT_WRITE) == 0);
+    const uint64_t pm4_vs_va = 0x020000050000ULL;
+    const uint64_t pm4_ps_va = 0x020000051000ULL;
+    const uint64_t pm4_cs_va = 0x020000052000ULL;
+    const uint64_t pm4_ib_va = 0x020000053000ULL;
+    std::memcpy(reinterpret_cast<void*>(pm4_vs_va), mubuf_vs_isa, sizeof(mubuf_vs_isa));
+    std::memcpy(reinterpret_cast<void*>(pm4_ps_va), guest_ps_isa, sizeof(guest_ps_isa));
+    const uint32_t pm4_cs_isa[] = {0xF0881F00u, 0x00820004u, 0xF08C1F00u, 0x00820000u, 0xBF8C000Cu, 0x00000000u};
+    std::memcpy(reinterpret_cast<void*>(pm4_cs_va), pm4_cs_isa, sizeof(pm4_cs_isa));
+    std::memcpy(reinterpret_cast<void*>(pm4_ib_va), quad_indices, sizeof(quad_indices));
+
+    auto make_pm4_type3 = [](uint32_t opcode, uint32_t body_dwords) -> uint32_t {
+        return (3U << 30) | ((body_dwords - 1U) << 16) | ((opcode & 0xFFU) << 8);
+    };
+
+    const std::vector<uint32_t> pm4_ring = {
+        // 1. IT_SET_SH_REG: SPI_SHADER_PGM_LO_VS / HI_VS (0x2C48 - 0x2C00 = 0x48)
+        make_pm4_type3(0x76U, 3U), 0x0048U,
+        static_cast<uint32_t>(pm4_vs_va >> 8), static_cast<uint32_t>(pm4_vs_va >> 40),
+        // 2. IT_SET_SH_REG: SPI_SHADER_PGM_LO_PS / HI_PS (0x2C08 - 0x2C00 = 0x08)
+        make_pm4_type3(0x76U, 3U), 0x0008U,
+        static_cast<uint32_t>(pm4_ps_va >> 8), static_cast<uint32_t>(pm4_ps_va >> 40),
+        // 3. IT_SET_SH_REG: SPI_SHADER_USER_DATA_VS_3 = vbuf_slot #3 (0x2C4F - 0x2C00 = 0x4F)
+        make_pm4_type3(0x76U, 2U), 0x004FU, vbuf_slot,
+        // 4. IT_SET_SH_REG: SPI_SHADER_USER_DATA_PS_17 = tex_slot #2, PS_19 = samp #1 << 16
+        make_pm4_type3(0x76U, 4U), 0x001DU, 2U, 0U, (1U << 16),
+        // 5. IT_DRAW_INDEX_2: 6 indices (R16_UINT) at pm4_ib_va
+        make_pm4_type3(0x27U, 5U), 6U,
+        static_cast<uint32_t>(pm4_ib_va & 0xFFFFFFFFULL), static_cast<uint32_t>(pm4_ib_va >> 32),
+        6U, 0U,
+        // 6. IT_DRAW_INDEX_AUTO: 6 vertices non-indexed
+        make_pm4_type3(0x2DU, 2U), 6U, 0U,
+        // 7. IT_SET_SH_REG: SPI_SHADER_PGM_LO_CS / HI_CS (0x2E00 - 0x2C00 = 0x200)
+        make_pm4_type3(0x76U, 3U), 0x0200U,
+        static_cast<uint32_t>(pm4_cs_va >> 8), static_cast<uint32_t>(pm4_cs_va >> 40),
+        // 8. IT_SET_SH_REG: SPI_SHADER_USER_DATA_CS_17 = tex_slot #2, CS_19 = samp #1 << 16
+        make_pm4_type3(0x76U, 4U), 0x0251U, 2U, 0U, (1U << 16),
+        // 9. IT_DISPATCH_DIRECT: (1, 1, 1) thread groups
+        make_pm4_type3(0x15U, 4U), 1U, 1U, 1U, 0U
+    };
+
+    uint32_t pm4_packets_executed = 0;
+    assert(gx12_ctx.ExecutePm4CommandBuffer(pm4_ring, &pm4_packets_executed));
+    assert(pm4_packets_executed == 9U);
+    std::fprintf(stdout, "[TEST] RDNA2 PM4 Ring Buffer (%u packets: SH_REG + DRAW_INDEX_2 + DRAW_INDEX_AUTO + DISPATCH_DIRECT) Verified on RTX 3060.\n\n", pm4_packets_executed);
+    // Verify XVC + PE32+ Executable Image Loader (.text, .rdata, .data + DIR64 Relocs + D3D12X/kernelx IAT Thunks)
+    {
+        std::vector<uint8_t> pkg(0x3000, 0);
+        std::memcpy(pkg.data() + 0x200, "msft-xvd", 8);
+        uint8_t* pe = pkg.data() + 0x1000;
+        *reinterpret_cast<uint16_t*>(pe + 0x00) = 0x5A4DU; // MZ
+        *reinterpret_cast<uint32_t*>(pe + 0x3C) = 0x80U;   // e_lfanew
+        uint8_t* nt = pe + 0x80;
+        nt[0] = 'P'; nt[1] = 'E';
+        *reinterpret_cast<uint16_t*>(nt + 4)  = 0x8664U; // AMD64
+        *reinterpret_cast<uint16_t*>(nt + 6)  = 3U;      // 3 sections
+        *reinterpret_cast<uint16_t*>(nt + 20) = 240U;    // SizeOfOptionalHeader
+        uint8_t* opt = nt + 24;
+        *reinterpret_cast<uint16_t*>(opt + 0)  = 0x020BU;        // PE32+
+        *reinterpret_cast<uint32_t*>(opt + 16) = 0x1000U;        // EntryPoint RVA (.text)
+        *reinterpret_cast<uint64_t*>(opt + 24) = 0x140000000ULL; // Preferred ImageBase
+        *reinterpret_cast<uint32_t*>(opt + 56) = 0x5000U;        // SizeOfImage
+        *reinterpret_cast<uint32_t*>(opt + 60) = 0x400U;         // SizeOfHeaders
+        *reinterpret_cast<uint32_t*>(opt + 108) = 16U;           // NumberOfRvaAndSizes
+        // DataDirectory[1] = Import Table @ RVA 0x2000 (.rdata)
+        *reinterpret_cast<uint32_t*>(opt + 112 + 1 * 8) = 0x2000U;
+        *reinterpret_cast<uint32_t*>(opt + 116 + 1 * 8) = 40U;
+        // DataDirectory[5] = BaseReloc @ RVA 0x3080 (.data)
+        *reinterpret_cast<uint32_t*>(opt + 112 + 5 * 8) = 0x3080U;
+        *reinterpret_cast<uint32_t*>(opt + 116 + 5 * 8) = 12U;
+
+        auto write_sec = [&](uint8_t* s, const char* nm, uint32_t vsz, uint32_t va, uint32_t rsz, uint32_t raw, uint32_t ch) {
+            std::memcpy(s, nm, std::strlen(nm));
+            *reinterpret_cast<uint32_t*>(s + 8)  = vsz;
+            *reinterpret_cast<uint32_t*>(s + 12) = va;
+            *reinterpret_cast<uint32_t*>(s + 16) = rsz;
+            *reinterpret_cast<uint32_t*>(s + 20) = raw;
+            *reinterpret_cast<uint32_t*>(s + 36) = ch;
+        };
+        uint8_t* secs = opt + 240;
+        write_sec(secs + 0,  ".text",  0x1000U, 0x1000U, 0x400U, 0x400U, 0x60000020U);
+        write_sec(secs + 40, ".rdata", 0x1000U, 0x2000U, 0x400U, 0x800U, 0x40000040U);
+        write_sec(secs + 80, ".data",  0x2000U, 0x3000U, 0x400U, 0xC00U, 0xC0000040U);
+
+        // .text @ raw 0x400: x86_64 ret (0xC3)
+        pe[0x400] = 0xC3U;
+        // .rdata @ raw 0x800 (RVA 0x2000): ImportDescriptor -> d3d12_x.dll!D3D12XboxCreateDevice
+        *reinterpret_cast<uint32_t*>(pe + 0x800 + 0)  = 0x2040U; // OriginalFirstThunk
+        *reinterpret_cast<uint32_t*>(pe + 0x800 + 12) = 0x2060U; // Name RVA
+        *reinterpret_cast<uint32_t*>(pe + 0x800 + 16) = 0x2050U; // FirstThunk (IAT)
+        *reinterpret_cast<uint64_t*>(pe + 0x840) = 0x2070ULL;    // Hint/Name RVA
+        *reinterpret_cast<uint64_t*>(pe + 0x850) = 0x2070ULL;
+        std::memcpy(pe + 0x860, "d3d12_x.dll", 12);
+        std::memcpy(pe + 0x872, "D3D12XboxCreateDevice", 22);
+        // .data @ raw 0xC00 (RVA 0x3000): 64-bit global pointer + DIR64 reloc @ RVA 0x3080
+        *reinterpret_cast<uint64_t*>(pe + 0xC00) = 0x140001000ULL;
+        *reinterpret_cast<uint32_t*>(pe + 0xC80) = 0x3000U; // page_rva
+        *reinterpret_cast<uint32_t*>(pe + 0xC84) = 12U;     // block_size
+        *reinterpret_cast<uint16_t*>(pe + 0xC88) = (10U << 12) | 0x000U;
+
+        scarlett::loader::PeXvcLoader loader;
+        scarlett::loader::LoadedImage img{};
+        const uint64_t image_guest_base = 0x020001000000ULL;
+        assert(loader.LoadFromMemory(pkg, image_guest_base, img));
+        assert(img.from_xvc_package);
+        assert(img.sections.size() == 3);
+        assert(img.relocs_applied == 1);
+        assert(img.imports_resolved == 1);
+        assert(*reinterpret_cast<const uint64_t*>(image_guest_base + 0x3000U) == image_guest_base + 0x1000U);
+        assert(*reinterpret_cast<const uint64_t*>(image_guest_base + 0x2050U) != 0x2070ULL);
+        std::fprintf(stdout, "[TEST] XVC+PE32+ Loader (.text/.rdata/.data @ 0x%012llX + DIR64 Reloc + D3D12X IAT Thunk) Verified.\n\n",
+                     static_cast<unsigned long long>(image_guest_base));
+    }
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }

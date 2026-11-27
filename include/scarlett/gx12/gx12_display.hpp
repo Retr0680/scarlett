@@ -137,6 +137,20 @@ public:
         uint32_t texture_slot,
         uint32_t sampler_slot = 1);
 
+    [[nodiscard]] bool ExecuteGuestGraphicsDrawIndexed(
+        std::span<const uint32_t> vs_microcode,
+        std::span<const uint32_t> ps_microcode,
+        const void* index_data,
+        size_t index_byte_size,
+        bool is_32bit_index,
+        uint32_t index_count_per_instance,
+        uint32_t instance_count,
+        uint32_t start_index_location,
+        int32_t base_vertex_location,
+        uint32_t start_instance_location,
+        const std::vector<uint32_t>& sgpr_state,
+        bool* out_cache_hit = nullptr);
+
     [[nodiscard]] bool ExecuteGuestGraphicsDraw(
         std::span<const uint32_t> vs_microcode,
         std::span<const uint32_t> ps_microcode,
@@ -186,7 +200,10 @@ private:
     VkSampler                           vk_default_bindless_sampler_ = VK_NULL_HANDLE;
     std::unordered_map<uint32_t, BindlessBufferResource> bindless_buffers_;
     std::unordered_map<uint32_t, BindlessTextureResource> bindless_textures_;
-    VkPipelineLayout                    vk_gfx_bindless_pipe_layout_ = VK_NULL_HANDLE;
+    VkImage                             vk_depth_image_               = VK_NULL_HANDLE;
+    VkDeviceMemory                      vk_depth_memory_              = VK_NULL_HANDLE;
+    VkImageView                         vk_depth_view_                = VK_NULL_HANDLE;
+    VkPipelineLayout                    vk_gfx_bindless_pipe_layout_  = VK_NULL_HANDLE;
     VkDescriptorSetLayout               vk_gfx_bindless_dsl_[3]       = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     std::unordered_map<uint64_t, CachedGraphicsPipeline> graphics_pipeline_cache_;
     std::unordered_map<uint64_t, CachedComputePipeline> compute_pipeline_cache_;

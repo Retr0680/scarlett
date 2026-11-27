@@ -124,6 +124,25 @@ public:
         bound_ps_microcode_.assign(ps_microcode.begin(), ps_microcode.end());
     }
 
+    void IASetIndexBuffer(
+        uint64_t guest_gpu_va,
+        const void* data,
+        size_t byte_size,
+        bool is_32bit_index) noexcept;
+
+    // Parses and executes an RDNA2 Type-3 PM4 command ring buffer (IT_SET_SH_REG, IT_DRAW_INDEX_2, IT_DRAW_INDEX_AUTO, IT_DISPATCH_DIRECT)
+    [[nodiscard]] bool ExecutePm4CommandBuffer(
+        std::span<const uint32_t> pm4_dwords,
+        uint32_t* out_packets_executed = nullptr);
+
+    [[nodiscard]] bool DrawIndexedInstanced(
+        uint32_t index_count_per_instance,
+        uint32_t instance_count,
+        uint32_t start_index_location,
+        int32_t base_vertex_location,
+        uint32_t start_instance_location,
+        bool* out_cache_hit = nullptr);
+
     [[nodiscard]] bool DrawInstanced(
         uint32_t vertex_count_per_instance,
         uint32_t instance_count,
@@ -160,6 +179,13 @@ private:
     std::vector<uint32_t>            graphics_sgpr_bank_ = std::vector<uint32_t>(128, 0u);
     std::vector<uint32_t>            bound_vs_microcode_;
     std::vector<uint32_t>            bound_ps_microcode_;
+    const void*                      bound_index_data_     = nullptr;
+    size_t                           bound_index_bytes_    = 0;
+    bool                             bound_index_is_32bit_ = false;
+    uint64_t                         pm4_vs_pgm_va_        = 0;
+    uint64_t                         pm4_ps_pgm_va_        = 0;
+    uint64_t                         pm4_cs_pgm_va_        = 0;
+    std::vector<uint32_t>            bound_cs_microcode_;
     std::vector<uint32_t>            bound_compute_microcode_;
     VramBudgetManager vram_budget_; // Added line
     uint64_t frame_index_ = 0; // Added line

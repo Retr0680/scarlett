@@ -88,6 +88,7 @@ add_library(scarlett_runtime STATIC
     src/xgr/media_decoder.cpp
     src/xgr/token_broker.cpp
     src/gx12/gx12_device.cpp
+    src/loader/pe_xvc_loader.cpp
     src/gx12/vram_budget.cpp  # <--- Added line
     src/gx12/gx12_display.cpp
     src/gx12/d3d12x_vtable.cpp

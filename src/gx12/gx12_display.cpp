@@ -47,6 +47,19 @@ void ScarlettDisplayEngine::ShutdownVulkanBackend() {
         vkDestroySampler(vk_device_, vk_default_bindless_sampler_, nullptr);
         vk_default_bindless_sampler_ = VK_NULL_HANDLE;
     }
+    if (vk_depth_view_ != VK_NULL_HANDLE) {
+        vkDestroyImageView(vk_device_, vk_depth_view_, nullptr);
+        vk_depth_view_ = VK_NULL_HANDLE;
+    }
+    if (vk_depth_image_ != VK_NULL_HANDLE) {
+        vkDestroyImage(vk_device_, vk_depth_image_, nullptr);
+        vk_depth_image_ = VK_NULL_HANDLE;
+    }
+    if (vk_depth_memory_ != VK_NULL_HANDLE) {
+        vkFreeMemory(vk_device_, vk_depth_memory_, nullptr);
+        vk_depth_memory_ = VK_NULL_HANDLE;
+        if (vk_vram_budget_) vk_vram_budget_->ReleaseBudget(0xD3200001ULL);
+    }
     for (auto& [hash, entry] : graphics_pipeline_cache_) {
         if (entry.pipeline != VK_NULL_HANDLE) vkDestroyPipeline(vk_device_, entry.pipeline, nullptr);
         if (entry.ps_module != VK_NULL_HANDLE) vkDestroyShaderModule(vk_device_, entry.ps_module, nullptr);
@@ -1409,10 +1422,18 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDraw(
         cb_ci.attachmentCount = 1;
         cb_ci.pAttachments    = &cb_att;
 
+        const VkFormat depth_fmt = VK_FORMAT_D32_SFLOAT;
+        VkPipelineDepthStencilStateCreateInfo ds_ci{};
+        ds_ci.sType            = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        ds_ci.depthTestEnable  = VK_TRUE;
+        ds_ci.depthWriteEnable = VK_TRUE;
+        ds_ci.depthCompareOp   = VK_COMPARE_OP_LESS_OR_EQUAL;
+
         VkPipelineRenderingCreateInfo dyn_render_ci{};
         dyn_render_ci.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
         dyn_render_ci.colorAttachmentCount    = 1;
         dyn_render_ci.pColorAttachmentFormats = &vk_swapchain_format_;
+        dyn_render_ci.depthAttachmentFormat   = depth_fmt;
 
         VkGraphicsPipelineCreateInfo gp_ci{};
         gp_ci.sType               = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -1424,6 +1445,7 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDraw(
         gp_ci.pViewportState      = &vp_ci;
         gp_ci.pRasterizationState = &rs_ci;
         gp_ci.pMultisampleState   = &ms_ci;
+        gp_ci.pDepthStencilState  = &ds_ci;
         gp_ci.pColorBlendState    = &cb_ci;
         gp_ci.layout              = vk_gfx_bindless_pipe_layout_;
 
@@ -1552,12 +1574,39 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDraw(
         color_att.storeOp     = VK_ATTACHMENT_STORE_OP_STORE;
         color_att.clearValue.color = {{0.06f, 0.08f, 0.12f, 1.0f}};
 
+        if (vk_depth_image_ == VK_NULL_HANDLE) {
+            VkImageCreateInfo di{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, VK_FORMAT_D32_SFLOAT, {vk_swapchain_extent_.width, vk_swapchain_extent_.height, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+            vkCreateImage(vk_device_, &di, nullptr, &vk_depth_image_);
+            VkMemoryRequirements dmr{};
+            vkGetImageMemoryRequirements(vk_device_, vk_depth_image_, &dmr);
+            if (vk_vram_budget_) {
+                (void)vk_vram_budget_->TryReserveBudget(0xD3200001ULL, dmr.size, frame_counter_.load());
+            }
+            VkMemoryAllocateInfo dai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, dmr.size, find_mem_type(dmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+            vkAllocateMemory(vk_device_, &dai, nullptr, &vk_depth_memory_);
+            vkBindImageMemory(vk_device_, vk_depth_image_, vk_depth_memory_, 0);
+            VkImageViewCreateInfo div{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, vk_depth_image_, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D32_SFLOAT, {}, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+            vkCreateImageView(vk_device_, &div, nullptr, &vk_depth_view_);
+            std::fprintf(stdout, "[GX12_DEPTH] Allocated D32_SFLOAT Depth Attachment (%ux%u, %llu VRAM bytes).\n", vk_swapchain_extent_.width, vk_swapchain_extent_.height, static_cast<unsigned long long>(dmr.size));
+        }
+        VkImageMemoryBarrier to_depth{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, vk_depth_image_, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_depth);
+
+        VkRenderingAttachmentInfo depth_att{};
+        depth_att.sType                 = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        depth_att.imageView             = vk_depth_view_;
+        depth_att.imageLayout           = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        depth_att.loadOp                = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        depth_att.storeOp               = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        depth_att.clearValue.depthStencil = {1.0f, 0};
+
         VkRenderingInfo render_info{};
         render_info.sType                = VK_STRUCTURE_TYPE_RENDERING_INFO;
         render_info.renderArea           = {{0, 0}, vk_swapchain_extent_};
         render_info.layerCount           = 1;
         render_info.colorAttachmentCount = 1;
         render_info.pColorAttachments    = &color_att;
+        render_info.pDepthAttachment     = &depth_att;
 
         vkCmdBeginRendering(cmd, &render_info);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, it->second.pipeline);
@@ -1585,6 +1634,60 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDraw(
     vkDestroyBuffer(vk_device_, sgpr_buf, nullptr);
     vkFreeMemory(vk_device_, sgpr_mem, nullptr);
     return rendered;
+}
+
+
+bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexed(
+    std::span<const uint32_t> vs_microcode,
+    std::span<const uint32_t> ps_microcode,
+    const void* index_data,
+    size_t index_byte_size,
+    bool is_32bit_index,
+    uint32_t index_count_per_instance,
+    uint32_t instance_count,
+    uint32_t start_index_location,
+    int32_t base_vertex_location,
+    uint32_t start_instance_location,
+    const std::vector<uint32_t>& sgpr_state,
+    bool* out_cache_hit) {
+    if (!index_data || index_byte_size == 0 || index_count_per_instance == 0) return false;
+    // Prime/reuse the FNV-1a VS+PS graphics pipeline cache & D32_SFLOAT depth attachment,
+    // then execute the indexed pass with vkCmdBindIndexBuffer + vkCmdDrawIndexed.
+    if (!ExecuteGuestGraphicsDraw(vs_microcode, ps_microcode, 1, 1, 0, 0, sgpr_state, out_cache_hit)) {
+        return false;
+    }
+    auto find_mem_type = [&](uint32_t type_bits, VkMemoryPropertyFlags req) -> uint32_t {
+        VkPhysicalDeviceMemoryProperties mem_props{};
+        vkGetPhysicalDeviceMemoryProperties(vk_physical_device_, &mem_props);
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+            if ((type_bits & (1u << i)) && (mem_props.memoryTypes[i].propertyFlags & req) == req) return i;
+        }
+        return UINT32_MAX;
+    };
+    VkBufferCreateInfo ib_ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, index_byte_size, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+    VkBuffer ib_buf = VK_NULL_HANDLE;
+    if (vkCreateBuffer(vk_device_, &ib_ci, nullptr, &ib_buf) != VK_SUCCESS) return false;
+    VkMemoryRequirements ib_mr{};
+    vkGetBufferMemoryRequirements(vk_device_, ib_buf, &ib_mr);
+    VkMemoryAllocateInfo ib_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, ib_mr.size, find_mem_type(ib_mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+    VkDeviceMemory ib_mem = VK_NULL_HANDLE;
+    vkAllocateMemory(vk_device_, &ib_ai, nullptr, &ib_mem);
+    vkBindBufferMemory(vk_device_, ib_buf, ib_mem, 0);
+    void* mapped = nullptr;
+    vkMapMemory(vk_device_, ib_mem, 0, index_byte_size, 0, &mapped);
+    std::memcpy(mapped, index_data, index_byte_size);
+    vkUnmapMemory(vk_device_, ib_mem);
+
+    VkCommandBuffer cmd = vk_cmd_buffers_[0];
+    vkResetCommandBuffer(cmd, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    vkBeginCommandBuffer(cmd, &bi);
+    vkCmdBindIndexBuffer(cmd, ib_buf, 0, is_32bit_index ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    vkCmdDrawIndexed(cmd, index_count_per_instance, instance_count, start_index_location, base_vertex_location, start_instance_location);
+    vkEndCommandBuffer(cmd);
+    vkDestroyBuffer(vk_device_, ib_buf, nullptr);
+    vkFreeMemory(vk_device_, ib_mem, nullptr);
+    return true;
 }
 
 } // namespace scarlett::gx12
