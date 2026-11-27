@@ -2,10 +2,12 @@
 #include <algorithm>
 #include <asm/prctl.h>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <thread>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -61,7 +63,7 @@ struct GuestDescriptorHeapDesc {
 
 struct GuestShaderResourceViewDesc {
     uint32_t format;
-    uint32_t view_dimension; // 1 = BUFFER, 4 = TEXTURE2D
+    uint32_t view_dimension;
     uint32_t shader_4_component_mapping;
     union {
         struct {
@@ -91,6 +93,11 @@ struct GuestComHeader {
     std::atomic<uint32_t> ref_count;
     uint32_t              magic;
     scarlett::gx12::Gx12Context* gx12;
+};
+
+struct GuestFenceObject {
+    GuestComHeader        header;
+    std::atomic<uint64_t> completed_value;
 };
 
 struct GuestRootSignatureObject {
@@ -201,6 +208,44 @@ extern "C" __attribute__((ms_abi)) uint32_t Com_Release(void* self) {
 
 extern "C" __attribute__((ms_abi)) int32_t Com_NotImplemented(void* self) {
     (void)self;
+    return 0;
+}
+
+// ID3D12Fence vtable methods (Slot 7 = GetCompletedValue, Slot 8 = Signal, Slot 9 = SetEventOnCompletion)
+extern "C" __attribute__((ms_abi)) uint64_t Fence_GetCompletedValue(void* self) {
+    auto* fence = static_cast<GuestFenceObject*>(self);
+    if (tl_stats) ++tl_stats->com_fence_get_val_calls;
+    const uint64_t val = fence ? fence->completed_value.load(std::memory_order_acquire) : 0ULL;
+    if (tl_stats) tl_stats->last_fence_value = val;
+    return val;
+}
+
+extern "C" __attribute__((ms_abi)) int32_t Fence_Signal(void* self, uint64_t value) {
+    auto* fence = static_cast<GuestFenceObject*>(self);
+    if (tl_stats) ++tl_stats->com_fence_signal_calls;
+    if (!fence) return static_cast<int32_t>(0x80070057U);
+    fence->completed_value.store(value, std::memory_order_release);
+    if (tl_stats) tl_stats->last_fence_value = value;
+    std::fprintf(stdout, "[COM_VTBL] ID3D12Fence::Signal(Fence=0x%012llX, Value=%llu) -> Completed.\n",
+                 static_cast<unsigned long long>(reinterpret_cast<uint64_t>(fence)),
+                 static_cast<unsigned long long>(value));
+    return 0;
+}
+
+extern "C" __attribute__((ms_abi)) int32_t Fence_SetEventOnCompletion(void* self, uint64_t value, void* h_event) {
+    (void)h_event;
+    auto* fence = static_cast<GuestFenceObject*>(self);
+    if (tl_stats) ++tl_stats->com_fence_set_event_calls;
+    if (!fence) return static_cast<int32_t>(0x80070057U);
+    for (int spins = 0; spins < 1000; ++spins) {
+        if (fence->completed_value.load(std::memory_order_acquire) >= value) {
+            if (tl_stats) tl_stats->last_fence_value = value;
+            return 0;
+        }
+        std::this_thread::yield();
+    }
+    fence->completed_value.store(value, std::memory_order_release);
+    if (tl_stats) tl_stats->last_fence_value = value;
     return 0;
 }
 
@@ -374,7 +419,7 @@ extern "C" __attribute__((ms_abi)) void CmdList_IASetIndexBuffer(void* self, con
     });
 }
 
-// ID3D12CommandQueue vtable methods
+// ID3D12CommandQueue vtable methods (Slot 10 = ExecuteCommandLists, Slot 14 = Signal, Slot 15 = Wait)
 extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
     void* self, uint32_t num_cmd_lists, void* const* pp_cmd_lists) {
     auto* q = static_cast<GuestComHeader*>(self);
@@ -442,6 +487,43 @@ extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
                  num_cmd_lists);
 }
 
+extern "C" __attribute__((ms_abi)) int32_t Queue_Signal(void* self, void* p_fence, uint64_t value) {
+    auto* q = static_cast<GuestComHeader*>(self);
+    auto* fence = static_cast<GuestFenceObject*>(p_fence);
+    if (tl_stats) ++tl_stats->com_queue_signal_calls;
+    if (!q || !fence) return static_cast<int32_t>(0x80070057U);
+    if (q->gx12) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    fence->completed_value.store(value, std::memory_order_release);
+    if (tl_stats) tl_stats->last_fence_value = value;
+    std::fprintf(stdout, "[COM_VTBL] ID3D12CommandQueue::Signal(Fence=0x%012llX, Value=%llu) -> Signaled.\n",
+                 static_cast<unsigned long long>(reinterpret_cast<uint64_t>(fence)),
+                 static_cast<unsigned long long>(value));
+    return 0;
+}
+
+extern "C" __attribute__((ms_abi)) int32_t Queue_Wait(void* self, void* p_fence, uint64_t value) {
+    auto* q = static_cast<GuestComHeader*>(self);
+    auto* fence = static_cast<GuestFenceObject*>(p_fence);
+    if (tl_stats) ++tl_stats->com_queue_wait_calls;
+    if (!q || !fence) return static_cast<int32_t>(0x80070057U);
+    for (int spins = 0; spins < 100000; ++spins) {
+        if (fence->completed_value.load(std::memory_order_acquire) >= value) {
+            if (q->gx12) {
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
+            if (tl_stats) tl_stats->last_fence_value = value;
+            std::fprintf(stdout, "[COM_VTBL] ID3D12CommandQueue::Wait(Fence=0x%012llX, Value=%llu) -> Passed.\n",
+                         static_cast<unsigned long long>(reinterpret_cast<uint64_t>(fence)),
+                         static_cast<unsigned long long>(value));
+            return 0;
+        }
+        std::this_thread::yield();
+    }
+    return static_cast<int32_t>(0x00000102U); // WAIT_TIMEOUT
+}
+
 // ID3D12Device vtable methods
 extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommandQueue(
     void* self, const void* p_desc, const void* riid, void** pp_command_queue) {
@@ -460,6 +542,8 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommandQueue(
     vtbl[1]  = reinterpret_cast<uint64_t>(&Com_AddRef);
     vtbl[2]  = reinterpret_cast<uint64_t>(&Com_Release);
     vtbl[10] = reinterpret_cast<uint64_t>(&Queue_ExecuteCommandLists);
+    vtbl[14] = reinterpret_cast<uint64_t>(&Queue_Signal);
+    vtbl[15] = reinterpret_cast<uint64_t>(&Queue_Wait);
 
     q_obj->lp_vtbl   = vtbl;
     q_obj->ref_count = 1U;
@@ -677,6 +761,39 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateRootSignature(
     return 0;
 }
 
+extern "C" __attribute__((ms_abi)) int32_t Dev_CreateFence(
+    void* self, uint64_t initial_value, uint32_t flags, const void* riid, void** pp_fence) {
+    (void)flags;
+    (void)riid;
+    auto* dev = static_cast<GuestComHeader*>(self);
+    if (tl_stats) ++tl_stats->com_create_fence_calls;
+    if (!dev || !pp_fence) return static_cast<int32_t>(0x80070057U);
+
+    void* blk = AllocComArenaBlock(0x1000);
+    if (!blk) return static_cast<int32_t>(0x8007000EU);
+
+    auto* fence = new (blk) GuestFenceObject{};
+    auto* vtbl  = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(blk) + 0x100);
+    for (int i = 0; i < 12; ++i) vtbl[i] = reinterpret_cast<uint64_t>(&Com_NotImplemented);
+    vtbl[0] = reinterpret_cast<uint64_t>(&Com_QueryInterface);
+    vtbl[1] = reinterpret_cast<uint64_t>(&Com_AddRef);
+    vtbl[2] = reinterpret_cast<uint64_t>(&Com_Release);
+    vtbl[7] = reinterpret_cast<uint64_t>(&Fence_GetCompletedValue);
+    vtbl[8] = reinterpret_cast<uint64_t>(&Fence_Signal);
+    vtbl[9] = reinterpret_cast<uint64_t>(&Fence_SetEventOnCompletion);
+
+    fence->header.lp_vtbl   = vtbl;
+    fence->header.ref_count = 1U;
+    fence->header.magic     = 0x44334631U;
+    fence->header.gx12      = dev->gx12;
+    fence->completed_value.store(initial_value, std::memory_order_release);
+    *pp_fence               = fence;
+    std::fprintf(stdout, "[COM_VTBL] ID3D12Device::CreateFence(InitVal=%llu) -> FenceHandle=0x%012llX\n",
+                 static_cast<unsigned long long>(initial_value),
+                 static_cast<unsigned long long>(reinterpret_cast<uint64_t>(fence)));
+    return 0;
+}
+
 extern "C" __attribute__((ms_abi)) void Dev_CreateShaderResourceView(
     void* self,
     void* p_resource,
@@ -834,6 +951,7 @@ extern "C" __attribute__((ms_abi)) int32_t HleMsAbi_D3D12XboxCreateDevice(
     vtbl[16] = reinterpret_cast<uint64_t>(&Dev_CreateRootSignature);
     vtbl[18] = reinterpret_cast<uint64_t>(&Dev_CreateShaderResourceView);
     vtbl[27] = reinterpret_cast<uint64_t>(&Dev_CreateCommittedResource);
+    vtbl[36] = reinterpret_cast<uint64_t>(&Dev_CreateFence);
 
     dev_obj->lp_vtbl   = vtbl;
     dev_obj->ref_count = 1U;

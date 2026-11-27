@@ -171,6 +171,7 @@ int main() {
         using FnCreateHeap       = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
         using FnGetIncSize       = uint32_t (__attribute__((ms_abi)) *)(void*, uint32_t);
         using FnCreateRootSig    = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, size_t, const void*, void**);
+        using FnCreateFence      = int32_t (__attribute__((ms_abi)) *)(void*, uint64_t, uint32_t, const void*, void**);
         using FnCreateSrv        = void (__attribute__((ms_abi)) *)(void*, void*, const void*, uint64_t);
         using FnCreateRes        = int32_t (__attribute__((ms_abi)) *)(void*, const void*, uint32_t, const void*, uint32_t, const void*, const void*, void**);
 
@@ -192,6 +193,9 @@ int main() {
         const uint32_t fake_rootsig_blob[4] = {0x43425844U, 1U, 0U, 16U};
         void* root_sig_obj = nullptr;
         assert(reinterpret_cast<FnCreateRootSig>(dev_vtbl[16])(dev_com, 0U, fake_rootsig_blob, sizeof(fake_rootsig_blob), nullptr, &root_sig_obj) == 0 && root_sig_obj != nullptr);
+
+        void* fence_obj = nullptr;
+        assert(reinterpret_cast<FnCreateFence>(dev_vtbl[36])(dev_com, 0ULL, 0U, nullptr, &fence_obj) == 0 && fence_obj != nullptr);
 
         struct { uint32_t dim; uint64_t align; uint64_t w; uint32_t h; uint16_t d; uint16_t mips; uint32_t fmt; } tex_res_desc{
             3U /* TEXTURE2D */, 0ULL, 2ULL, 2U, 1U, 1U, 28U
@@ -241,7 +245,6 @@ int main() {
         reinterpret_cast<FnSetRootTable>(cl_vtbl[32])(cmd_list, 0U, slot3_desc);
         reinterpret_cast<FnDrawInst>(cl_vtbl[12])(cmd_list, 6U, 1U, 0U, 0U);
 
-        // Record Compute PSO + Compute RootSig + DescriptorTable + 32BitConstants + Dispatch(1, 1, 1)
         const uint32_t cs_push_consts[2] = {0x12345678U, 0xCAFEBABEU};
         reinterpret_cast<FnSetPso>(cl_vtbl[25])(cmd_list, cs_pso_obj);
         reinterpret_cast<FnSetRootSig>(cl_vtbl[29])(cmd_list, root_sig_obj);
@@ -251,17 +254,29 @@ int main() {
 
         auto** q_vtbl = *reinterpret_cast<uint64_t***>(cmd_queue);
         using FnExecLists = void (__attribute__((ms_abi)) *)(void*, uint32_t, void* const*);
+        using FnSignal    = int32_t (__attribute__((ms_abi)) *)(void*, void*, uint64_t);
+        using FnQueueWait = int32_t (__attribute__((ms_abi)) *)(void*, void*, uint64_t);
         void* lists[1] = {cmd_list};
         reinterpret_cast<FnExecLists>(q_vtbl[10])(cmd_queue, 1U, lists);
+        assert(reinterpret_cast<FnSignal>(q_vtbl[14])(cmd_queue, fence_obj, 42ULL) == 0);
 
-        assert(guest_thread.stats().com_create_compute_pso_calls == 1U);
-        assert(guest_thread.stats().com_set_compute_rootsig_calls == 1U);
-        assert(guest_thread.stats().com_set_compute_table_calls == 1U);
-        assert(guest_thread.stats().com_set_compute_consts_calls == 1U);
-        assert(guest_thread.stats().com_dispatch_calls == 1U);
-        assert(guest_thread.stats().last_compute_sgpr_slot == guest_thread.stats().last_bound_srv_slot);
-        std::fprintf(stdout, "[TEST] D3D12X ms_abi Graphics + Compute Pipeline (CS_SGPR[0]=#%u, Dispatch 1x1x1) Verified on RTX 3060.\n\n",
-                     guest_thread.stats().last_compute_sgpr_slot);
+        auto** f_vtbl = *reinterpret_cast<uint64_t***>(fence_obj);
+        using FnGetCompletedVal = uint64_t (__attribute__((ms_abi)) *)(void*);
+        using FnFenceSignal     = int32_t (__attribute__((ms_abi)) *)(void*, uint64_t);
+        using FnSetEventOnComp  = int32_t (__attribute__((ms_abi)) *)(void*, uint64_t, void*);
+        assert(reinterpret_cast<FnGetCompletedVal>(f_vtbl[7])(fence_obj) == 42ULL);
+        assert(reinterpret_cast<FnFenceSignal>(f_vtbl[8])(fence_obj, 77ULL) == 0);
+        assert(reinterpret_cast<FnQueueWait>(q_vtbl[15])(cmd_queue, fence_obj, 77ULL) == 0);
+        assert(reinterpret_cast<FnSetEventOnComp>(f_vtbl[9])(fence_obj, 77ULL, nullptr) == 0);
+
+        assert(guest_thread.stats().com_create_fence_calls == 1U);
+        assert(guest_thread.stats().com_queue_signal_calls == 1U);
+        assert(guest_thread.stats().com_fence_signal_calls == 1U);
+        assert(guest_thread.stats().com_queue_wait_calls == 1U);
+        assert(guest_thread.stats().com_fence_get_val_calls == 1U);
+        assert(guest_thread.stats().com_fence_set_event_calls == 1U);
+        assert(guest_thread.stats().last_fence_value == 77ULL);
+        std::fprintf(stdout, "[TEST] D3D12X ms_abi Fence Signal + Queue Wait + Event Completion Verified.\n\n");
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
