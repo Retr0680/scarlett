@@ -1,4 +1,6 @@
 #include "scarlett/gx12/gx12_device.hpp"
+#include "scarlett/gx12/gx12_display.hpp"
+#include <cstring>
 #include <cstdio>
 
 namespace scarlett::gx12 {
@@ -119,5 +121,69 @@ uint32_t Gx12Context::AllocateBindlessSrvSlot(D3D12_CPU_DESCRIPTOR_HANDLE* out_c
     return idx;
 }
 
+void Gx12Context::SetComputeRoot32BitConstants(
+    uint32_t root_parameter_index,
+    uint32_t num_32bit_values,
+    const void* src_data,
+    uint32_t dest_offset_in_32bit_values) noexcept {
+    (void)root_parameter_index;
+    if (!src_data || num_32bit_values == 0) return;
+    const auto* words = static_cast<const uint32_t*>(src_data);
+    for (uint32_t i = 0; i < num_32bit_values; ++i) {
+        const size_t sgpr_idx = static_cast<size_t>(dest_offset_in_32bit_values) + i;
+        if (sgpr_idx < compute_sgpr_bank_.size()) {
+            compute_sgpr_bank_[sgpr_idx] = words[i];
+        }
+    }
 }
 
+bool Gx12Context::DispatchCompute(
+    uint32_t thread_group_count_x,
+    uint32_t thread_group_count_y,
+    uint32_t thread_group_count_z,
+    std::vector<uint32_t>& vgpr_inout,
+    bool* out_cache_hit) {
+    if (!display_engine_ || bound_compute_microcode_.empty()) {
+        return false;
+    }
+    return display_engine_->ExecuteGuestComputeDispatch(
+        bound_compute_microcode_,
+        thread_group_count_x,
+        thread_group_count_y,
+        thread_group_count_z,
+        compute_sgpr_bank_,
+        vgpr_inout,
+        out_cache_hit);
+}
+
+
+uint32_t Gx12Context::RegisterRdna2Texture(
+    const Rdna2TextureDescriptor& t_desc,
+    const void* override_pixel_data,
+    size_t override_byte_size) {
+    const uint32_t width  = (t_desc.word2 & 0x3FFFu) + 1u;
+    const uint32_t height = ((t_desc.word2 >> 14) & 0x3FFFu) + 1u;
+    const uint32_t slot   = next_bindless_idx_.fetch_add(1, std::memory_order_relaxed);
+    if (global_srv_uav_heap_) {
+        D3D12_CPU_DESCRIPTOR_HANDLE base = global_srv_uav_heap_->GetCPUDescriptorHandleForHeapStart();
+        base.ptr += static_cast<SIZE_T>(slot) * srv_descriptor_size_;
+    }
+
+    const uint64_t guest_va = static_cast<uint64_t>(t_desc.base_address_256b) << 8;
+    const size_t expected_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    const void* src_pixels = override_pixel_data ? override_pixel_data : reinterpret_cast<const void*>(guest_va);
+    const size_t byte_size = (override_byte_size > 0) ? override_byte_size : expected_bytes;
+
+    if (display_engine_ && src_pixels && byte_size >= expected_bytes) {
+        if (!display_engine_->RegisterBindlessTexture2D(
+                slot, width, height, VK_FORMAT_R8G8B8A8_UNORM, src_pixels, expected_bytes)) {
+            return 0;
+        }
+    }
+    std::fprintf(stdout,
+                 "[GX12_T#] Bound Guest T# (GuestVA=0x%012llX, %ux%u) -> Bindless Slot #%u.\n",
+                 static_cast<unsigned long long>(guest_va), width, height, slot);
+    return slot;
+}
+
+} // namespace scarlett::gx12

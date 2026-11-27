@@ -7,6 +7,8 @@
 #include <atomic>
 #include <memory>
 #include <vector>
+#include <span>
+#include <unordered_map>
 
 namespace scarlett::gx12 {
 
@@ -42,6 +44,21 @@ struct D3D12XBOX_PRESENT_PARAMETERS {
 };
 static_assert(sizeof(D3D12XBOX_PRESENT_PARAMETERS) == 0x10,
               "D3D12XBOX_PRESENT_PARAMETERS ABI layout mismatch");
+
+struct BindlessTextureResource {
+    VkImage        image      = VK_NULL_HANDLE;
+    VkDeviceMemory memory     = VK_NULL_HANDLE;
+    VkImageView    view       = VK_NULL_HANDLE;
+    uint32_t       width      = 0;
+    uint32_t       height     = 0;
+    VkFormat       format     = VK_FORMAT_R8G8B8A8_UNORM;
+    size_t         vram_bytes = 0;
+};
+
+struct CachedComputePipeline {
+    VkShaderModule shader_module = VK_NULL_HANDLE;
+    VkPipeline     pipeline      = VK_NULL_HANDLE;
+};
 
 class ScarlettDisplayEngine {
 public:
@@ -91,6 +108,23 @@ public:
         const std::vector<uint32_t>& sgpr_init,
         std::vector<uint32_t>& vgpr_inout) const;
 
+    [[nodiscard]] bool RegisterBindlessTexture2D(
+        uint32_t slot,
+        uint32_t width,
+        uint32_t height,
+        VkFormat format,
+        const void* pixel_data,
+        size_t byte_size);
+
+    [[nodiscard]] bool ExecuteGuestComputeDispatch(
+        std::span<const uint32_t> rdna2_microcode,
+        uint32_t group_x,
+        uint32_t group_y,
+        uint32_t group_z,
+        const std::vector<uint32_t>& sgpr_state,
+        std::vector<uint32_t>& vgpr_inout,
+        bool* out_cache_hit = nullptr);
+
 private:
     bool InitVulkanBackend(uint32_t width, uint32_t height);
     void ShutdownVulkanBackend();
@@ -116,6 +150,11 @@ private:
     VkSemaphore                         vk_image_available_sem_   = VK_NULL_HANDLE;
     VkSemaphore                         vk_render_finished_sem_   = VK_NULL_HANDLE;
     VkFence                             vk_in_flight_fence_       = VK_NULL_HANDLE;
+    VkPipelineLayout                    vk_bindless_pipe_layout_  = VK_NULL_HANDLE;
+    VkDescriptorSetLayout               vk_bindless_dsl_[3]       = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkSampler                           vk_default_bindless_sampler_ = VK_NULL_HANDLE;
+    std::unordered_map<uint32_t, BindlessTextureResource> bindless_textures_;
+    std::unordered_map<uint64_t, CachedComputePipeline> compute_pipeline_cache_;
     std::unique_ptr<VramBudgetManager>  vk_vram_budget_;
 
     ID3D12Device10*                     device_                   = nullptr;

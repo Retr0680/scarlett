@@ -78,6 +78,8 @@ SpirvCompileResult DxilSpirvCompiler::CompileHlslToSpirv(
 
     LPCWSTR args[] = {
         L"-spirv",
+        L"-fvk-bind-resource-heap", L"0", L"1",
+        L"-fvk-bind-sampler-heap", L"0", L"2",
         L"-T",
         target_profile.c_str(),
         L"-E",

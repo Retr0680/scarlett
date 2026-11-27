@@ -170,7 +170,7 @@ int main() {
         "    if (any(EXEC != 0)) {\n"
         "        Texture2D<float4> tex_4 = ResourceDescriptorHeap[s17];\n"
         "        SamplerState samp_4 = SamplerDescriptorHeap[s19 >> 16];\n"
-        "        float4 v0_rgba = tex_4.SampleLevel(samp_4, float2(v4, v5), 0.0f);\n"
+        "        v0_rgba = tex_4.SampleLevel(samp_4, float2(v4, v5), 0.0f);\n"
         "    } else {\n"
         "        EXEC = s4_s5 & ~EXEC;\n"
         "    }\n"
@@ -185,28 +185,105 @@ int main() {
     assert(spv_res.success && !spv_res.spirv_words.empty() && spv_res.spirv_words[0] == 0x07230203u);
     VkShaderModule vk_module = display.CreateShaderModuleFromSpirv(spv_res.spirv_words);
     assert(vk_module != VK_NULL_HANDLE);
+
+    const uint32_t slot1_texels[4] = {0xFF8040FFu, 0xFF8040FFu, 0xFF8040FFu, 0xFF8040FFu};
+    assert(display.RegisterBindlessTexture2D(1, 2, 2, VK_FORMAT_R8G8B8A8_UNORM, slot1_texels, sizeof(slot1_texels)));
+
     std::vector<uint32_t> sgpr_bank(128, 0u);
-    sgpr_bank[17]  = 0xDEADBEEFu;
-    sgpr_bank[19]  = 0x1337C0DEu;
-    sgpr_bank[106] = 0x00000000u; // EXEC mask = 0 -> takes else reconvergence branch cleanly without unbound texture fetch
-    sgpr_bank[107] = 0x00000000u;
+    sgpr_bank[17]  = 1u;          // ResourceDescriptorHeap[1]
+    sgpr_bank[19]  = (1u << 16);  // SamplerDescriptorHeap[1] (s19 >> 16 == 1)
+    sgpr_bank[106] = 0xFFFFFFFFu; // Wave64 EXEC active mask (low 32 lanes)
+    sgpr_bank[107] = 0xFFFFFFFFu; // Wave64 EXEC active mask (high 32 lanes)
 
     std::vector<uint32_t> vgpr_bank(64 * 4, 0u);
+    for (uint32_t lane = 0; lane < 64; ++lane) {
+        float u = 0.5f, v = 0.5f;
+        std::memcpy(&vgpr_bank[lane * 4 + 0], &u, sizeof(float));
+        std::memcpy(&vgpr_bank[lane * 4 + 1], &v, sizeof(float));
+    }
+
     bool dispatched = display.DispatchWave64ComputeShader(
         vk_module, "ScarlettWave64ComputeMain", sgpr_bank, vgpr_bank);
     assert(dispatched);
-    const uint32_t expected_xor = 0xDEADBEEFu ^ 0x1337C0DEu;
-    std::fprintf(stdout, "[GX12_COMPUTE] Readback lane[0] = {0x%08X, 0x%08X, 0x%08X, 0x%08X} (expected 0x%08X)\n", vgpr_bank[0], vgpr_bank[1], vgpr_bank[2], vgpr_bank[3], expected_xor);
-    for (uint32_t lane = 0; lane < 64; ++lane) {
-        assert(vgpr_bank[lane * 4 + 2] == expected_xor);
-    }
+    float sampled_rgba[4]{};
+    std::memcpy(sampled_rgba, &vgpr_bank[0], sizeof(sampled_rgba));
     std::fprintf(stdout,
-                 "[TEST] RTX 3060 Wave64 Compute Dispatch & VGPR Readback Verified (lane[0]=0x%08X, lane[63]=0x%08X).\n",
-                 vgpr_bank[2], vgpr_bank[63 * 4 + 2]);
+                 "[GX12_MIMG] RTX 3060 Bindless SampleLevel Readback = {%.4f, %.4f, %.4f, %.4f}\n",
+                 sampled_rgba[0], sampled_rgba[1], sampled_rgba[2], sampled_rgba[3]);
+    assert(sampled_rgba[0] > 0.99f && sampled_rgba[1] > 0.24f && sampled_rgba[1] < 0.26f &&
+           sampled_rgba[2] > 0.49f && sampled_rgba[2] < 0.51f && sampled_rgba[3] > 0.99f);
+
     vkDestroyShaderModule(display.Device(), vk_module, nullptr);
     std::fprintf(stdout,
-                 "[TEST] End-to-End RDNA2 HLSL -> SPIR-V (%zu words, magic=0x%08X) -> VkShaderModule OK on RTX 3060.\n",
-                 spv_res.spirv_words.size(), spv_res.spirv_words[0]);
+                 "[TEST] End-to-End RDNA2 MIMG Bindless Texture Sampling -> SPIR-V (%zu words) -> RTX 3060 OK.\n",
+                 spv_res.spirv_words.size());
+
+    // Verify D3D12X Command List Compute Dispatch -> RDNA2 Shader Cache (Miss -> Hit) on RTX 3060
+    scarlett::gx12::Gx12Context gx12_ctx;
+    gx12_ctx.AttachDisplayEngine(&display);
+    scarlett::gx12::Rdna2TextureDescriptor guest_t_desc1{};
+    guest_t_desc1.base_address_256b = 0x020000010000ULL >> 8;
+    guest_t_desc1.word2 = (1u) | (1u << 14); // 2x2
+    const uint32_t bound_slot1 = gx12_ctx.RegisterRdna2Texture(guest_t_desc1, slot1_texels, sizeof(slot1_texels));
+    assert(bound_slot1 == 1u);
+    const uint32_t guest_rdna2_isa[] = {
+        0xBEA40005u, 0x00000000u, // s_and_saveexec_b64
+        0xF0881F00u, 0x00820004u, // image_sample_lz v[0:3], v[4:5], s[8:15], s[16:19]
+        0xBF800002u, 0x00000000u, // s_branch
+        0x801F0004u, 0x00000000u, // s_andn2_b64
+        0xBF8C000Cu, 0x00000000u  // s_endpgm
+    };
+    gx12_ctx.SetComputeShaderMicrocode(guest_rdna2_isa);
+    const uint32_t s17_val = 1u;
+    const uint32_t s19_val = (1u << 16);
+    const uint32_t exec_mask[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    gx12_ctx.SetComputeRoot32BitConstants(0, 1, &s17_val, 17);
+    gx12_ctx.SetComputeRoot32BitConstants(0, 1, &s19_val, 19);
+    gx12_ctx.SetComputeRoot32BitConstants(0, 2, exec_mask, 106);
+
+    std::vector<uint32_t> d3d12x_vgprs(64 * 4, 0u);
+    for (uint32_t lane = 0; lane < 64; ++lane) {
+        float u = 0.5f, v = 0.5f;
+        std::memcpy(&d3d12x_vgprs[lane * 4 + 0], &u, sizeof(float));
+        std::memcpy(&d3d12x_vgprs[lane * 4 + 1], &v, sizeof(float));
+    }
+
+    bool was_cache_hit = true;
+    assert(gx12_ctx.DispatchCompute(1, 1, 1, d3d12x_vgprs, &was_cache_hit));
+    assert(!was_cache_hit); // First dispatch compiles & caches
+
+    assert(gx12_ctx.DispatchCompute(1, 1, 1, d3d12x_vgprs, &was_cache_hit));
+    assert(was_cache_hit);  // Second dispatch hits cached VkPipeline
+    float slot1_rgba[4]{};
+    std::memcpy(slot1_rgba, &d3d12x_vgprs[0], sizeof(slot1_rgba));
+
+    // Register a second guest RDNA2 T# texture ({64, 255, 192, 255}) into ResourceDescriptorHeap[2] via Gx12Context
+    scarlett::gx12::Rdna2TextureDescriptor guest_t_desc2{};
+    guest_t_desc2.base_address_256b = 0x020000020000ULL >> 8;
+    guest_t_desc2.word2 = (1u) | (1u << 14); // 2x2
+    const uint32_t slot2_texels[4] = {0xFFC0FF40u, 0xFFC0FF40u, 0xFFC0FF40u, 0xFFC0FF40u};
+    const uint32_t bound_slot2 = gx12_ctx.RegisterRdna2Texture(guest_t_desc2, slot2_texels, sizeof(slot2_texels));
+    assert(bound_slot2 == 2u);
+
+    // Switch s17 -> 2 and dispatch again (hits cached VkPipeline, samples ResourceDescriptorHeap[2])
+    gx12_ctx.SetComputeRoot32BitConstants(0, 1, &bound_slot2, 17);
+    assert(gx12_ctx.DispatchCompute(1, 1, 1, d3d12x_vgprs, &was_cache_hit));
+    assert(was_cache_hit);
+    float slot2_rgba[4]{};
+    std::memcpy(slot2_rgba, &d3d12x_vgprs[0], sizeof(slot2_rgba));
+    assert(slot2_rgba[0] > 0.24f && slot2_rgba[0] < 0.26f && slot2_rgba[1] > 0.99f &&
+           slot2_rgba[2] > 0.74f && slot2_rgba[2] < 0.76f && slot2_rgba[3] > 0.99f);
+    std::fprintf(stdout,
+                 "[TEST] Guest T# -> ResourceDescriptorHeap[2] MIMG RGBA {%.4f, %.4f, %.4f, %.4f} Verified on RTX 3060.\n",
+                 slot2_rgba[0], slot2_rgba[1], slot2_rgba[2], slot2_rgba[3]);
+
+    float d3d12x_rgba[4]{};
+    std::memcpy(d3d12x_rgba, slot1_rgba, sizeof(d3d12x_rgba));
+    assert(d3d12x_rgba[0] > 0.99f && d3d12x_rgba[1] > 0.24f && d3d12x_rgba[1] < 0.26f &&
+           d3d12x_rgba[2] > 0.49f && d3d12x_rgba[2] < 0.51f && d3d12x_rgba[3] > 0.99f);
+    std::fprintf(stdout,
+                 "[TEST] D3D12X DispatchCompute -> Shader Cache (Miss -> Hit) & MIMG RGBA {%.4f, %.4f, %.4f, %.4f} Verified.\n",
+                 d3d12x_rgba[0], d3d12x_rgba[1], d3d12x_rgba[2], d3d12x_rgba[3]);
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;

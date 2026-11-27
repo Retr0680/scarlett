@@ -9,8 +9,11 @@
 #include <array>
 #include <mutex>
 #include <vector>
+#include <span>
 
 namespace scarlett::gx12 {
+
+class ScarlettDisplayEngine;
 
 using Microsoft::WRL::ComPtr;
 
@@ -81,6 +84,34 @@ public:
     // Allocates a slot in the global 1M SM 6.6 Bindless Resource Heap and returns the heap index
     uint32_t AllocateBindlessSrvSlot(D3D12_CPU_DESCRIPTOR_HANDLE* out_cpu_handle);
 
+    // Parses an RDNA2 T# Image Descriptor, allocates a bindless SRV slot, and uploads guest texels to Vulkan 1.3 ResourceDescriptorHeap
+    [[nodiscard]] uint32_t RegisterRdna2Texture(
+        const Rdna2TextureDescriptor& t_desc,
+        const void* override_pixel_data = nullptr,
+        size_t override_byte_size = 0);
+
+    void AttachDisplayEngine(ScarlettDisplayEngine* display_engine) noexcept {
+        display_engine_ = display_engine;
+    }
+
+    // D3D12X Compute Command List ABI equivalents (Root Constants -> SGPRs, PSO Microcode, Dispatch)
+    void SetComputeRoot32BitConstants(
+        uint32_t root_parameter_index,
+        uint32_t num_32bit_values,
+        const void* src_data,
+        uint32_t dest_offset_in_32bit_values) noexcept;
+
+    void SetComputeShaderMicrocode(std::span<const uint32_t> rdna2_microcode) {
+        bound_compute_microcode_.assign(rdna2_microcode.begin(), rdna2_microcode.end());
+    }
+
+    [[nodiscard]] bool DispatchCompute(
+        uint32_t thread_group_count_x,
+        uint32_t thread_group_count_y,
+        uint32_t thread_group_count_z,
+        std::vector<uint32_t>& vgpr_inout,
+        bool* out_cache_hit = nullptr);
+
     [[nodiscard]] ID3D12Device10* GetHostDevice() const noexcept { return device_.Get(); }
     [[nodiscard]] ID3D12DescriptorHeap* GetGlobalResourceHeap() const noexcept { return global_srv_uav_heap_.Get(); }
 
@@ -98,6 +129,9 @@ private:
     std::vector<ComPtr<ID3D12Heap>>  imported_heaps_;
     std::vector<ComPtr<ID3D12Resource>> placed_buffers_;
     std::unique_ptr<GpuPageMapping[]> page_table_;
+    ScarlettDisplayEngine*           display_engine_ = nullptr;
+    std::vector<uint32_t>            compute_sgpr_bank_ = std::vector<uint32_t>(128, 0u);
+    std::vector<uint32_t>            bound_compute_microcode_;
     VramBudgetManager vram_budget_; // Added line
     uint64_t frame_index_ = 0; // Added line
 };
