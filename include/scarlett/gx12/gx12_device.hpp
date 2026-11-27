@@ -1,4 +1,5 @@
 #pragma once
+#include "scarlett/gx12/vram_budget.hpp"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d12.h>
@@ -97,6 +98,9 @@ private:
     std::vector<ComPtr<ID3D12Heap>>  imported_heaps_;
     std::vector<ComPtr<ID3D12Resource>> placed_buffers_;
     std::unique_ptr<GpuPageMapping[]> page_table_;
+    VramBudgetManager vram_budget_; // Added line
+    uint64_t frame_index_ = 0; // Added line
 };
 
 }
+

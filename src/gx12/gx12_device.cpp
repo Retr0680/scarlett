@@ -49,9 +49,14 @@ HRESULT Gx12Context::Initialize(
 HRESULT Gx12Context::RegisterGraphicsMemoryRange(void* guest_cpu_va, size_t size_bytes) {
     std::scoped_lock lock(heap_mutex_);
 
+    if (!vram_budget_.TryReserveBudget(reinterpret_cast<uint64_t>(guest_cpu_va), size_bytes, frame_index_++)) {
+        std::fprintf(stderr, "[GX12] 5.0 GB VRAM ceiling reached, failed to reserve %zu bytes\n", size_bytes);
+        return E_OUTOFMEMORY;
+    }
+
     ComPtr<ID3D12Heap> host_heap;
     HRESULT hr = device_->OpenExistingHeapFromAddress(guest_cpu_va, IID_PPV_ARGS(&host_heap));
-        if (FAILED(hr)) {
+    if (FAILED(hr)) {
         std::fprintf(stderr, "[GX12] OpenExistingHeapFromAddress(%p, %zu) failed: 0x%08X\n",
                      guest_cpu_va, size_bytes, static_cast<unsigned int>(hr));
         return hr;
@@ -115,3 +120,4 @@ uint32_t Gx12Context::AllocateBindlessSrvSlot(D3D12_CPU_DESCRIPTOR_HANDLE* out_c
 }
 
 }
+
