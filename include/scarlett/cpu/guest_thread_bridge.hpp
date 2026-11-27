@@ -57,6 +57,7 @@ struct HleBridgeStats {
     uint32_t com_reset_cmdlist_calls       = 0;
     uint32_t com_reset_allocator_calls     = 0;
     uint32_t com_swapchain_present_calls   = 0;
+    uint32_t com_factory_create_swapchain_calls = 0;
     uint32_t com_execute_cmdlists_calls     = 0;
     uint32_t last_bound_srv_slot            = 0;
     uint32_t last_sgpr_bound_slot           = 0;
@@ -69,6 +70,8 @@ struct HleBridgeStats {
 };
 
 void* CreateGuestSwapChain(scarlett::gx12::Gx12Context* gx12, uint32_t buffer_count = 3U);
+
+void* CreateGuestDxgiFactory(scarlett::gx12::Gx12Context* gx12);
 
 class GuestThreadContext {
 public:

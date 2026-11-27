@@ -537,6 +537,29 @@ extern "C" __attribute__((ms_abi)) int32_t SwapChain_Present(void* self, uint32_
                  sync_interval, flags);
     return 0;
 }
+struct GuestDxgiFactoryObject {
+    GuestComHeader header;
+};
+
+extern "C" __attribute__((ms_abi)) int32_t Factory_CreateSwapChain(void* self, void* device_or_queue, const void* swapchain_desc, void** pp_swapchain) {
+    (void)device_or_queue;
+    auto* factory = static_cast<GuestDxgiFactoryObject*>(self);
+    if (tl_stats) ++tl_stats->com_factory_create_swapchain_calls;
+    if (!factory || !factory->header.gx12 || !pp_swapchain) return static_cast<int32_t>(0x80070057U);
+    uint32_t buffer_count = 3U;
+    if (swapchain_desc) {
+        const uint32_t desc_count = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(swapchain_desc) + 12U);
+        if (desc_count >= 1U && desc_count <= 16U) buffer_count = desc_count;
+    }
+    void* sc = CreateGuestSwapChain(factory->header.gx12, buffer_count);
+    if (!sc) return static_cast<int32_t>(0x8007000EU);
+    *pp_swapchain = sc;
+    std::fprintf(stdout, "[COM_VTBL] IDXGIFactory::CreateSwapChain(Factory=0x%012llX, SwapChain=0x%012llX, Buffers=%u) -> OK.\n",
+                 static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(factory))),
+                 static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(sc))),
+                 buffer_count);
+    return 0;
+}
 // ID3D12CommandQueue vtable methods (Slot 10 = ExecuteCommandLists, Slot 14 = Signal, Slot 15 = Wait)
 extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
     void* self, uint32_t num_cmd_lists, void* const* pp_cmd_lists) {
@@ -1237,6 +1260,23 @@ void* CreateGuestSwapChain(scarlett::gx12::Gx12Context* gx12, uint32_t buffer_co
     sc->header.gx12      = gx12;
     sc->buffer_count     = buffer_count;
     return sc;
+}
+void* CreateGuestDxgiFactory(scarlett::gx12::Gx12Context* gx12) {
+    if (!gx12) return nullptr;
+    void* blk = AllocComArenaBlock(0x1000);
+    if (!blk) return nullptr;
+    auto* factory = new (blk) GuestDxgiFactoryObject{};
+    auto* vtbl    = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(blk) + 0x100);
+    for (int i = 0; i < 16; ++i) vtbl[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_NotImplemented));
+    vtbl[0]  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_QueryInterface));
+    vtbl[1]  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_AddRef));
+    vtbl[2]  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Com_Release));
+    vtbl[10] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Factory_CreateSwapChain));
+    factory->header.lp_vtbl   = vtbl;
+    factory->header.ref_count = 1U;
+    factory->header.magic     = 0x46414354U;
+    factory->header.gx12      = gx12;
+    return factory;
 }
 } // namespace scarlett::cpu
 

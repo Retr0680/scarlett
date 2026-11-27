@@ -306,12 +306,28 @@ int main() {
         assert(reinterpret_cast<FnSwapPresent>(static_cast<uintptr_t>(sc_vtbl[8]))(swap_chain, 1U, 0U) == 0);
         assert(gx12_ctx.GetPresentCount() == 3ULL);
         assert(guest_thread.stats().com_swapchain_present_calls == 1U);
+        void* dxgi_factory = scarlett::cpu::CreateGuestDxgiFactory(&gx12_ctx);
+        assert(dxgi_factory != nullptr);
+        const auto* dxgi_vtbl = *reinterpret_cast<const uint64_t* const*>(dxgi_factory);
+        using FnCreateSwapChain = int32_t (__attribute__((ms_abi)) *)(void*, void*, const void*, void**);
+        void* factory_sc = nullptr;
+        assert(reinterpret_cast<FnCreateSwapChain>(static_cast<uintptr_t>(dxgi_vtbl[10]))(dxgi_factory, nullptr, nullptr, &factory_sc) == 0);
+        assert(factory_sc != nullptr);
+        const auto* f_sc_vtbl = *reinterpret_cast<const uint64_t* const*>(factory_sc);
+        using FnSwapPresent = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t);
+        assert(reinterpret_cast<FnSwapPresent>(static_cast<uintptr_t>(f_sc_vtbl[8]))(factory_sc, 1U, 0U) == 0);
+        assert(guest_thread.stats().com_factory_create_swapchain_calls == 1U);
+        assert(guest_thread.stats().com_swapchain_present_calls == 2U);
+        assert(gx12_ctx.GetPresentCount() == 4ULL);
+        std::fprintf(stdout, "[TEST] IDXGIFactory::CreateSwapChain ms_abi Thunk (Presents=%llu, FactoryCalls=%u) Verified.\n\n",
+                     static_cast<unsigned long long>(gx12_ctx.GetPresentCount()),
+                     guest_thread.stats().com_factory_create_swapchain_calls);
         std::fprintf(stdout, "[TEST] IDXGISwapChain::Present ms_abi Thunk (Presents=%llu, Calls=%u) Verified.\n\n",
                      static_cast<unsigned long long>(gx12_ctx.GetPresentCount()),
                      guest_thread.stats().com_swapchain_present_calls);
-        assert(gx12_ctx.GetFramePacingWaits() == 3ULL);
-        assert(gx12_ctx.GetCurrentFrameIndex() == 0U);
-        assert(gx12_ctx.GetCurrentFrameIndex() == 0U);
+        assert(gx12_ctx.GetFramePacingWaits() == 4ULL);
+        assert(gx12_ctx.GetCurrentFrameIndex() == 1U);
+        assert(gx12_ctx.GetCurrentFrameIndex() == 1U);
         std::fprintf(stdout, "[TEST] Swapchain Present & Frame Pacing (Presents=%llu, Waits=%llu, FrameIdx=%u) Verified.\n\n", static_cast<unsigned long long>(gx12_ctx.GetPresentCount()), static_cast<unsigned long long>(gx12_ctx.GetFramePacingWaits()), gx12_ctx.GetCurrentFrameIndex());
         std::fprintf(stdout, "[TEST] Multi-Frame Fence (F1=77 -> F2=120/155) + Allocator/CmdList Reset Verified.\n\n");
 
