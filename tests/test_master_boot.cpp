@@ -334,10 +334,153 @@ int main() {
         std::fprintf(stdout, "[TEST] D3D12CreateDevice ms_abi Thunk (Dev=0x%012llX, Calls=%u) Verified.\n\n",
                      static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(d3d12_dev))),
                      guest_thread.stats().hle_create_d3d12_device_calls);
+        // Build minimal synthetic PE32+ image importing d3d12.dll!D3D12CreateDevice and dxgi.dll!CreateDXGIFactory1
+        auto build_dx_pe32plus = []() -> std::vector<uint8_t> {
+            const uint32_t header_size = 0x200U;
+            const uint32_t text_rva    = 0x1000U;
+            const uint32_t rdata_rva   = 0x2000U;
+            const uint32_t sec_size    = 0x200U;
+            std::vector<uint8_t> img(header_size + sec_size * 2U, 0U);
+            auto w16 = [&](size_t off, uint16_t v) { std::memcpy(img.data() + off, &v, sizeof(v)); };
+            auto w32 = [&](size_t off, uint32_t v) { std::memcpy(img.data() + off, &v, sizeof(v)); };
+            auto w64 = [&](size_t off, uint64_t v) { std::memcpy(img.data() + off, &v, sizeof(v)); };
+            // DOS header
+            w16(0x00, 0x5A4DU); // MZ
+            w32(0x3C, 0x80U);   // e_lfanew
+            // PE signature + IMAGE_FILE_HEADER (x64, 2 sections, OptionalHeaderSize=0xF0)
+            w32(0x80, 0x00004550U);
+            w16(0x84, 0x8664U);
+            w16(0x86, 2U);
+            w16(0x94, 0x00F0U);
+            // PE32+ Optional Header at 0x98
+            const size_t opt = 0x98U;
+            w16(opt + 0x00, 0x020BU); // PE32+ magic
+            w32(opt + 0x10, text_rva); // AddressOfEntryPoint
+            w64(opt + 0x18, 0x0000000140000000ULL); // ImageBase
+            w32(opt + 0x20, 0x1000U); // SectionAlignment
+            w32(opt + 0x24, 0x200U);  // FileAlignment
+            w32(opt + 0x38, 0x4000U); // SizeOfImage
+            w32(opt + 0x3C, header_size); // SizeOfHeaders
+            w32(opt + 0x5C, 16U); // NumberOfRvaAndSizes
+            // DataDirectory[1] = Import Table at opt + 0x78
+            w32(opt + 0x78, rdata_rva);
+            w32(opt + 0x7C, 60U); // 3 IMAGE_IMPORT_DESCRIPTORs (20B each)
+            // Section 0: .text at 0x188
+            const size_t s0 = 0x188U;
+            std::memcpy(img.data() + s0, ".text", 5);
+            w32(s0 + 0x08, 0x200U); w32(s0 + 0x0C, text_rva);
+            w32(s0 + 0x10, sec_size); w32(s0 + 0x14, header_size);
+            w32(s0 + 0x24, 0x60000020U);
+            // Section 1: .rdata at 0x1B0
+            const size_t s1 = 0x1B0U;
+            std::memcpy(img.data() + s1, ".rdata", 6);
+            w32(s1 + 0x08, 0x200U); w32(s1 + 0x0C, rdata_rva);
+            w32(s1 + 0x10, sec_size); w32(s1 + 0x14, header_size + sec_size);
+            w32(s1 + 0x24, 0x40000040U);
+            // .text stub (ret = 0xC3) at file offset header_size
+            img[header_size] = 0xC3U;
+            // .rdata layout starting at rdata_off = header_size + sec_size:
+            // [0x00..0x3B]: 3 import descriptors (d3d12.dll, dxgi.dll, null terminator)
+            // [0x40..0x4F]: ILT/IAT for d3d12.dll (slot0=0x2080, slot1=0)
+            // [0x50..0x5F]: ILT/IAT for dxgi.dll  (slot0=0x2090, slot1=0)
+            // [0x68..0x72]: "d3d12.dll "
+            // [0x74..0x7D]: "dxgi.dll "
+            // [0x80..0x92]: Hint(0) + "D3D12CreateDevice "
+            // [0x94..0xA7]: Hint(0) + "CreateDXGIFactory1 "
+            const size_t rd = header_size + sec_size;
+            // Desc 0: d3d12.dll
+            w32(rd + 0x00, rdata_rva + 0x40U); // OriginalFirstThunk
+            w32(rd + 0x0C, rdata_rva + 0x68U); // Name RVA
+            w32(rd + 0x10, rdata_rva + 0x40U); // FirstThunk (IAT)
+            // Desc 1: dxgi.dll
+            w32(rd + 0x14, rdata_rva + 0x50U); // OriginalFirstThunk
+            w32(rd + 0x20, rdata_rva + 0x74U); // Name RVA
+            w32(rd + 0x24, rdata_rva + 0x50U); // FirstThunk (IAT)
+            // Thunk RVAs
+            w64(rd + 0x40, static_cast<uint64_t>(rdata_rva + 0x80U));
+            w64(rd + 0x50, static_cast<uint64_t>(rdata_rva + 0x94U));
+            // Strings & Hint/Name entries
+            std::memcpy(img.data() + rd + 0x68, "d3d12.dll", 10);
+            std::memcpy(img.data() + rd + 0x74, "dxgi.dll", 9);
+            w16(rd + 0x80, 0U);
+            std::memcpy(img.data() + rd + 0x82, "D3D12CreateDevice", 18);
+            w16(rd + 0x94, 0U);
+            std::memcpy(img.data() + rd + 0x96, "CreateDXGIFactory1", 19);
+            return img;
+        };
+        scarlett::loader::PeXvcLoader import_loader;
+        guest_thread.BindDefaultHleThunks(import_loader);
+        const auto dx_pe_bytes = build_dx_pe32plus();
+        scarlett::loader::LoadedImage dx_pe_img{};
+        assert(import_loader.LoadFromMemory(dx_pe_bytes, 0x020001800000ULL, dx_pe_img));
+        const uint64_t iat_d3d12_addr = 0x020001800000ULL + 0x2000ULL + 0x40ULL;
+        const uint64_t iat_dxgi_addr  = 0x020001800000ULL + 0x2000ULL + 0x50ULL;
+        const uint64_t resolved_d3d12 = *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(iat_d3d12_addr));
+        const uint64_t resolved_dxgi  = *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(iat_dxgi_addr));
+        assert(resolved_d3d12 != 0ULL);
+        assert(resolved_dxgi != 0ULL);
+        void* pe_dev = nullptr;
+        void* pe_fac = nullptr;
+        assert(reinterpret_cast<FnD3D12CreateDevice>(static_cast<uintptr_t>(resolved_d3d12))(nullptr, 0U, nullptr, &pe_dev) == 0);
+        assert(pe_dev != nullptr);
+        assert(reinterpret_cast<FnCreateFactory1>(static_cast<uintptr_t>(resolved_dxgi))(nullptr, &pe_fac) == 0);
+        assert(pe_fac != nullptr);
+        std::fprintf(stdout, "[TEST] PeXvcLoader Import Resolution (d3d12!D3D12CreateDevice=0x%012llX, dxgi!CreateDXGIFactory1=0x%012llX) Verified.\n\n",
+                     static_cast<unsigned long long>(resolved_d3d12),
+                     static_cast<unsigned long long>(resolved_dxgi));
+        // Wrap the d3d12.dll + dxgi.dll PE32+ image inside an XVC container (msft-xvd @ 0x200, PE @ 0x1000)
+        std::vector<uint8_t> xvc_pkg(0x1000U + dx_pe_bytes.size(), 0U);
+        std::memcpy(xvc_pkg.data() + 0x200U, "msft-xvd", 8);
+        std::memcpy(xvc_pkg.data() + 0x1000U, dx_pe_bytes.data(), dx_pe_bytes.size());
+        scarlett::loader::LoadedImage xvc_dx_img{};
+        assert(import_loader.LoadFromMemory(xvc_pkg, 0x020001800000ULL, xvc_dx_img));
+        assert(xvc_dx_img.from_xvc_package);
+        assert(xvc_dx_img.imports_resolved == 2U);
+        const uint64_t xvc_resolved_d3d12 = *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(iat_d3d12_addr));
+        const uint64_t xvc_resolved_dxgi  = *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(iat_dxgi_addr));
+        assert(xvc_resolved_d3d12 == resolved_d3d12);
+        assert(xvc_resolved_dxgi == resolved_dxgi);
+        void* xvc_pe_dev = nullptr;
+        void* xvc_pe_fac = nullptr;
+        assert(reinterpret_cast<FnD3D12CreateDevice>(static_cast<uintptr_t>(xvc_resolved_d3d12))(nullptr, 0U, nullptr, &xvc_pe_dev) == 0);
+        assert(xvc_pe_dev != nullptr);
+        assert(reinterpret_cast<FnCreateFactory1>(static_cast<uintptr_t>(xvc_resolved_dxgi))(nullptr, &xvc_pe_fac) == 0);
+        assert(xvc_pe_fac != nullptr);
+        std::fprintf(stdout, "[TEST] XVC-Wrapped PE32+ Import Resolution (FromXvc=%d, Dev=0x%012llX, Fac=0x%012llX) Verified.\n\n",
+                     xvc_dx_img.from_xvc_package ? 1 : 0,
+                     static_cast<unsigned long long>(reinterpret_cast<uint64_t>(xvc_pe_dev)),
+                     static_cast<unsigned long long>(reinterpret_cast<uint64_t>(xvc_pe_fac)));
+        // Pass explicit 16-byte COM IID GUID structs (IDXGIFactory1 & ID3D12Device) as riid
+        struct GuestGuid {
+            uint32_t data1;
+            uint16_t data2;
+            uint16_t data3;
+            uint8_t  data4[8];
+        };
+        static_assert(sizeof(GuestGuid) == 16U);
+        // IID_IDXGIFactory1: {770AAE78-F26F-4DBA-A829-253C83D1B387}
+        constexpr GuestGuid kIidDxgiFactory1{0x770AAE78U, 0xF26FU, 0x4DBAU, {0xA8U, 0x29U, 0x25U, 0x3CU, 0x83U, 0xD1U, 0xB3U, 0x87U}};
+        // IID_ID3D12Device: {189819F1-1DB6-4B57-BE54-1821339B85F7}
+        constexpr GuestGuid kIidD3D12Device{0x189819F1U, 0x1DB6U, 0x4B57U, {0xBEU, 0x54U, 0x18U, 0x21U, 0x33U, 0x9BU, 0x85U, 0xF7U}};
+        using FnCreateFactory2Guid = int32_t (__attribute__((ms_abi)) *)(uint32_t, const void*, void**);
+        using FnD3D12CreateDeviceGuid = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+        void* guid_fac1 = nullptr;
+        void* guid_fac2 = nullptr;
+        void* guid_dev  = nullptr;
+        assert(reinterpret_cast<FnCreateFactory1>(reinterpret_cast<uintptr_t>(&scarlett::cpu::Hle_CreateDXGIFactory1))(&kIidDxgiFactory1, &guid_fac1) == 0);
+        assert(guid_fac1 != nullptr);
+        assert(reinterpret_cast<FnCreateFactory2Guid>(reinterpret_cast<uintptr_t>(&scarlett::cpu::Hle_CreateDXGIFactory2))(0U, &kIidDxgiFactory1, &guid_fac2) == 0);
+        assert(guid_fac2 != nullptr);
+        assert(reinterpret_cast<FnD3D12CreateDeviceGuid>(reinterpret_cast<uintptr_t>(&scarlett::cpu::Hle_D3D12CreateDevice))(nullptr, nullptr, &kIidD3D12Device, &guid_dev) == 0);
+        assert(guid_dev != nullptr);
+        std::fprintf(stdout, "[TEST] Explicit riid GUID Structs (Fac1=0x%012llX, Fac2=0x%012llX, Dev=0x%012llX) Verified.\n\n",
+                     static_cast<unsigned long long>(reinterpret_cast<uint64_t>(guid_fac1)),
+                     static_cast<unsigned long long>(reinterpret_cast<uint64_t>(guid_fac2)),
+                     static_cast<unsigned long long>(reinterpret_cast<uint64_t>(guid_dev)));
         using FnCreateDevice = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, void**);
         assert(reinterpret_cast<FnCreateDevice>(reinterpret_cast<uintptr_t>(&scarlett::cpu::HleMsAbi_D3D12XboxCreateDevice))(nullptr, 0U, nullptr, &d3d12_dev) == 0);
         assert(d3d12_dev != nullptr);
-        assert(guest_thread.stats().hle_create_d3d12_device_calls == 1U);
+        assert(guest_thread.stats().hle_create_d3d12_device_calls == 4U);
         std::fprintf(stdout, "[TEST] D3D12CreateDevice ms_abi Thunk (Dev=0x%012llX, Calls=%u) Verified.\n\n",
                      static_cast<unsigned long long>(static_cast<uintptr_t>(reinterpret_cast<uint64_t>(d3d12_dev))),
                      guest_thread.stats().hle_create_d3d12_device_calls);
