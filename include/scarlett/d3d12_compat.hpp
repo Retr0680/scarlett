@@ -1,23 +1,22 @@
 #pragma once
 #include "scarlett/win32_compat.hpp"
+#include <cstdint>
 #include <atomic>
-#include <utility>
+#include <cstring>
 
 namespace Microsoft::WRL {
 
 template <typename T>
 class ComPtr {
 public:
-    ComPtr() noexcept = default;
-    ComPtr(std::nullptr_t) noexcept : ptr_(nullptr) {}
-    explicit ComPtr(T* p) noexcept : ptr_(p) { InternalAddRef(); }
+    ComPtr() noexcept : ptr_(nullptr) {}
+    ComPtr(T* p) noexcept : ptr_(p) { InternalAddRef(); }
     ComPtr(const ComPtr& other) noexcept : ptr_(other.ptr_) { InternalAddRef(); }
     ComPtr(ComPtr&& other) noexcept : ptr_(other.ptr_) { other.ptr_ = nullptr; }
-
     ~ComPtr() noexcept { InternalRelease(); }
 
     ComPtr& operator=(const ComPtr& other) noexcept {
-        if (ptr_ != other.ptr_) {
+        if (this != &other) {
             InternalRelease();
             ptr_ = other.ptr_;
             InternalAddRef();
@@ -69,39 +68,50 @@ enum D3D_FEATURE_LEVEL : uint32_t {
 };
 
 enum DXGI_FORMAT : uint32_t {
-    DXGI_FORMAT_UNKNOWN            = 0,
-    DXGI_FORMAT_R32G32B32A32_FLOAT = 2,
-    DXGI_FORMAT_R32G32B32A32_UINT  = 3,
-    DXGI_FORMAT_R16G16B16A16_FLOAT = 10,
-    DXGI_FORMAT_R16G16B16A16_UNORM = 11,
-    DXGI_FORMAT_R10G10B10A2_UNORM  = 24,
-    DXGI_FORMAT_R11G11B10_FLOAT    = 26,
-    DXGI_FORMAT_R8G8B8A8_UNORM     = 28,
-    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB= 29,
-    DXGI_FORMAT_R8G8B8A8_UINT      = 30,
-    DXGI_FORMAT_R32_FLOAT          = 41,
-    DXGI_FORMAT_R32_UINT           = 42,
-    DXGI_FORMAT_R8_UNORM           = 61,
-    DXGI_FORMAT_R8_UINT            = 62,
-    DXGI_FORMAT_BC1_UNORM          = 71,
-    DXGI_FORMAT_BC1_UNORM_SRGB     = 72,
-    DXGI_FORMAT_BC3_UNORM          = 77,
-    DXGI_FORMAT_BC3_UNORM_SRGB     = 78,
-    DXGI_FORMAT_BC4_UNORM          = 80,
-    DXGI_FORMAT_BC4_SNORM          = 81,
-    DXGI_FORMAT_BC5_UNORM          = 83,
-    DXGI_FORMAT_BC5_SNORM          = 84,
-    DXGI_FORMAT_BC6H_UF16          = 95,
-    DXGI_FORMAT_BC6H_SF16          = 96,
-    DXGI_FORMAT_BC7_UNORM          = 98,
-    DXGI_FORMAT_BC7_UNORM_SRGB     = 99
+    DXGI_FORMAT_UNKNOWN             = 0,
+    DXGI_FORMAT_R32G32B32A32_FLOAT  = 2,
+    DXGI_FORMAT_R32G32B32A32_UINT   = 3,
+    DXGI_FORMAT_R16G16B16A16_FLOAT  = 10,
+    DXGI_FORMAT_R16G16B16A16_UNORM  = 11,
+    DXGI_FORMAT_R10G10B10A2_UNORM   = 24,
+    DXGI_FORMAT_R11G11B10_FLOAT     = 26,
+    DXGI_FORMAT_R8G8B8A8_UNORM      = 28,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB = 29,
+    DXGI_FORMAT_R8G8B8A8_UINT       = 30,
+    DXGI_FORMAT_R32_FLOAT           = 41,
+    DXGI_FORMAT_R32_UINT            = 42,
+    DXGI_FORMAT_R8_UNORM            = 61,
+    DXGI_FORMAT_R8_UINT             = 62,
+    DXGI_FORMAT_BC1_UNORM           = 71,
+    DXGI_FORMAT_BC1_UNORM_SRGB      = 72,
+    DXGI_FORMAT_BC3_UNORM           = 77,
+    DXGI_FORMAT_BC3_UNORM_SRGB      = 78,
+    DXGI_FORMAT_BC4_UNORM           = 80,
+    DXGI_FORMAT_BC4_SNORM           = 81,
+    DXGI_FORMAT_BC5_UNORM           = 83,
+    DXGI_FORMAT_BC5_SNORM           = 84,
+    DXGI_FORMAT_BC6H_UF16           = 95,
+    DXGI_FORMAT_BC6H_SF16           = 96,
+    DXGI_FORMAT_BC7_UNORM           = 98,
+    DXGI_FORMAT_BC7_UNORM_SRGB      = 99
 };
 
-enum D3D12_COMMAND_LIST_TYPE : uint32_t {
-    D3D12_COMMAND_LIST_TYPE_DIRECT  = 0,
-    D3D12_COMMAND_LIST_TYPE_BUNDLE  = 1,
-    D3D12_COMMAND_LIST_TYPE_COMPUTE = 2,
-    D3D12_COMMAND_LIST_TYPE_COPY    = 3
+enum D3D12_RESOURCE_STATES : uint32_t {
+    D3D12_RESOURCE_STATE_COMMON = 0
+};
+
+struct D3D12_RESOURCE_DESC {
+    uint32_t Width;
+    uint32_t Height;
+    DXGI_FORMAT Format;
+};
+
+struct D3D12_CPU_DESCRIPTOR_HANDLE {
+    uint64_t ptr;
+};
+
+struct D3D12_GPU_DESCRIPTOR_HANDLE {
+    uint64_t ptr;
 };
 
 enum D3D12_DESCRIPTOR_HEAP_TYPE : uint32_t {
@@ -113,156 +123,71 @@ enum D3D12_DESCRIPTOR_HEAP_TYPE : uint32_t {
 
 enum D3D12_DESCRIPTOR_HEAP_FLAGS : uint32_t {
     D3D12_DESCRIPTOR_HEAP_FLAG_NONE           = 0,
-    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE = 1
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE = 0x1
 };
-
-enum D3D12_RESOURCE_DIMENSION : uint32_t {
-    D3D12_RESOURCE_DIMENSION_UNKNOWN   = 0,
-    D3D12_RESOURCE_DIMENSION_BUFFER    = 1,
-    D3D12_RESOURCE_DIMENSION_TEXTURE1D = 2,
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D = 3,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D = 4
-};
-
-enum D3D12_TEXTURE_LAYOUT : uint32_t {
-    D3D12_TEXTURE_LAYOUT_UNKNOWN   = 0,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR = 1
-};
-
-enum D3D12_RESOURCE_FLAGS : uint32_t {
-    D3D12_RESOURCE_FLAG_NONE                   = 0,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET    = 0x1,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL    = 0x2,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS = 0x4,
-    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER    = 0x20
-};
-inline constexpr D3D12_RESOURCE_FLAGS operator|(D3D12_RESOURCE_FLAGS a, D3D12_RESOURCE_FLAGS b) noexcept {
-    return static_cast<D3D12_RESOURCE_FLAGS>(static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
-}
-
-enum D3D12_RESOURCE_STATES : uint32_t {
-    D3D12_RESOURCE_STATE_COMMON            = 0,
-    D3D12_RESOURCE_STATE_PRESENT           = 0,
-    D3D12_RESOURCE_STATE_RENDER_TARGET     = 0x4,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS  = 0x8,
-    D3D12_RESOURCE_STATE_COPY_DEST         = 0x400,
-    D3D12_RESOURCE_STATE_COPY_SOURCE       = 0x800,
-    D3D12_RESOURCE_STATE_GENERIC_READ      = 0xAC3,
-    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT = 0x200
-};
-
-enum D3D12_HEAP_TYPE : uint32_t {
-    D3D12_HEAP_TYPE_DEFAULT  = 1,
-    D3D12_HEAP_TYPE_UPLOAD   = 2,
-    D3D12_HEAP_TYPE_READBACK = 3,
-    D3D12_HEAP_TYPE_CUSTOM   = 4
-};
-
-enum D3D12_CPU_PAGE_PROPERTY : uint32_t { D3D12_CPU_PAGE_PROPERTY_UNKNOWN = 0 };
-enum D3D12_MEMORY_POOL : uint32_t       { D3D12_MEMORY_POOL_UNKNOWN = 0 };
-enum D3D12_HEAP_FLAGS : uint32_t        { D3D12_HEAP_FLAG_NONE = 0 };
-enum D3D12_FEATURE : uint32_t           { D3D12_FEATURE_D3D12_OPTIONS = 0 };
-
-inline constexpr uint64_t D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT = 65536ULL;
-inline constexpr uint32_t D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING   = 0x1688;
-inline constexpr uint32_t D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES    = 0xFFFFFFFF;
-
-struct DXGI_SAMPLE_DESC { UINT Count; UINT Quality; };
-struct D3D12_CPU_DESCRIPTOR_HANDLE { SIZE_T ptr; };
-struct D3D12_GPU_DESCRIPTOR_HANDLE { UINT64 ptr; };
 
 struct D3D12_DESCRIPTOR_HEAP_DESC {
     D3D12_DESCRIPTOR_HEAP_TYPE  Type;
-    UINT                        NumDescriptors;
+    uint32_t                    NumDescriptors;
     D3D12_DESCRIPTOR_HEAP_FLAGS Flags;
-    UINT                        NodeMask;
+    uint32_t                    NodeMask;
 };
 
-struct D3D12_HEAP_PROPERTIES {
-    D3D12_HEAP_TYPE         Type;
-    D3D12_CPU_PAGE_PROPERTY CPUPageProperty;
-    D3D12_MEMORY_POOL       MemoryPoolPreference;
-    UINT                    CreationNodeMask;
-    UINT                    VisibleNodeMask;
+enum D3D12_COMMAND_LIST_TYPE : uint32_t {
+    D3D12_COMMAND_LIST_TYPE_DIRECT  = 0,
+    D3D12_COMMAND_LIST_TYPE_BUNDLE  = 1,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE = 2,
+    D3D12_COMMAND_LIST_TYPE_COPY    = 3
 };
 
-struct D3D12_HEAP_DESC {
-    UINT64                SizeInBytes;
-    D3D12_HEAP_PROPERTIES Properties;
-    UINT64                Alignment;
-    D3D12_HEAP_FLAGS      Flags;
+enum D3D12_COMMAND_QUEUE_FLAGS : uint32_t {
+    D3D12_COMMAND_QUEUE_FLAG_NONE = 0
 };
-
-struct D3D12_RESOURCE_DESC {
-    D3D12_RESOURCE_DIMENSION Dimension;
-    UINT64                   Alignment;
-    UINT64                   Width;
-    UINT                     Height;
-    UINT16                   DepthOrArraySize;
-    UINT16                   MipLevels;
-    DXGI_FORMAT              Format;
-    DXGI_SAMPLE_DESC         SampleDesc;
-    D3D12_TEXTURE_LAYOUT     Layout;
-    D3D12_RESOURCE_FLAGS     Flags;
-};
-
-struct D3D12_RESOURCE_ALLOCATION_INFO { UINT64 SizeInBytes; UINT64 Alignment; };
-struct D3D12_CLEAR_VALUE            { DXGI_FORMAT Format; float Color[4]; };
 
 struct D3D12_COMMAND_QUEUE_DESC {
-    D3D12_COMMAND_LIST_TYPE Type;
-    int32_t                 Priority;
-    uint32_t                Flags;
-    UINT                    NodeMask;
+    D3D12_COMMAND_LIST_TYPE   Type;
+    int32_t                   Priority;
+    D3D12_COMMAND_QUEUE_FLAGS Flags;
+    uint32_t                  NodeMask;
 };
 
-struct D3D12_CONSTANT_BUFFER_VIEW_DESC {
-    D3D12_GPU_VIRTUAL_ADDRESS BufferLocation;
-    UINT                      SizeInBytes;
-};
-
-enum D3D12_SRV_DIMENSION : uint32_t {
-    D3D12_SRV_DIMENSION_UNKNOWN   = 0,
-    D3D12_SRV_DIMENSION_BUFFER    = 1,
-    D3D12_SRV_DIMENSION_TEXTURE2D = 4
-};
-
-struct D3D12_TEX2D_SRV {
-    UINT  MostDetailedMip;
-    UINT  MipLevels;
-    UINT  PlaneSlice;
-    float ResourceMinLODClamp;
+enum D3D12_FENCE_FLAGS : uint32_t {
+    D3D12_FENCE_FLAG_NONE = 0
 };
 
 struct D3D12_SHADER_RESOURCE_VIEW_DESC {
-    DXGI_FORMAT         Format;
-    D3D12_SRV_DIMENSION ViewDimension;
-    UINT                Shader4ComponentMapping;
-    union {
-        D3D12_TEX2D_SRV Texture2D;
-    };
+    DXGI_FORMAT Format;
+    uint32_t    ViewDimension;
+    struct {
+        uint32_t MostDetailedMip;
+        uint32_t MipLevels;
+    } Texture2D;
 };
 
-struct D3D12_UNORDERED_ACCESS_VIEW_DESC { DXGI_FORMAT Format; };
-struct D3D12_RENDER_TARGET_VIEW_DESC    { DXGI_FORMAT Format; };
-struct D3D12_DEPTH_STENCIL_VIEW_DESC    { DXGI_FORMAT Format; };
-struct D3D12_SAMPLER_DESC               { float MipLODBias; };
-
-struct D3D12_VERTEX_BUFFER_VIEW {
-    D3D12_GPU_VIRTUAL_ADDRESS BufferLocation;
-    UINT                      SizeInBytes;
-    UINT                      StrideInBytes;
+struct D3D12_HEAP_PROPERTIES {
+    uint32_t Type;
 };
 
-struct D3D12_INDEX_BUFFER_VIEW {
-    D3D12_GPU_VIRTUAL_ADDRESS BufferLocation;
-    UINT                      SizeInBytes;
-    DXGI_FORMAT               Format;
+enum D3D12_HEAP_FLAGS : uint32_t {
+    D3D12_HEAP_FLAG_NONE = 0
+};
+
+struct D3D12_CLEAR_VALUE {
+    DXGI_FORMAT Format;
+};
+
+struct D3D12_COMMAND_SIGNATURE_DESC {
+    uint32_t ByteStride;
+};
+
+struct DXGI_SAMPLE_DESC {
+    uint32_t Count;
+    uint32_t Quality;
 };
 
 struct D3D12_SHADER_BYTECODE {
     const void* pShaderBytecode;
-    SIZE_T      BytecodeLength;
+    size_t      BytecodeLength;
 };
 
 struct ID3D12Debug1 : IUnknown {
@@ -313,6 +238,18 @@ struct D3D12_RESOURCE_BARRIER {
 struct ID3D12CommandSignature : IUnknown {};
 struct ID3D12CommandList : IUnknown {};
 
+struct D3D12_INDEX_BUFFER_VIEW {
+    D3D12_GPU_VIRTUAL_ADDRESS BufferLocation;
+    UINT                      SizeInBytes;
+    DXGI_FORMAT               Format;
+};
+
+struct D3D12_VERTEX_BUFFER_VIEW {
+    D3D12_GPU_VIRTUAL_ADDRESS BufferLocation;
+    UINT                      SizeInBytes;
+    UINT                      StrideInBytes;
+};
+
 struct ID3D12GraphicsCommandList7 : ID3D12CommandList {
     virtual HRESULT SCARLETT_MS_ABI Close() = 0;
     virtual HRESULT SCARLETT_MS_ABI Reset(ID3D12CommandAllocator* pAllocator, ID3D12PipelineState* pInitialState) = 0;
@@ -359,40 +296,6 @@ struct D3D12_COMPUTE_PIPELINE_STATE_DESC {
     ID3D12RootSignature*  pRootSignature;
     D3D12_SHADER_BYTECODE CS;
     UINT                  NodeMask;
-};
-
-enum D3D12_INDIRECT_ARGUMENT_TYPE : uint32_t {
-    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW                  = 0,
-    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED          = 1,
-    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH              = 2,
-    D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW    = 3,
-    D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW     = 4,
-    D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT              = 5,
-    D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW  = 6,
-    D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW  = 7,
-    D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW = 8,
-    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH         = 9
-};
-
-struct D3D12_DRAW_ARGUMENTS          { UINT VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation; };
-struct D3D12_DRAW_INDEXED_ARGUMENTS  { UINT IndexCountPerInstance, InstanceCount, StartIndexLocation; int32_t BaseVertexLocation; UINT StartInstanceLocation; };
-struct D3D12_DISPATCH_ARGUMENTS      { UINT ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ; };
-struct D3D12_DISPATCH_MESH_ARGUMENTS { UINT ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ; };
-
-struct D3D12_INDIRECT_ARGUMENT_DESC {
-    D3D12_INDIRECT_ARGUMENT_TYPE Type;
-    struct {
-        UINT RootParameterIndex;
-        UINT DestOffsetIn32BitValues;
-        UINT Num32BitValuesToSet;
-    } Constant;
-};
-
-struct D3D12_COMMAND_SIGNATURE_DESC {
-    UINT                                ByteStride;
-    UINT                                NumArgumentDescs;
-    const D3D12_INDIRECT_ARGUMENT_DESC* pArgumentDescs;
-    UINT                                NodeMask;
 };
 
 struct ID3D12Device10 : IUnknown {
@@ -451,9 +354,9 @@ struct IDXGISwapChain1 : IUnknown {
 };
 
 struct IDXGISwapChain4 : IDXGISwapChain1 {
-    virtual UINT   SCARLETT_MS_ABI GetCurrentBackBufferIndex() = 0;
+    virtual UINT    SCARLETT_MS_ABI GetCurrentBackBufferIndex() = 0;
     virtual HRESULT SCARLETT_MS_ABI SetMaximumFrameLatency(UINT MaxLatency) = 0;
-    virtual HANDLE SCARLETT_MS_ABI GetFrameLatencyWaitableObject() = 0;
+    virtual HANDLE  SCARLETT_MS_ABI GetFrameLatencyWaitableObject() = 0;
 };
 
 struct IDXGIFactory7 : IUnknown {
@@ -462,56 +365,232 @@ struct IDXGIFactory7 : IUnknown {
     virtual HRESULT SCARLETT_MS_ABI MakeWindowAssociation(HWND WindowHandle, UINT Flags) = 0;
 };
 
+// =============================================================================
+// Linux Host D3D12 / DXGI Concrete COM Stubs for Gx12Context Initialization
+// =============================================================================
+namespace detail {
+
+template <typename BaseInterface>
+struct LinuxComStubBase : public BaseInterface {
+    std::atomic<ULONG> ref_count_{1};
+
+    virtual ~LinuxComStubBase() = default;
+
+    HRESULT SCARLETT_MS_ABI QueryInterface(REFIID /*riid*/, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        *ppvObject = static_cast<BaseInterface*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG SCARLETT_MS_ABI AddRef() override {
+        return ref_count_.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    ULONG SCARLETT_MS_ABI Release() override {
+        const ULONG rem = ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (rem == 0) {
+            delete this;
+        }
+        return rem;
+    }
+};
+
+struct LinuxDxgiAdapterStub final : public LinuxComStubBase<IDXGIAdapter4> {
+};
+
+struct LinuxSwapChainStub final : public LinuxComStubBase<IDXGISwapChain4> {
+    UINT frame_idx_{0};
+
+    HRESULT SCARLETT_MS_ABI GetBuffer(UINT /*Buffer*/, REFIID /*riid*/, void** ppSurface) override {
+        if (!ppSurface) return E_POINTER;
+        *ppSurface = reinterpret_cast<void*>(0x20000010000ULL);
+        return S_OK;
+    }
+
+    HRESULT SCARLETT_MS_ABI Present1(UINT /*SyncInterval*/, UINT /*PresentFlags*/, const DXGI_PRESENT_PARAMETERS* /*pPresentParameters*/) override {
+        frame_idx_ = (frame_idx_ + 1U) % 3U;
+        return S_OK;
+    }
+
+    UINT SCARLETT_MS_ABI GetCurrentBackBufferIndex() override {
+        return frame_idx_;
+    }
+
+    HRESULT SCARLETT_MS_ABI SetMaximumFrameLatency(UINT /*MaxLatency*/) override {
+        return S_OK;
+    }
+
+    HANDLE SCARLETT_MS_ABI GetFrameLatencyWaitableObject() override {
+        return reinterpret_cast<HANDLE>(0x1234);
+    }
+};
+
+struct LinuxDxgiFactoryStub final : public LinuxComStubBase<IDXGIFactory7> {
+    HRESULT SCARLETT_MS_ABI EnumAdapterByGpuPreference(UINT Adapter, UINT /*GpuPreference*/, REFIID /*riid*/, void** ppvAdapter) override {
+        if (!ppvAdapter) return E_POINTER;
+        if (Adapter > 0) {
+            *ppvAdapter = nullptr;
+            return 0x887A0002; // DXGI_ERROR_NOT_FOUND
+        }
+        *ppvAdapter = static_cast<IDXGIAdapter4*>(new LinuxDxgiAdapterStub());
+        return S_OK;
+    }
+
+    HRESULT SCARLETT_MS_ABI CreateSwapChainForHwnd(IUnknown* /*pDevice*/, HWND /*hWnd*/, const DXGI_SWAP_CHAIN_DESC1* /*pDesc*/, const void* /*pFullscreenDesc*/, void* /*pRestrictToOutput*/, IDXGISwapChain1** ppSwapChain) override {
+        if (!ppSwapChain) return E_POINTER;
+        *ppSwapChain = static_cast<IDXGISwapChain1*>(new LinuxSwapChainStub());
+        return S_OK;
+    }
+
+    HRESULT SCARLETT_MS_ABI MakeWindowAssociation(HWND /*WindowHandle*/, UINT /*Flags*/) override {
+        return S_OK;
+    }
+};
+
+struct LinuxDescriptorHeapStub final : public LinuxComStubBase<ID3D12DescriptorHeap> {
+    D3D12_CPU_DESCRIPTOR_HANDLE SCARLETT_MS_ABI GetCPUDescriptorHandleForHeapStart() override {
+        return D3D12_CPU_DESCRIPTOR_HANDLE{0x700000000000ULL};
+    }
+
+    D3D12_GPU_DESCRIPTOR_HANDLE SCARLETT_MS_ABI GetGPUDescriptorHandleForHeapStart() override {
+        return D3D12_GPU_DESCRIPTOR_HANDLE{0x710000000000ULL};
+    }
+};
+
+struct LinuxFenceStub final : public LinuxComStubBase<ID3D12Fence> {
+    std::atomic<UINT64> value_{0};
+
+    UINT64 SCARLETT_MS_ABI GetCompletedValue() override {
+        return value_.load(std::memory_order_acquire);
+    }
+
+    HRESULT SCARLETT_MS_ABI Signal(UINT64 Value) override {
+        value_.store(Value, std::memory_order_release);
+        return S_OK;
+    }
+};
+
+struct LinuxCommandQueueStub final : public LinuxComStubBase<ID3D12CommandQueue> {
+    void SCARLETT_MS_ABI ExecuteCommandLists(UINT /*NumCommandLists*/, ID3D12CommandList* const* /*ppCommandLists*/) override {}
+
+    HRESULT SCARLETT_MS_ABI Signal(ID3D12Fence* pFence, UINT64 Value) override {
+        if (pFence) return pFence->Signal(Value);
+        return S_OK;
+    }
+
+    HRESULT SCARLETT_MS_ABI Wait(ID3D12Fence* pFence, UINT64 Value) override {
+        if (pFence) return pFence->Signal(Value);
+        return S_OK;
+    }
+};
+
+struct LinuxCommandAllocatorStub final : public LinuxComStubBase<ID3D12CommandAllocator> {
+    HRESULT SCARLETT_MS_ABI Reset() override { return S_OK; }
+};
+
+struct LinuxGraphicsCommandListStub final : public LinuxComStubBase<ID3D12GraphicsCommandList7> {
+    HRESULT SCARLETT_MS_ABI Close() override { return S_OK; }
+    HRESULT SCARLETT_MS_ABI Reset(ID3D12CommandAllocator*, ID3D12PipelineState*) override { return S_OK; }
+    void    SCARLETT_MS_ABI ResourceBarrier(UINT, const D3D12_RESOURCE_BARRIER*) override {}
+    void    SCARLETT_MS_ABI CopyResource(ID3D12Resource*, ID3D12Resource*) override {}
+    void    SCARLETT_MS_ABI SetDescriptorHeaps(UINT, ID3D12DescriptorHeap* const*) override {}
+    void    SCARLETT_MS_ABI SetComputeRootSignature(ID3D12RootSignature*) override {}
+    void    SCARLETT_MS_ABI SetGraphicsRootSignature(ID3D12RootSignature*) override {}
+    void    SCARLETT_MS_ABI SetPipelineState(ID3D12PipelineState*) override {}
+    void    SCARLETT_MS_ABI SetComputeRoot32BitConstants(UINT, UINT, const void*, UINT) override {}
+    void    SCARLETT_MS_ABI SetGraphicsRootConstantBufferView(UINT, D3D12_GPU_VIRTUAL_ADDRESS) override {}
+    void    SCARLETT_MS_ABI SetComputeRootConstantBufferView(UINT, D3D12_GPU_VIRTUAL_ADDRESS) override {}
+    void    SCARLETT_MS_ABI SetGraphicsRootShaderResourceView(UINT, D3D12_GPU_VIRTUAL_ADDRESS) override {}
+    void    SCARLETT_MS_ABI SetComputeRootShaderResourceView(UINT, D3D12_GPU_VIRTUAL_ADDRESS) override {}
+    void    SCARLETT_MS_ABI SetGraphicsRootUnorderedAccessView(UINT, D3D12_GPU_VIRTUAL_ADDRESS) override {}
+    void    SCARLETT_MS_ABI SetComputeRootUnorderedAccessView(UINT, D3D12_GPU_VIRTUAL_ADDRESS) override {}
+    void    SCARLETT_MS_ABI IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW*) override {}
+    void    SCARLETT_MS_ABI IASetVertexBuffers(UINT, UINT, const D3D12_VERTEX_BUFFER_VIEW*) override {}
+    void    SCARLETT_MS_ABI Dispatch(UINT, UINT, UINT) override {}
+    void    SCARLETT_MS_ABI ExecuteIndirect(ID3D12CommandSignature*, UINT, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64) override {}
+};
+
+struct LinuxD3D12DeviceStub final : public LinuxComStubBase<ID3D12Device10> {
+    HRESULT SCARLETT_MS_ABI CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC*, REFIID, void** ppCommandQueue) override {
+        if (!ppCommandQueue) return E_POINTER;
+        *ppCommandQueue = static_cast<ID3D12CommandQueue*>(new LinuxCommandQueueStub());
+        return S_OK;
+    }
+
+    HRESULT SCARLETT_MS_ABI CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE, REFIID, void** ppCommandAllocator) override {
+        if (!ppCommandAllocator) return E_POINTER;
+        *ppCommandAllocator = static_cast<ID3D12CommandAllocator*>(new LinuxCommandAllocatorStub());
+        return S_OK;
+    }
+
+    HRESULT SCARLETT_MS_ABI CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void** ppPipelineState) override {
+        if (!ppPipelineState) return E_POINTER;
+        *ppPipelineState = reinterpret_cast<void*>(0x8001);
+        return S_OK;
+    }
+
+    HRESULT SCARLETT_MS_ABI CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void** ppPipelineState) override {
+        if (!ppPipelineState) return E_POINTER;
+        *ppPipelineState = reinterpret_cast<void*>(0x8002);
+        return S_OK;
+    }
+
+    HRESULT SCARLETT_MS_ABI CreateCommandList(UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void** ppCommandList) override {
+        if (!ppCommandList) return E_POINTER;
+        *ppCommandList = static_cast<ID3D12GraphicsCommandList7*>(new LinuxGraphicsCommandListStub());
+        return S_OK;
+    }
+
+    HRESULT SCARLETT_MS_ABI CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void** ppvHeap) override {
+        if (!ppvHeap) return E_POINTER;
+        *ppvHeap = static_cast<ID3D12DescriptorHeap*>(new LinuxDescriptorHeapStub());
+        return S_OK;
+    }
+
+    UINT SCARLETT_MS_ABI GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) override {
+        return 64U; // 64-byte alignment matching RDNA2 T# descriptor stride
+    }
+
+    void SCARLETT_MS_ABI CreateShaderResourceView(ID3D12Resource*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE) override {}
+
+    HRESULT SCARLETT_MS_ABI CreateCommittedResource(const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void** ppvResource) override {
+        if (!ppvResource) return E_POINTER;
+        *ppvResource = reinterpret_cast<void*>(0x20000020000ULL);
+        return S_OK;
+    }
+
+    HRESULT SCARLETT_MS_ABI CreatePlacedResource(ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void** ppvResource) override {
+        if (!ppvResource) return E_POINTER;
+        *ppvResource = reinterpret_cast<void*>(0x20000030000ULL);
+        return S_OK;
+    }
+
+    HRESULT SCARLETT_MS_ABI CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC*, ID3D12RootSignature*, REFIID, void** ppvCommandSignature) override {
+        if (!ppvCommandSignature) return E_POINTER;
+        *ppvCommandSignature = reinterpret_cast<void*>(0x8003);
+        return S_OK;
+    }
+
+    HRESULT SCARLETT_MS_ABI OpenExistingHeapFromAddress(const void* pAddress, REFIID, void** ppvHeap) override {
+        if (!ppvHeap) return E_POINTER;
+        *ppvHeap = const_cast<void*>(pAddress);
+        return S_OK;
+    }
+};
+
+} // namespace detail
+
 inline HRESULT D3D12GetDebugInterface(REFIID, void**) noexcept { return E_NOINTERFACE; }
-inline HRESULT CreateDXGIFactory2(UINT, REFIID, void**) noexcept { return S_OK; }
-inline HRESULT D3D12CreateDevice(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**) noexcept { return S_OK; }
 
-// Win32 Windowing Stubs for ScarlettDisplayEngine on Linux
-inline constexpr UINT  WM_DESTROY          = 0x0002;
-inline constexpr UINT  CS_HREDRAW          = 0x0002;
-inline constexpr UINT  CS_VREDRAW          = 0x0001;
-inline constexpr DWORD WS_OVERLAPPEDWINDOW = 0x00CF0000;
-inline constexpr DWORD WS_VISIBLE          = 0x10000000;
-inline constexpr int   CW_USEDEFAULT       = 0x80000000;
-inline constexpr UINT  PM_REMOVE           = 0x0001;
-inline const LPCWSTR   IDC_ARROW           = reinterpret_cast<LPCWSTR>(32512);
-
-using WNDPROC = LRESULT (SCARLETT_MS_ABI *)(HWND, UINT, WPARAM, LPARAM);
-
-struct WNDCLASSEXW {
-    UINT      cbSize;
-    UINT      style;
-    WNDPROC   lpfnWndProc;
-    int       cbClsExtra;
-    int       cbWndExtra;
-    HINSTANCE hInstance;
-    HICON     hIcon;
-    HCURSOR   hCursor;
-    HBRUSH    hbrBackground;
-    LPCWSTR   lpszMenuName;
-    LPCWSTR   lpszClassName;
-    HICON     hIconSm;
-};
-
-struct MSG {
-    HWND   hwnd;
-    UINT   message;
-    WPARAM wParam;
-    LPARAM lParam;
-    DWORD  time;
-    LONG   pt_x;
-    LONG   pt_y;
-};
-
-inline void    PostQuitMessage(int) noexcept {}
-inline LRESULT DefWindowProcW(HWND, UINT, WPARAM, LPARAM) noexcept { return 0; }
-inline HCURSOR LoadCursor(HINSTANCE, LPCWSTR) noexcept { return nullptr; }
-inline WORD    RegisterClassExW(const WNDCLASSEXW*) noexcept { return 1; }
-inline BOOL    AdjustWindowRect(RECT*, DWORD, BOOL) noexcept { return TRUE; }
-inline HWND    CreateWindowExW(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID) noexcept {
-    return reinterpret_cast<HWND>(0x1001);
+inline HRESULT SCARLETT_MS_ABI CreateDXGIFactory2(UINT, REFIID, void** ppFactory) noexcept {
+    if (!ppFactory) return E_POINTER;
+    *ppFactory = static_cast<IDXGIFactory7*>(new detail::LinuxDxgiFactoryStub());
+    return S_OK;
 }
-inline BOOL    DestroyWindow(HWND) noexcept { return TRUE; }
-inline BOOL    PeekMessageW(MSG*, HWND, UINT, UINT, UINT) noexcept { return FALSE; }
-inline BOOL    TranslateMessage(const MSG*) noexcept { return TRUE; }
-inline LRESULT DispatchMessageW(const MSG*) noexcept { return 0; }
+
+inline HRESULT SCARLETT_MS_ABI D3D12CreateDevice(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void** ppDevice) noexcept {
+    if (!ppDevice) return E_POINTER;
+    *ppDevice = static_cast<ID3D12Device10*>(new detail::LinuxD3D12DeviceStub());
+    return S_OK;
+}
