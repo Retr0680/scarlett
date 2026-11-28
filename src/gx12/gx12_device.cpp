@@ -372,7 +372,10 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                 IASetIndexBuffer(ib_va, nullptr, ib_bytes, is_32bit);
                 std::fprintf(stdout, "[GX12_PM4] IT_DRAW_INDEX_2 -> IndexCount=%u, IB_VA=0x%012llX (%s).\n",
                              index_count, static_cast<unsigned long long>(ib_va), is_32bit ? "R32_UINT" : "R16_UINT");
-                if (!DrawIndexedInstanced(index_count, 1, 0, 0, 0)) return false;
+                if (!bound_index_data_ || bound_index_bytes_ == 0U || index_count == 0U) return false;
+                if (display_engine_) {
+                    if (!DrawIndexedInstanced(index_count, 1, 0, 0, 0)) return false;
+                }
                 break;
             }
             case 0x2DU: { // IT_DRAW_INDEX_AUTO (vertex_count, draw_initiator)
