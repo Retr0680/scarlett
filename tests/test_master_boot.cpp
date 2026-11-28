@@ -281,25 +281,33 @@ int main() {
         assert(ib_phys_res.has_value());
         auto ib_map_res = vmem.MapVirtualPages(*ib_va_res, kIbRegionSize, *ib_phys_res, 0ULL, kIbFlags);
         assert(ib_map_res.has_value());
-        auto* indices = reinterpret_cast<uint16_t*>(ib_guest_va);
-        indices[0] = 0U; indices[1] = 1U; indices[2] = 2U;
-        indices[3] = 2U; indices[4] = 3U; indices[5] = 0U;
+        auto* indices16 = reinterpret_cast<uint16_t*>(ib_guest_va);
+        indices16[0] = 0U; indices16[1] = 1U; indices16[2] = 2U;
+        indices16[3] = 2U; indices16[4] = 3U; indices16[5] = 0U;
+
+        const uint64_t ib32_guest_va = ib_guest_va + 0x100ULL;
+        auto* indices32 = reinterpret_cast<uint32_t*>(ib32_guest_va);
+        indices32[0] = 0U; indices32[1] = 1U; indices32[2] = 2U;
 
         auto make_pm4_type3 = [](uint32_t opcode, uint32_t body_words) -> uint32_t {
             return (3U << 30) | (((body_words - 1U) & 0x3FFFU) << 16) | ((opcode & 0xFFU) << 8);
         };
-        const uint32_t ib_lo = static_cast<uint32_t>(ib_guest_va & 0xFFFFFFFFULL);
-        const uint32_t ib_hi = static_cast<uint32_t>(ib_guest_va >> 32);
+        const uint32_t ib16_lo = static_cast<uint32_t>(ib_guest_va & 0xFFFFFFFFULL);
+        const uint32_t ib16_hi = static_cast<uint32_t>(ib_guest_va >> 32);
+        const uint32_t ib32_lo = static_cast<uint32_t>(ib32_guest_va & 0xFFFFFFFFULL);
+        const uint32_t ib32_hi = static_cast<uint32_t>(ib32_guest_va >> 32);
         const uint32_t pm4_stream[] = {
             make_pm4_type3(0x10U, 1U), 0x00000000U,                               // IT_NOP
             make_pm4_type3(0x76U, 2U), 0x0000000CU, 0xDEADBEEFU,                  // IT_SET_SH_REG: SPI_SHADER_USER_DATA_PS_0 (0x2C0C)
             make_pm4_type3(0x76U, 2U), 0x00000240U, 0xCAFEBABEU,                  // IT_SET_SH_REG: SPI_SHADER_USER_DATA_CS_0 (0x2E40)
-            make_pm4_type3(0x27U, 5U), 6U, ib_lo, ib_hi, 6U, 0x00000000U,         // IT_DRAW_INDEX_2 (6 R16_UINT indices)
+            make_pm4_type3(0x27U, 5U), 6U, ib16_lo, ib16_hi, 6U, 0x00000000U,     // IT_DRAW_INDEX_2 (6 R16_UINT indices)
+            make_pm4_type3(0x27U, 5U), 3U, ib32_lo, ib32_hi, 3U, (1U << 21),      // IT_DRAW_INDEX_2 (3 R32_UINT indices)
+            make_pm4_type3(0x2DU, 2U), 3U, 0x00000000U,                           // IT_DRAW_INDEX_AUTO (3 vertices)
             make_pm4_type3(0x15U, 4U), 4U, 2U, 1U, 0x00000000U,                   // IT_DISPATCH_DIRECT (4x2x1 thread groups)
         };
         uint32_t pm4_packets = 0U;
         assert(gx12_ctx.ExecutePm4CommandBuffer(pm4_stream, &pm4_packets));
-        assert(pm4_packets == 5U);
+        assert(pm4_packets == 7U);
         std::fprintf(stdout, "[TEST] Gx12Context::ExecutePm4CommandBuffer (PacketsExecuted=%u) Verified.\n\n",
                      pm4_packets);
     }

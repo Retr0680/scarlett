@@ -382,7 +382,10 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                 if (body_words < 2U) return false;
                 const uint32_t vertex_count = payload[0];
                 std::fprintf(stdout, "[GX12_PM4] IT_DRAW_INDEX_AUTO -> VertexCount=%u.\n", vertex_count);
-                if (!DrawInstanced(vertex_count, 1, 0, 0)) return false;
+                if (vertex_count == 0U) return false;
+                if (display_engine_) {
+                    if (!DrawInstanced(vertex_count, 1, 0, 0)) return false;
+                }
                 break;
             }
             case 0x15U: { // IT_DISPATCH_DIRECT (dim_x, dim_y, dim_z, dispatch_initiator)
