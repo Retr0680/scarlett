@@ -462,9 +462,145 @@ struct IDXGIFactory7 : IUnknown {
     virtual HRESULT SCARLETT_MS_ABI MakeWindowAssociation(HWND WindowHandle, UINT Flags) = 0;
 };
 
+namespace detail {
+
+template <typename Base>
+class LinuxComStubBase : public Base {
+public:
+    LinuxComStubBase() noexcept = default;
+    ~LinuxComStubBase() override = default;
+
+    ULONG SCARLETT_MS_ABI AddRef() override {
+        return refs_.fetch_add(1U, std::memory_order_relaxed) + 1U;
+    }
+
+    ULONG SCARLETT_MS_ABI Release() override {
+        const ULONG prev = refs_.fetch_sub(1U, std::memory_order_acq_rel);
+        if (prev <= 1U) {
+            delete this;
+            return 0U;
+        }
+        return prev - 1U;
+    }
+
+    HRESULT SCARLETT_MS_ABI QueryInterface(REFIID, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        AddRef();
+        *ppv = static_cast<Base*>(this);
+        return S_OK;
+    }
+
+protected:
+    std::atomic<ULONG> refs_{1U};
+};
+
+class LinuxDxgiAdapterStub final : public LinuxComStubBase<IDXGIAdapter4> {};
+
+class LinuxDescriptorHeapStub final : public LinuxComStubBase<ID3D12DescriptorHeap> {
+public:
+    explicit LinuxDescriptorHeapStub(const D3D12_DESCRIPTOR_HEAP_DESC& desc) noexcept : desc_(desc) {}
+    D3D12_CPU_DESCRIPTOR_HANDLE SCARLETT_MS_ABI GetCPUDescriptorHandleForHeapStart() override {
+        return D3D12_CPU_DESCRIPTOR_HANDLE{reinterpret_cast<SIZE_T>(this) + 0x100U};
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE SCARLETT_MS_ABI GetGPUDescriptorHandleForHeapStart() override {
+        return D3D12_GPU_DESCRIPTOR_HANDLE{0x020004000000ULL};
+    }
+private:
+    D3D12_DESCRIPTOR_HEAP_DESC desc_{};
+};
+
+class LinuxD3D12DeviceStub final : public LinuxComStubBase<ID3D12Device10> {
+public:
+    HRESULT SCARLETT_MS_ABI CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC*, REFIID, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = reinterpret_cast<void*>(0x020002802000ULL);
+        return S_OK;
+    }
+    HRESULT SCARLETT_MS_ABI CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE, REFIID, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = reinterpret_cast<void*>(0x020002801000ULL);
+        return S_OK;
+    }
+    HRESULT SCARLETT_MS_ABI CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = reinterpret_cast<void*>(0x020002803000ULL);
+        return S_OK;
+    }
+    HRESULT SCARLETT_MS_ABI CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = reinterpret_cast<void*>(0x020002804000ULL);
+        return S_OK;
+    }
+    HRESULT SCARLETT_MS_ABI CreateCommandList(UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = reinterpret_cast<void*>(0x02000280C000ULL);
+        return S_OK;
+    }
+    HRESULT SCARLETT_MS_ABI CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC* pDesc, REFIID, void** ppvHeap) override {
+        if (!pDesc || !ppvHeap) return E_POINTER;
+        auto* heap = new (std::nothrow) LinuxDescriptorHeapStub(*pDesc);
+        if (!heap) return E_OUTOFMEMORY;
+        *ppvHeap = static_cast<ID3D12DescriptorHeap*>(heap);
+        return S_OK;
+    }
+    UINT SCARLETT_MS_ABI GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE) override { return 32U; }
+    void SCARLETT_MS_ABI CreateShaderResourceView(ID3D12Resource*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE) override {}
+    HRESULT SCARLETT_MS_ABI CreateCommittedResource(const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = reinterpret_cast<void*>(0x020003000000ULL);
+        return S_OK;
+    }
+    HRESULT SCARLETT_MS_ABI CreatePlacedResource(ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = reinterpret_cast<void*>(0x020003001000ULL);
+        return S_OK;
+    }
+    HRESULT SCARLETT_MS_ABI CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC*, ID3D12RootSignature*, REFIID, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = reinterpret_cast<void*>(0x02000280B000ULL);
+        return S_OK;
+    }
+    HRESULT SCARLETT_MS_ABI OpenExistingHeapFromAddress(const void*, REFIID, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = reinterpret_cast<void*>(0x020002809800ULL);
+        return S_OK;
+    }
+};
+
+class LinuxDxgiFactoryStub final : public LinuxComStubBase<IDXGIFactory7> {
+public:
+    HRESULT SCARLETT_MS_ABI EnumAdapterByGpuPreference(UINT, UINT, REFIID, void** ppvAdapter) override {
+        if (!ppvAdapter) return E_POINTER;
+        auto* adapter = new (std::nothrow) LinuxDxgiAdapterStub();
+        if (!adapter) return E_OUTOFMEMORY;
+        *ppvAdapter = static_cast<IDXGIAdapter4*>(adapter);
+        return S_OK;
+    }
+    HRESULT SCARLETT_MS_ABI CreateSwapChainForHwnd(IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*, const void*, void*, IDXGISwapChain1** ppSwapChain) override {
+        if (!ppSwapChain) return E_POINTER;
+        *ppSwapChain = nullptr;
+        return S_OK;
+    }
+    HRESULT SCARLETT_MS_ABI MakeWindowAssociation(HWND, UINT) override { return S_OK; }
+};
+
+} // namespace detail
+
 inline HRESULT D3D12GetDebugInterface(REFIID, void**) noexcept { return E_NOINTERFACE; }
-inline HRESULT CreateDXGIFactory2(UINT, REFIID, void**) noexcept { return S_OK; }
-inline HRESULT D3D12CreateDevice(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**) noexcept { return S_OK; }
+inline HRESULT CreateDXGIFactory2(UINT, REFIID, void** ppFactory) {
+    if (!ppFactory) return E_POINTER;
+    auto* factory = new (std::nothrow) detail::LinuxDxgiFactoryStub();
+    if (!factory) return E_OUTOFMEMORY;
+    *ppFactory = static_cast<IDXGIFactory7*>(factory);
+    return S_OK;
+}
+inline HRESULT D3D12CreateDevice(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void** ppDevice) {
+    if (!ppDevice) return E_POINTER;
+    auto* dev = new (std::nothrow) detail::LinuxD3D12DeviceStub();
+    if (!dev) return E_OUTOFMEMORY;
+    *ppDevice = static_cast<ID3D12Device10*>(dev);
+    return S_OK;
+}
 
 // Win32 Windowing Stubs for ScarlettDisplayEngine on Linux
 inline constexpr UINT  WM_DESTROY          = 0x0002;

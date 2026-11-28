@@ -85,8 +85,13 @@ std::vector<uint8_t> BuildDxPe32PlusImage() {
     w32(kSec1 + 0x14, kHeaderSize + kSecSize);
     w32(kSec1 + 0x24, 0x40000040U);
 
-    // Entry point stub (`ret`)
-    img[kHeaderSize] = 0xC3U;
+    // Entry point stub (`mov eax, 0x1337; ret`)
+    img[kHeaderSize + 0] = 0xB8U;
+    img[kHeaderSize + 1] = 0x37U;
+    img[kHeaderSize + 2] = 0x13U;
+    img[kHeaderSize + 3] = 0x00U;
+    img[kHeaderSize + 4] = 0x00U;
+    img[kHeaderSize + 5] = 0xC3U;
 
     // Import descriptors, ILT/IAT slots, DLL names, and Hint/Name entries
     constexpr size_t kRd = kHeaderSize + kSecSize;
@@ -259,6 +264,27 @@ int main() {
                      static_cast<unsigned long long>(reinterpret_cast<uint64_t>(qi_obj)),
                      refs_after_addref,
                      refs_after_release);
+        // 6. Execute mapped PE32+ guest entry point (`ms_abi` + GS TEB swap)
+        const uint64_t entry_ret = guest_thread.ExecuteEntryPoint(pe_img.entry_point_va, kPeLoadBase);
+        assert(entry_ret == 0x1337ULL);
+        std::fprintf(stdout, "[TEST] GuestThreadContext::ExecuteEntryPoint (Entry=0x%012llX, Ret=0x%llX) Verified.\n\n",
+                     static_cast<unsigned long long>(pe_img.entry_point_va),
+                     static_cast<unsigned long long>(entry_ret));
+
+        // 7. Submit RDNA2 PM4 Type-3 command buffer (IT_NOP + IT_SET_SH_REG for PS & CS user data)
+        auto make_pm4_type3 = [](uint32_t opcode, uint32_t body_words) -> uint32_t {
+            return (3U << 30) | (((body_words - 1U) & 0x3FFFU) << 16) | ((opcode & 0xFFU) << 8);
+        };
+        const uint32_t pm4_stream[] = {
+            make_pm4_type3(0x10U, 1U), 0x00000000U,                   // IT_NOP
+            make_pm4_type3(0x76U, 2U), 0x0000000CU, 0xDEADBEEFU,      // IT_SET_SH_REG: SPI_SHADER_USER_DATA_PS_0 (0x2C0C)
+            make_pm4_type3(0x76U, 2U), 0x00000240U, 0xCAFEBABEU,      // IT_SET_SH_REG: SPI_SHADER_USER_DATA_CS_0 (0x2E40)
+        };
+        uint32_t pm4_packets = 0U;
+        assert(gx12_ctx.ExecutePm4CommandBuffer(pm4_stream, &pm4_packets));
+        assert(pm4_packets == 3U);
+        std::fprintf(stdout, "[TEST] Gx12Context::ExecutePm4CommandBuffer (PacketsExecuted=%u) Verified.\n\n",
+                     pm4_packets);
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");

@@ -1228,6 +1228,12 @@ bool GuestThreadContext::InitializeThreadEnvironment() {
     teb->thread_id   = 0x1001ULL;
     teb->peb_address = peb_va_;
 
+    tl_stats    = &stats_;
+    tl_gx12_ctx = gx12_ctx_;
+    if (tl_next_com_arena == 0ULL) {
+        tl_next_com_arena = arena_base_ + 0x800000ULL;
+    }
+
     env_ready_ = true;
     std::fprintf(stdout, "[GUEST_CPU] Initialized x86-64 TEB @ 0x%012llX (PEB=0x%012llX, StackTop=0x%012llX)\n",
                  static_cast<unsigned long long>(teb_va_),
