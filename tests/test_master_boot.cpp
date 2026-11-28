@@ -276,13 +276,14 @@ int main() {
             return (3U << 30) | (((body_words - 1U) & 0x3FFFU) << 16) | ((opcode & 0xFFU) << 8);
         };
         const uint32_t pm4_stream[] = {
-            make_pm4_type3(0x10U, 1U), 0x00000000U,                   // IT_NOP
-            make_pm4_type3(0x76U, 2U), 0x0000000CU, 0xDEADBEEFU,      // IT_SET_SH_REG: SPI_SHADER_USER_DATA_PS_0 (0x2C0C)
-            make_pm4_type3(0x76U, 2U), 0x00000240U, 0xCAFEBABEU,      // IT_SET_SH_REG: SPI_SHADER_USER_DATA_CS_0 (0x2E40)
+            make_pm4_type3(0x10U, 1U), 0x00000000U,                               // IT_NOP
+            make_pm4_type3(0x76U, 2U), 0x0000000CU, 0xDEADBEEFU,                  // IT_SET_SH_REG: SPI_SHADER_USER_DATA_PS_0 (0x2C0C)
+            make_pm4_type3(0x76U, 2U), 0x00000240U, 0xCAFEBABEU,                  // IT_SET_SH_REG: SPI_SHADER_USER_DATA_CS_0 (0x2E40)
+            make_pm4_type3(0x15U, 4U), 4U, 2U, 1U, 0x00000000U,                   // IT_DISPATCH_DIRECT (4x2x1 thread groups)
         };
         uint32_t pm4_packets = 0U;
         assert(gx12_ctx.ExecutePm4CommandBuffer(pm4_stream, &pm4_packets));
-        assert(pm4_packets == 3U);
+        assert(pm4_packets == 4U);
         std::fprintf(stdout, "[TEST] Gx12Context::ExecutePm4CommandBuffer (PacketsExecuted=%u) Verified.\n\n",
                      pm4_packets);
     }
