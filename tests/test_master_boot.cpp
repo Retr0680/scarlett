@@ -477,6 +477,29 @@ int main() {
                      static_cast<unsigned long long>(reinterpret_cast<uint64_t>(guid_fac1)),
                      static_cast<unsigned long long>(reinterpret_cast<uint64_t>(guid_fac2)),
                      static_cast<unsigned long long>(reinterpret_cast<uint64_t>(guid_dev)));
+        // Pass explicit 16-byte GUID structs (IID_IDXGISwapChain & IID_IUnknown) to IDXGIFactory::CreateSwapChain and IDXGISwapChain::QueryInterface
+        struct SwapChainGuid {
+            uint32_t data1;
+            uint16_t data2;
+            uint16_t data3;
+            uint8_t  data4[8];
+        };
+        static_assert(sizeof(SwapChainGuid) == 16U);
+        // IID_IDXGISwapChain: {310D36A0-D2E7-4C0A-AA04-6A9D23B8886A}
+        constexpr SwapChainGuid kIidIdxgiSwapChain{0x310D36A0U, 0xD2E7U, 0x4C0AU, {0xAAU, 0x04U, 0x6AU, 0x9DU, 0x23U, 0xB8U, 0x88U, 0x6AU}};
+        // IID_IUnknown: {00000000-0000-0000-C000-000000000046}
+        constexpr SwapChainGuid kIidIUnknown{0x00000000U, 0x0000U, 0x0000U, {0xC0U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0x46U}};
+        using FnQueryInterface = int32_t (__attribute__((ms_abi)) *)(void*, const void*, void**);
+        void* guid_sc = nullptr;
+        assert(reinterpret_cast<FnCreateSwapChain>(static_cast<uintptr_t>(dxgi_vtbl[10]))(dxgi_factory, cmd_queue, &kIidIdxgiSwapChain, &guid_sc) == 0);
+        assert(guid_sc != nullptr);
+        const auto* guid_sc_vtbl = *reinterpret_cast<const uint64_t* const*>(guid_sc);
+        void* qi_obj = nullptr;
+        assert(reinterpret_cast<FnQueryInterface>(static_cast<uintptr_t>(guid_sc_vtbl[0]))(guid_sc, &kIidIUnknown, &qi_obj) == 0);
+        assert(qi_obj != nullptr);
+        std::fprintf(stdout, "[TEST] Swapchain CreateSwapChain & QueryInterface riid GUIDs (SC=0x%012llX, QI=0x%012llX) Verified.\n\n",
+                     static_cast<unsigned long long>(reinterpret_cast<uint64_t>(guid_sc)),
+                     static_cast<unsigned long long>(reinterpret_cast<uint64_t>(qi_obj)));
         using FnCreateDevice = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, void**);
         assert(reinterpret_cast<FnCreateDevice>(reinterpret_cast<uintptr_t>(&scarlett::cpu::HleMsAbi_D3D12XboxCreateDevice))(nullptr, 0U, nullptr, &d3d12_dev) == 0);
         assert(d3d12_dev != nullptr);
