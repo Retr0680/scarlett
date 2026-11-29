@@ -353,9 +353,23 @@ int main() {
             scarlett::shader_lifter::Xs2DivergenceEmulator::WrapForSm66Compilation(lifted_cs_body);
         assert(wrapped_cs_hlsl.find("LiftedShaderEntry") != std::string::npos);
 
-        // RDNA2 Pixel ISA: v_mov_b32_e32 v0, s0; exp mrt0 v0,v0,v0,v0 done; s_endpgm
+        // RDNA2 Vertex ISA: v_mov_b32_e32 v0, s3; exp pos0 v0,v0,v0,v0 done; s_endpgm
+        const uint32_t rdna2_vs_isa[] = {
+            0x7E000203U,
+            0xC40018CFU, 0x00000000U,
+            0xBF810000U,
+        };
+        auto vs_blocks = cfg_parser.BuildControlFlowGraph(
+            reinterpret_cast<const uint8_t*>(rdna2_vs_isa), sizeof(rdna2_vs_isa));
+        assert(!vs_blocks.empty());
+        const std::string lifted_vs_body = div_emu.LiftVertexShader(vs_blocks);
+        const std::string wrapped_vs_hlsl =
+            scarlett::shader_lifter::Xs2DivergenceEmulator::WrapForSm66VertexShader(lifted_vs_body);
+        assert(wrapped_vs_hlsl.find("ScarlettVertexMain") != std::string::npos);
+
+        // RDNA2 Pixel ISA: v_mov_b32_e32 v0, s17; exp mrt0 v0,v0,v0,v0 done; s_endpgm
         const uint32_t rdna2_ps_isa[] = {
-            0x7E000200U,
+            0x7E000211U,
             0xC400180FU, 0x00000000U,
             0xBF810000U,
         };
@@ -365,23 +379,28 @@ int main() {
         const std::string lifted_ps_body = div_emu.LiftPixelShader(ps_blocks);
         const std::string wrapped_ps_hlsl =
             scarlett::shader_lifter::Xs2DivergenceEmulator::WrapForSm66PixelShader(lifted_ps_body);
-        assert(wrapped_ps_hlsl.find("LiftedPixelEntry") != std::string::npos);
+        assert(wrapped_ps_hlsl.find("ScarlettPixelMain") != std::string::npos);
 
         scarlett::shader_lifter::DxilSpirvCompiler spirv_compiler;
-        auto spv_res = spirv_compiler.CompileHlslToSpirv(wrapped_cs_hlsl, L"ScarlettWave64ComputeMain", L"cs_6_6");
+        auto cs_spv = spirv_compiler.CompileHlslToSpirv(wrapped_cs_hlsl, L"ScarlettWave64ComputeMain", L"cs_6_6");
+        auto vs_spv = spirv_compiler.CompileHlslToSpirv(wrapped_vs_hlsl, L"ScarlettVertexMain", L"vs_6_6");
+        auto ps_spv = spirv_compiler.CompileHlslToSpirv(wrapped_ps_hlsl, L"ScarlettPixelMain", L"ps_6_6");
         if (spirv_compiler.IsAvailable()) {
-            if (!spv_res.success) {
-                std::fprintf(stderr, "[DXC_ERR] %s\n", spv_res.diagnostics.c_str());
+            for (const auto* res : {&cs_spv, &vs_spv, &ps_spv}) {
+                if (!res->success) {
+                    std::fprintf(stderr, "[DXC_ERR] %s\n", res->diagnostics.c_str());
+                }
+                assert(res->success);
+                assert(!res->spirv_words.empty());
+                assert(res->spirv_words[0] == 0x07230203U);
             }
-            assert(spv_res.success);
-            assert(!spv_res.spirv_words.empty());
-            assert(spv_res.spirv_words[0] == 0x07230203U);
         } else {
-            assert(!spv_res.success);
+            assert(!cs_spv.success && !vs_spv.success && !ps_spv.success);
         }
 
-        std::fprintf(stdout, "[TEST] RDNA2 Shader Lifter (CfgBlocks=%zu, DxcAvailable=%d, SpirvWords=%zu) Verified.\n\n",
-                     cs_blocks.size(), spirv_compiler.IsAvailable() ? 1 : 0, spv_res.spirv_words.size());
+        std::fprintf(stdout, "[TEST] RDNA2 Shader Lifter (CfgBlocks=%zu, DxcAvailable=%d, CS/VS/PS SpirvWords=%zu/%zu/%zu) Verified.\n\n",
+                     cs_blocks.size(), spirv_compiler.IsAvailable() ? 1 : 0,
+                     cs_spv.spirv_words.size(), vs_spv.spirv_words.size(), ps_spv.spirv_words.size());
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
