@@ -338,21 +338,21 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                     if (reg == 0x2C08U) { // SPI_SHADER_PGM_LO_PS
                         pm4_ps_pgm_va_ = (pm4_ps_pgm_va_ & 0xFFFFFFFF00000000ULL) | (static_cast<uint64_t>(val) << 8);
                     } else if (reg == 0x2C09U) { // SPI_SHADER_PGM_HI_PS
-                        pm4_ps_pgm_va_ = (pm4_ps_pgm_va_ & 0x00000000FFFFFFFFULL) | (static_cast<uint64_t>(val) << 40);
+                        pm4_ps_pgm_va_ = (pm4_ps_pgm_va_ & 0x000000FFFFFFFFFFULL) | (static_cast<uint64_t>(val) << 40);
                         bound_ps_microcode_ = ReadGuestRdna2Microcode(pm4_ps_pgm_va_);
                     } else if (reg >= 0x2C0CU && reg <= 0x2C2BU) { // SPI_SHADER_USER_DATA_PS_0..31
                         SetGraphicsRoot32BitConstants(0, 1, &val, reg - 0x2C0CU);
                     } else if (reg == 0x2C48U) { // SPI_SHADER_PGM_LO_VS
                         pm4_vs_pgm_va_ = (pm4_vs_pgm_va_ & 0xFFFFFFFF00000000ULL) | (static_cast<uint64_t>(val) << 8);
                     } else if (reg == 0x2C49U) { // SPI_SHADER_PGM_HI_VS
-                        pm4_vs_pgm_va_ = (pm4_vs_pgm_va_ & 0x00000000FFFFFFFFULL) | (static_cast<uint64_t>(val) << 40);
+                        pm4_vs_pgm_va_ = (pm4_vs_pgm_va_ & 0x000000FFFFFFFFFFULL) | (static_cast<uint64_t>(val) << 40);
                         bound_vs_microcode_ = ReadGuestRdna2Microcode(pm4_vs_pgm_va_);
                     } else if (reg >= 0x2C4CU && reg <= 0x2C5BU) { // SPI_SHADER_USER_DATA_VS_0..15
                         SetGraphicsRoot32BitConstants(0, 1, &val, reg - 0x2C4CU);
                     } else if (reg == 0x2E00U) { // SPI_SHADER_PGM_LO_CS
                         pm4_cs_pgm_va_ = (pm4_cs_pgm_va_ & 0xFFFFFFFF00000000ULL) | (static_cast<uint64_t>(val) << 8);
                     } else if (reg == 0x2E01U) { // SPI_SHADER_PGM_HI_CS
-                        pm4_cs_pgm_va_ = (pm4_cs_pgm_va_ & 0x00000000FFFFFFFFULL) | (static_cast<uint64_t>(val) << 40);
+                        pm4_cs_pgm_va_ = (pm4_cs_pgm_va_ & 0x000000FFFFFFFFFFULL) | (static_cast<uint64_t>(val) << 40);
                         bound_cs_microcode_ = ReadGuestRdna2Microcode(pm4_cs_pgm_va_);
                         bound_compute_microcode_ = bound_cs_microcode_;
                     } else if (reg >= 0x2E40U && reg <= 0x2E5FU) { // SPI_SHADER_USER_DATA_CS_0..31
@@ -394,7 +394,7 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                 const uint32_t dim_y = payload[1];
                 const uint32_t dim_z = payload[2];
                 std::fprintf(stdout, "[GX12_PM4] IT_DISPATCH_DIRECT -> ThreadGroups=(%u, %u, %u).\n", dim_x, dim_y, dim_z);
-                if (!bound_cs_microcode_.empty()) {
+                if (display_engine_ && !bound_cs_microcode_.empty()) {
                     std::vector<uint32_t> pm4_cs_vgprs(16, 0);
                     if (!DispatchCompute(dim_x, dim_y, dim_z, pm4_cs_vgprs)) return false;
                 }
