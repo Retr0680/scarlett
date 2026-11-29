@@ -289,24 +289,35 @@ int main() {
         auto* indices32 = reinterpret_cast<uint32_t*>(ib32_guest_va);
         indices32[0] = 0U; indices32[1] = 1U; indices32[2] = 2U;
 
-        // 256-byte aligned RDNA2 compute shader microcode (s_nop 0; s_endpgm)
+        // 256-byte aligned RDNA2 CS, VS, and PS shader microcode (s_nop 0; s_endpgm)
         const uint64_t cs_pgm_va = ib_guest_va + 0x200ULL;
-        auto* cs_code = reinterpret_cast<uint32_t*>(cs_pgm_va);
-        cs_code[0] = 0xBF800000U; // s_nop 0
-        cs_code[1] = 0xBF810000U; // s_endpgm
+        const uint64_t vs_pgm_va = ib_guest_va + 0x300ULL;
+        const uint64_t ps_pgm_va = ib_guest_va + 0x400ULL;
+        for (uint64_t pgm_va : {cs_pgm_va, vs_pgm_va, ps_pgm_va}) {
+            auto* code = reinterpret_cast<uint32_t*>(pgm_va);
+            code[0] = 0xBF800000U; // s_nop 0
+            code[1] = 0xBF810000U; // s_endpgm
+        }
 
         auto make_pm4_type3 = [](uint32_t opcode, uint32_t body_words) -> uint32_t {
             return (3U << 30) | (((body_words - 1U) & 0x3FFFU) << 16) | ((opcode & 0xFFU) << 8);
         };
         const uint32_t cs_pgm_lo = static_cast<uint32_t>((cs_pgm_va >> 8) & 0xFFFFFFFFULL);
         const uint32_t cs_pgm_hi = static_cast<uint32_t>(cs_pgm_va >> 40);
+        const uint32_t vs_pgm_lo = static_cast<uint32_t>((vs_pgm_va >> 8) & 0xFFFFFFFFULL);
+        const uint32_t vs_pgm_hi = static_cast<uint32_t>(vs_pgm_va >> 40);
+        const uint32_t ps_pgm_lo = static_cast<uint32_t>((ps_pgm_va >> 8) & 0xFFFFFFFFULL);
+        const uint32_t ps_pgm_hi = static_cast<uint32_t>(ps_pgm_va >> 40);
         const uint32_t ib16_lo = static_cast<uint32_t>(ib_guest_va & 0xFFFFFFFFULL);
         const uint32_t ib16_hi = static_cast<uint32_t>(ib_guest_va >> 32);
         const uint32_t ib32_lo = static_cast<uint32_t>(ib32_guest_va & 0xFFFFFFFFULL);
         const uint32_t ib32_hi = static_cast<uint32_t>(ib32_guest_va >> 32);
         const uint32_t pm4_stream[] = {
             make_pm4_type3(0x10U, 1U), 0x00000000U,                               // IT_NOP
+            make_pm4_type3(0x76U, 3U), 0x00000008U, ps_pgm_lo, ps_pgm_hi,         // IT_SET_SH_REG: SPI_SHADER_PGM_LO_PS..HI_PS (0x2C08..0x2C09)
             make_pm4_type3(0x76U, 2U), 0x0000000CU, 0xDEADBEEFU,                  // IT_SET_SH_REG: SPI_SHADER_USER_DATA_PS_0 (0x2C0C)
+            make_pm4_type3(0x76U, 3U), 0x00000048U, vs_pgm_lo, vs_pgm_hi,         // IT_SET_SH_REG: SPI_SHADER_PGM_LO_VS..HI_VS (0x2C48..0x2C49)
+            make_pm4_type3(0x76U, 2U), 0x0000004CU, 0x12345678U,                  // IT_SET_SH_REG: SPI_SHADER_USER_DATA_VS_0 (0x2C4C)
             make_pm4_type3(0x76U, 3U), 0x00000200U, cs_pgm_lo, cs_pgm_hi,         // IT_SET_SH_REG: SPI_SHADER_PGM_LO_CS..HI_CS (0x2E00..0x2E01)
             make_pm4_type3(0x76U, 2U), 0x00000240U, 0xCAFEBABEU,                  // IT_SET_SH_REG: SPI_SHADER_USER_DATA_CS_0 (0x2E40)
             make_pm4_type3(0x27U, 5U), 6U, ib16_lo, ib16_hi, 6U, 0x00000000U,     // IT_DRAW_INDEX_2 (6 R16_UINT indices)
@@ -316,7 +327,7 @@ int main() {
         };
         uint32_t pm4_packets = 0U;
         assert(gx12_ctx.ExecutePm4CommandBuffer(pm4_stream, &pm4_packets));
-        assert(pm4_packets == 8U);
+        assert(pm4_packets == 11U);
         std::fprintf(stdout, "[TEST] Gx12Context::ExecutePm4CommandBuffer (PacketsExecuted=%u) Verified.\n\n",
                      pm4_packets);
     }
