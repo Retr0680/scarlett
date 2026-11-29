@@ -1,5 +1,8 @@
 #include "scarlett/cpu/guest_thread_bridge.hpp"
 #include "scarlett/gx12/gx12_device.hpp"
+#include "scarlett/shader_lifter/xs2_cfg_parser.hpp"
+#include "scarlett/shader_lifter/xs2_divergence_emulator.hpp"
+#include "scarlett/shader_lifter/dxil_spirv_compiler.hpp"
 #include "scarlett/loader/pe_xvc_loader.hpp"
 #include "scarlett/vmem/unified_memory.hpp"
 
@@ -330,6 +333,55 @@ int main() {
         assert(pm4_packets == 11U);
         std::fprintf(stdout, "[TEST] Gx12Context::ExecutePm4CommandBuffer (PacketsExecuted=%u) Verified.\n\n",
                      pm4_packets);
+    }
+
+    // 8. Verify RDNA2 CFG Parsing, SM 6.6 HLSL Lifting & DXC -> SPIR-V Compilation
+    {
+        // RDNA2 Compute ISA: v_mov_b32_e32 v0, s0 (0x7E000200); s_endpgm (0xBF810000)
+        const uint32_t rdna2_cs_isa[] = {
+            0x7E000200U,
+            0xBF810000U,
+        };
+        scarlett::shader_lifter::Xs2CfgParser cfg_parser;
+        auto cs_blocks = cfg_parser.BuildControlFlowGraph(
+            reinterpret_cast<const uint8_t*>(rdna2_cs_isa), sizeof(rdna2_cs_isa));
+        assert(!cs_blocks.empty());
+
+        scarlett::shader_lifter::Xs2DivergenceEmulator div_emu;
+        const std::string lifted_cs_body = div_emu.EmulateDivergence(cs_blocks);
+        const std::string wrapped_cs_hlsl =
+            scarlett::shader_lifter::Xs2DivergenceEmulator::WrapForSm66Compilation(lifted_cs_body);
+        assert(wrapped_cs_hlsl.find("LiftedShaderEntry") != std::string::npos);
+
+        // RDNA2 Pixel ISA: v_mov_b32_e32 v0, s0; exp mrt0 v0,v0,v0,v0 done; s_endpgm
+        const uint32_t rdna2_ps_isa[] = {
+            0x7E000200U,
+            0xC400180FU, 0x00000000U,
+            0xBF810000U,
+        };
+        auto ps_blocks = cfg_parser.BuildControlFlowGraph(
+            reinterpret_cast<const uint8_t*>(rdna2_ps_isa), sizeof(rdna2_ps_isa));
+        assert(!ps_blocks.empty());
+        const std::string lifted_ps_body = div_emu.LiftPixelShader(ps_blocks);
+        const std::string wrapped_ps_hlsl =
+            scarlett::shader_lifter::Xs2DivergenceEmulator::WrapForSm66PixelShader(lifted_ps_body);
+        assert(wrapped_ps_hlsl.find("LiftedPixelEntry") != std::string::npos);
+
+        scarlett::shader_lifter::DxilSpirvCompiler spirv_compiler;
+        auto spv_res = spirv_compiler.CompileHlslToSpirv(wrapped_cs_hlsl, L"ScarlettWave64ComputeMain", L"cs_6_6");
+        if (spirv_compiler.IsAvailable()) {
+            if (!spv_res.success) {
+                std::fprintf(stderr, "[DXC_ERR] %s\n", spv_res.diagnostics.c_str());
+            }
+            assert(spv_res.success);
+            assert(!spv_res.spirv_words.empty());
+            assert(spv_res.spirv_words[0] == 0x07230203U);
+        } else {
+            assert(!spv_res.success);
+        }
+
+        std::fprintf(stdout, "[TEST] RDNA2 Shader Lifter (CfgBlocks=%zu, DxcAvailable=%d, SpirvWords=%zu) Verified.\n\n",
+                     cs_blocks.size(), spirv_compiler.IsAvailable() ? 1 : 0, spv_res.spirv_words.size());
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
