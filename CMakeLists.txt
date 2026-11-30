@@ -130,6 +130,11 @@ add_executable(test_master_boot
 )
 target_link_libraries(test_master_boot PRIVATE scarlett_runtime)
 
+add_executable(test_scarlett_boot_cli
+    tests/test_scarlett_boot_cli.cpp
+)
+add_dependencies(test_scarlett_boot_cli scarlett_boot)
+
 # -----------------------------------------------------------------------------
 # Cross-Compile Genuine Guest PE64 Executable (guest_pe_smoke.exe) via Clang/LLD
 # -----------------------------------------------------------------------------
@@ -157,13 +162,31 @@ if(CLANGXX_BIN AND LLVM_DLLTOOL_BIN)
         "EXPORTS\n"
         "    XTaskQueueCreate\n"
         "    XTaskQueueDispatch\n"
+        "    XTaskQueueCloseHandle\n"
+        "    XUserGetId\n"
         "    XUserGetTokenAndSignatureUtf16Async\n"
+        "    XGameSaveInitializeProvider\n"
+        "    XGameSaveCloseProvider\n"
+    )
+
+    file(WRITE "${PE_DEF_DIR}/d3d12_x.def"
+        "LIBRARY d3d12_x.dll\n"
+        "EXPORTS\n"
+        "    D3D12XboxCreateDevice\n"
+    )
+
+    file(WRITE "${PE_DEF_DIR}/dxgi.def"
+        "LIBRARY dxgi.dll\n"
+        "EXPORTS\n"
+        "    CreateDXGIFactory1\n"
     )
 
     add_custom_command(
         OUTPUT "${CMAKE_BINARY_DIR}/guest_pe_smoke.exe"
         COMMAND "${LLVM_DLLTOOL_BIN}" -m i386:x86-64 -d "${PE_DEF_DIR}/kernelx.def" -l "${PE_DEF_DIR}/kernelx.lib"
         COMMAND "${LLVM_DLLTOOL_BIN}" -m i386:x86-64 -d "${PE_DEF_DIR}/xgameruntime.def" -l "${PE_DEF_DIR}/xgameruntime.lib"
+        COMMAND "${LLVM_DLLTOOL_BIN}" -m i386:x86-64 -d "${PE_DEF_DIR}/d3d12_x.def" -l "${PE_DEF_DIR}/d3d12_x.lib"
+        COMMAND "${LLVM_DLLTOOL_BIN}" -m i386:x86-64 -d "${PE_DEF_DIR}/dxgi.def" -l "${PE_DEF_DIR}/dxgi.lib"
         COMMAND "${CLANGXX_BIN}"
             --target=x86_64-pc-windows-msvc
             -fuse-ld=lld
@@ -171,6 +194,8 @@ if(CLANGXX_BIN AND LLVM_DLLTOOL_BIN)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_pe_smoke.cpp"
             "${PE_DEF_DIR}/kernelx.lib"
             "${PE_DEF_DIR}/xgameruntime.lib"
+            "${PE_DEF_DIR}/d3d12_x.lib"
+            "${PE_DEF_DIR}/dxgi.lib"
             -Wl,/entry:GuestMain,/subsystem:console,/base:0x140000000,/dynamicbase
             -o "${CMAKE_BINARY_DIR}/guest_pe_smoke.exe"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_pe_smoke.cpp"
@@ -178,7 +203,12 @@ if(CLANGXX_BIN AND LLVM_DLLTOOL_BIN)
     )
 
     add_custom_target(guest_pe_smoke ALL DEPENDS "${CMAKE_BINARY_DIR}/guest_pe_smoke.exe")
+    add_dependencies(test_scarlett_boot_cli guest_pe_smoke)
 endif()
+
+enable_testing()
+add_test(NAME master_boot COMMAND test_master_boot)
+add_test(NAME scarlett_boot_cli COMMAND test_scarlett_boot_cli)
 set_source_files_properties(src/shader_lifter/dxil_spirv_compiler.cpp PROPERTIES
     COMPILE_DEFINITIONS "SCARLETT_SKIP_WIN32_COMPAT"
     

@@ -1,13 +1,87 @@
 #include "scarlett/cpu/guest_thread_bridge.hpp"
 #include "scarlett/gx12/gx12_device.hpp"
+#include "scarlett/gx12/gx12_display.hpp"
 #include "scarlett/kernelx/kernelx_mvp.hpp"
 #include "scarlett/loader/pe_xvc_loader.hpp"
 #include "scarlett/vmem/unified_memory.hpp"
+#include "scarlett/xgr/acp_audio_hle.hpp"
+#include "scarlett/xgr/gameinput_hle.hpp"
+#include "scarlett/xgr/spatial_audio.hpp"
+#include "scarlett/xgr/xtaskqueue.hpp"
+#include "scarlett/xgr/xuser.hpp"
 #include "scarlett/xstorage/virtual_volume_router.hpp"
+#include "scarlett/xstorage/xstorage_queue.hpp"
 
+#include <SDL3/SDL.h>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
+
+namespace scarlett::kernelx {
+HRESULT SCARLETT_MS_ABI HLE_XSpatialAudioCreateClient(REFIID riid, void** ppClient);
+}
+
+namespace {
+
+struct RuntimeSubsystems {
+    scarlett::vmem::UnifiedMemoryManager              vmem;
+    scarlett::xgr::XTaskQueueHandle                   task_queue       = nullptr;
+    uint64_t                                          default_user     = 0ULL;
+    std::unique_ptr<scarlett::xstorage::XboxDirectStorageQueue> dstorage_queue;
+    scarlett::gx12::Gx12Context                       gx12_ctx;
+    std::unique_ptr<scarlett::gx12::ScarlettDisplayEngine> display_engine;
+    scarlett::xgr::IXAudio2*                          xaudio2          = nullptr;
+    scarlett::xgr::IXAudio2MasteringVoice*            mastering_voice  = nullptr;
+    IUnknown*                                         spatial_audio    = nullptr;
+    IUnknown*                                         game_input       = nullptr;
+    bool                                              vmem_bound       = false;
+
+    ~RuntimeSubsystems() {
+        Shutdown();
+    }
+
+    void Shutdown() noexcept {
+        if (game_input) {
+            game_input->Release();
+            game_input = nullptr;
+        }
+        if (spatial_audio) {
+            spatial_audio->Release();
+            spatial_audio = nullptr;
+        }
+        if (mastering_voice) {
+            mastering_voice->DestroyVoice();
+            mastering_voice = nullptr;
+        }
+        if (xaudio2) {
+            xaudio2->Release();
+            xaudio2 = nullptr;
+        }
+        if (dstorage_queue) {
+            dstorage_queue->WaitForIdle();
+            dstorage_queue.reset();
+        }
+        gx12_ctx.AttachDisplayEngine(nullptr);
+        display_engine.reset();
+        if (default_user != 0ULL) {
+            scarlett::xgr::HLE_XUserCloseHandle(default_user);
+            default_user = 0ULL;
+        }
+        if (task_queue) {
+            scarlett::xgr::HLE_XTaskQueueCloseHandle(task_queue);
+            task_queue = nullptr;
+        }
+        if (vmem_bound) {
+            scarlett::kernelx::BindGlobalUnifiedMemoryManager(nullptr);
+            vmem_bound = false;
+        }
+        SDL_Quit();
+        std::fprintf(stdout, "[BOOT] Clean teardown of audio, display, queues, and VMEM complete.\n");
+    }
+};
+
+} // namespace
 
 int main(int argc, char** argv) {
     std::fprintf(stdout,
@@ -26,29 +100,91 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 1. Mount Virtual Volumes (G:\, D:\, T:\) relative to the package directory
+    // 1. Mount Virtual Volumes (G:\, D:\, T:\, S:\) relative to the package directory
     scarlett::xstorage::VirtualVolumeRouter::Initialize(pkg_path.parent_path());
+    if (!scarlett::xstorage::VirtualVolumeRouter::IsInitialized()) {
+        std::fprintf(stderr, "[BOOT] Fatal: VirtualVolumeRouter initialization failed.\n");
+        return 1;
+    }
+    std::fprintf(stdout, "[VFS] S:\\       -> %s\n",
+                 scarlett::xstorage::VirtualVolumeRouter::TranslateGuestPathUtf8("S:\\").c_str());
+
+    RuntimeSubsystems rt;
 
     // 2. Reserve 64 GB Unified Memory Arena & bind to KernelX allocator
-    scarlett::vmem::UnifiedMemoryManager vmem;
-    if (auto res = vmem.Initialize(); !res) {
+    if (auto res = rt.vmem.Initialize(); !res) {
         std::fprintf(stderr, "[BOOT] Fatal: Failed to reserve 64 GB Unified Memory Arena.\n");
         return 1;
     }
-    const uintptr_t arena_base = reinterpret_cast<uintptr_t>(vmem.GetArenaBase());
-    scarlett::kernelx::BindGlobalUnifiedMemoryManager(&vmem);
+    const uintptr_t arena_base = reinterpret_cast<uintptr_t>(rt.vmem.GetArenaBase());
+    scarlett::kernelx::BindGlobalUnifiedMemoryManager(&rt.vmem);
+    rt.vmem_bound = true;
 
-    // 3. Initialize GX12 (D3D12X -> Host Vulkan 1.3) GPU device context
+    // 3. Initialize default XTaskQueue & default XUser profile
+    if (FAILED(scarlett::xgr::HLE_XTaskQueueCreate(
+            scarlett::xgr::XTaskQueueDispatchMode::Manual,
+            scarlett::xgr::XTaskQueueDispatchMode::Manual,
+            &rt.task_queue))) {
+        std::fprintf(stderr, "[BOOT] Fatal: Failed to initialize default XTaskQueue.\n");
+        return 1;
+    }
+    {
+        scarlett::xgr::XAsyncBlock user_async{};
+        user_async.queue = rt.task_queue;
+        if (FAILED(scarlett::xgr::HLE_XUserAddAsync(0U, &user_async)) ||
+            FAILED(scarlett::xgr::HLE_XAsyncGetStatus(&user_async, true)) ||
+            FAILED(scarlett::xgr::HLE_XUserAddResult(&user_async, &rt.default_user))) {
+            std::fprintf(stderr, "[BOOT] Fatal: Failed to initialize default XUser profile.\n");
+            return 1;
+        }
+        uint64_t xuid = 0ULL;
+        (void)scarlett::xgr::HLE_XUserGetId(rt.default_user, &xuid);
+        std::fprintf(stdout, "[BOOT] Default XUser Ready (Handle=0x%016llX, XUID=0x%016llX).\n",
+                     static_cast<unsigned long long>(rt.default_user),
+                     static_cast<unsigned long long>(xuid));
+    }
+
+    // 4. Initialize DirectStorage-X async queue
+    rt.dstorage_queue = std::make_unique<scarlett::xstorage::XboxDirectStorageQueue>(2048);
+
+    // 5. Initialize GX12 (D3D12X -> Host Vulkan 1.3) GPU device context & SDL3 display (headless fallback safe)
     scarlett::gx12::D3D12XBOX_CREATE_DEVICE_PARAMETERS dev_params{};
     dev_params.Version = 12U;
-    scarlett::gx12::Gx12Context gx12_ctx;
-    if (FAILED(gx12_ctx.Initialize(arena_base, &dev_params))) {
+    if (FAILED(rt.gx12_ctx.Initialize(arena_base, &dev_params))) {
         std::fprintf(stderr, "[BOOT] Fatal: Failed to initialize Gx12Context.\n");
         return 1;
     }
 
-    // 4. Initialize Guest x86-64 TEB/PEB environment & bind default ms_abi HLE thunks
-    scarlett::cpu::GuestThreadContext guest_thread(0x020002000000ULL, &gx12_ctx);
+    rt.display_engine = std::make_unique<scarlett::gx12::ScarlettDisplayEngine>();
+    if (FAILED(rt.display_engine->Initialize(nullptr, rt.gx12_ctx.GetHostDevice(), nullptr, 1280, 720))) {
+        std::fprintf(stderr, "[BOOT] Fatal: Failed to initialize ScarlettDisplayEngine.\n");
+        return 1;
+    }
+    rt.gx12_ctx.AttachDisplayEngine(rt.display_engine.get());
+
+    // 6. Initialize ACP XAudio2 & Spatial Audio subsystems
+    if (FAILED(scarlett::xgr::HLE_XAudio2Create(&rt.xaudio2, 0U, 0U)) || !rt.xaudio2) {
+        std::fprintf(stderr, "[BOOT] Fatal: Failed to initialize ACP XAudio2 HLE.\n");
+        return 1;
+    }
+    if (FAILED(rt.xaudio2->CreateMasteringVoice(&rt.mastering_voice, 2U, 48000U, 0U, nullptr, nullptr, 0U))) {
+        std::fprintf(stderr, "[BOOT] Fatal: Failed to create XAudio2 mastering voice.\n");
+        return 1;
+    }
+    if (FAILED(scarlett::kernelx::HLE_XSpatialAudioCreateClient(
+            IID_IUnknown, reinterpret_cast<void**>(&rt.spatial_audio)))) {
+        std::fprintf(stderr, "[BOOT] Fatal: Failed to initialize Spatial Audio HLE.\n");
+        return 1;
+    }
+
+    // 7. Initialize GameInput HLE subsystem
+    if (FAILED(scarlett::xgr::HLE_GameInputCreate(reinterpret_cast<void**>(&rt.game_input)))) {
+        std::fprintf(stderr, "[BOOT] Fatal: Failed to initialize GameInput HLE.\n");
+        return 1;
+    }
+
+    // 8. Initialize Guest x86-64 TEB/PEB environment & bind full HLE thunks
+    scarlett::cpu::GuestThreadContext guest_thread(0x020002000000ULL, &rt.gx12_ctx);
     if (!guest_thread.InitializeThreadEnvironment()) {
         std::fprintf(stderr, "[BOOT] Fatal: Failed to initialize GuestThreadContext.\n");
         return 1;
@@ -57,7 +193,7 @@ int main(int argc, char** argv) {
     scarlett::loader::PeXvcLoader loader;
     guest_thread.BindDefaultHleThunks(loader);
 
-    // 5. Load PE32+ executable or XVC (`msft-xvd`) package into the 64 GB arena
+    // 9. Load PE32+ executable or XVC (`msft-xvd`) package into the 64 GB arena
     constexpr uint64_t kDefaultImageBase = 0x020001800000ULL;
     scarlett::loader::LoadedImage image{};
     if (!loader.LoadFromFile(pkg_path.string(), kDefaultImageBase, image)) {
@@ -74,7 +210,7 @@ int main(int argc, char** argv) {
         image.relocs_applied,
         image.imports_resolved);
 
-    // 6. Execute Guest EntryPoint (`ms_abi` + GS TEB swap)
+    // 10. Execute Guest EntryPoint (`ms_abi` + GS TEB swap)
     std::fprintf(stdout, "[BOOT] Jumping to Guest EntryPoint...\n\n");
     std::fflush(stdout);
 

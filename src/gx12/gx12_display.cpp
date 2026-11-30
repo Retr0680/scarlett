@@ -342,13 +342,14 @@ HRESULT ScarlettDisplayEngine::Initialize(
             PresentX(0, nullptr, nullptr);
             return S_OK;
         }
+        if (sdl_window_) {
+            SDL_DestroyWindow(sdl_window_);
+            sdl_window_ = nullptr;
+        }
     }
 
-    if (!factory || !device_ || !direct_queue_) {
-        std::fprintf(stdout, "[GX12_DISPLAY] Initialized %ux%u Headless Frame-Token Pacer.\n", width, height);
-        return S_OK;
-    }
-
+    std::fprintf(stdout, "[GX12_DISPLAY] Initialized %ux%u Headless Frame-Token Pacer.\n", width, height);
+    (void)factory;
     return S_OK;
 }
 

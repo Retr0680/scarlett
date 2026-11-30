@@ -1,4 +1,5 @@
 #include "scarlett/cpu/guest_thread_bridge.hpp"
+#include "scarlett/kernelx/kernelx_mvp.hpp"
 #include <algorithm>
 #include <asm/prctl.h>
 #include <atomic>
@@ -1199,6 +1200,14 @@ GuestThreadContext::~GuestThreadContext() {
 }
 
 void GuestThreadContext::BindDefaultHleThunks(scarlett::loader::PeXvcLoader& loader) {
+    scarlett::kernelx::ForEachMasterScarlettExport(
+        [](std::string_view mod, std::string_view fn, void* ptr, void* ctx) {
+            if (!ptr || !ctx) return;
+            auto* ldr = static_cast<scarlett::loader::PeXvcLoader*>(ctx);
+            ldr->RegisterHleThunk(std::string(mod), std::string(fn), reinterpret_cast<uint64_t>(ptr));
+        },
+        &loader);
+
     loader.RegisterHleThunk("kernelx.dll", "VirtualAlloc", reinterpret_cast<uint64_t>(&HleMsAbi_VirtualAlloc));
     loader.RegisterHleThunk("kernelx.dll", "QueryPerformanceCounter", reinterpret_cast<uint64_t>(&HleMsAbi_QueryPerformanceCounter));
     using FnDeviceCreate = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
@@ -1226,6 +1235,7 @@ bool GuestThreadContext::InitializeThreadEnvironment() {
     teb->self_teb    = teb_va_;
     teb->process_id  = 0x169ULL;
     teb->thread_id   = 0x1001ULL;
+    teb->tls_array   = arena_base_ + 0x4000ULL;
     teb->peb_address = peb_va_;
 
     tl_stats    = &stats_;

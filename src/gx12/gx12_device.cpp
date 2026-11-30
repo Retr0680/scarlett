@@ -812,6 +812,9 @@ bool Gx12Context::PresentFrame(uint32_t sync_interval) {
     const uint32_t next_idx = (current_frame_index_.load(std::memory_order_acquire) + 1U) % 3U;
     current_frame_index_.store(next_idx, std::memory_order_release);
     last_sync_interval_.store(clamped_interval, std::memory_order_release);
+    if (display_engine_) {
+        (void)display_engine_->PresentX(0, nullptr, nullptr);
+    }
     std::fprintf(stdout, "[GX12_PRESENT] Frame=%u PresentCount=%llu SyncInterval=%u PacingWaits=%llu\n", next_idx, static_cast<unsigned long long>(count), clamped_interval, static_cast<unsigned long long>(frame_pacing_waits_.load(std::memory_order_acquire)));
     return true;
 }

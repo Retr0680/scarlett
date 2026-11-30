@@ -16,6 +16,12 @@ struct XboxGameSaveProviderObject {
 };
 using XboxGameSaveProviderHandle = XboxGameSaveProviderObject*;
 
+HRESULT SCARLETT_MS_ABI HLE_XGameSaveInitializeProvider(
+    const char* userContext,
+    const char* configurationId,
+    uint8_t syncOnDemand,
+    XboxGameSaveProviderHandle* provider);
+
 HRESULT SCARLETT_MS_ABI HLE_XGameSaveInitializeProviderAsync(
     const char* userContext,
     const char* configurationId,

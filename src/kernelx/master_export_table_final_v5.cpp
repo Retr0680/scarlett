@@ -67,6 +67,7 @@ static const ExportEntry kMasterExports[] = {
     {"xgameruntime.dll", "XUserGetTokenAndSignatureUtf16Result",        reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Result)},
     {"xgameruntime.dll", "XStoreQueryGameLicenseAsync",          reinterpret_cast<void*>(&scarlett::xgr::HLE_XStoreQueryGameLicenseAsync)},
     {"xgameruntime.dll", "XStoreQueryGameLicenseResult",         reinterpret_cast<void*>(&scarlett::xgr::HLE_XStoreQueryGameLicenseResult)},
+    {"xgameruntime.dll", "XGameSaveInitializeProvider",          reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveInitializeProvider)},
     {"xgameruntime.dll", "XGameSaveInitializeProviderAsync",     reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveInitializeProviderAsync)},
     {"xgameruntime.dll", "XGameSaveInitializeProviderResult",    reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveInitializeProviderResult)},
     {"xgameruntime.dll", "XGameSaveCloseProvider",               reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveCloseProvider)},
@@ -121,6 +122,15 @@ void* ResolveMasterScarlettExport(std::string_view dll_name, std::string_view fu
         }
     }
     return nullptr;
+}
+
+void ForEachMasterScarlettExport(
+    void (*callback)(std::string_view module_name, std::string_view func_name, void* func_ptr, void* user_ctx),
+    void* user_ctx) noexcept {
+    if (!callback) return;
+    for (const auto& entry : kMasterExports) {
+        callback(entry.module_name, entry.function_name, entry.hle_func_ptr, user_ctx);
+    }
 }
 
 }

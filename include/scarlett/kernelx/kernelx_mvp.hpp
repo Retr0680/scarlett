@@ -28,6 +28,9 @@ BOOL  SCARLETT_MS_ABI HLE_QueryPerformanceFrequency(LARGE_INTEGER* lpFrequency);
 void  SCARLETT_MS_ABI HLE_OutputDebugStringA(LPCSTR lpOutputString);
 
 void* ResolveMasterScarlettExport(std::string_view dll_name, std::string_view func_name) noexcept;
+void  ForEachMasterScarlettExport(
+    void (*callback)(std::string_view module_name, std::string_view func_name, void* func_ptr, void* user_ctx),
+    void* user_ctx) noexcept;
 void* LookupHleExport(std::string_view dll_name, std::string_view func_name);
 
 }

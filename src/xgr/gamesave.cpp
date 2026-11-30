@@ -27,6 +27,20 @@ std::string SanitizeConfigId(const char* configurationId) {
 
 } // namespace
 
+HRESULT SCARLETT_MS_ABI HLE_XGameSaveInitializeProvider(
+    const char* userContext,
+    const char* configurationId,
+    uint8_t syncOnDemand,
+    XboxGameSaveProviderHandle* provider) {
+    if (!provider) return E_POINTER;
+    XAsyncBlock async{};
+    HRESULT hr = HLE_XGameSaveInitializeProviderAsync(userContext, configurationId, syncOnDemand, &async);
+    if (FAILED(hr)) return hr;
+    hr = HLE_XAsyncGetStatus(&async, true);
+    if (FAILED(hr)) return hr;
+    return HLE_XGameSaveInitializeProviderResult(&async, provider);
+}
+
 HRESULT SCARLETT_MS_ABI HLE_XGameSaveInitializeProviderAsync(
     const char* userContext,
     const char* configurationId,
