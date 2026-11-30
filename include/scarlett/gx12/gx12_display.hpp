@@ -51,6 +51,14 @@ struct BindlessBufferResource {
     VkDeviceSize   byte_size  = 0;
 };
 
+struct GuestVulkanBuffer {
+    VkBuffer       buffer      = VK_NULL_HANDLE;
+    VkDeviceMemory memory      = VK_NULL_HANDLE;
+    void*          mapped_ptr  = nullptr;
+    VkDeviceSize   capacity    = 0;
+    size_t         guest_bytes = 0;
+};
+
 struct BindlessTextureResource {
     VkImage        image      = VK_NULL_HANDLE;
     VkDeviceMemory memory     = VK_NULL_HANDLE;
@@ -81,6 +89,10 @@ public:
         IDXGIFactory7* factory,
         ID3D12Device10* device,
         ID3D12CommandQueue* direct_queue,
+        uint32_t width  = 1280,
+        uint32_t height = 720);
+
+    HRESULT InitializeOffscreenVulkan(
         uint32_t width  = 1280,
         uint32_t height = 720);
 
@@ -124,6 +136,34 @@ public:
         uint32_t slot,
         const void* data,
         size_t byte_size);
+
+    [[nodiscard]] bool RegisterGuestVmemBuffer(
+        uint64_t guest_va,
+        const void* data,
+        size_t byte_size);
+
+    [[nodiscard]] bool ReadbackGuestVmemBuffer(
+        uint64_t guest_va,
+        void* dst_data,
+        size_t byte_size);
+
+    [[nodiscard]] bool ReadbackOffscreenColorPixel(
+        uint32_t x,
+        uint32_t y,
+        uint8_t out_rgba[4]) const;
+
+    [[nodiscard]] uint64_t GetSubmittedDrawCount() const noexcept {
+        return submitted_draw_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t GetSubmittedDispatchCount() const noexcept {
+        return submitted_dispatch_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t GetPresentSubmittedCount() const noexcept {
+        return present_submitted_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] size_t GetRegisteredVmemBufferCount() const noexcept {
+        return guest_vmem_buffers_.size();
+    }
 
     [[nodiscard]] bool RegisterBindlessTexture2D(
         uint32_t slot,
@@ -178,7 +218,10 @@ public:
         uint32_t group_z,
         const std::vector<uint32_t>& sgpr_state,
         std::vector<uint32_t>& vgpr_inout,
-        bool* out_cache_hit = nullptr);
+        bool* out_cache_hit = nullptr,
+        GuestBufferBinding uav0 = {},
+        GuestBufferBinding cbv0 = {},
+        GuestBufferBinding srv0 = {});
 
     [[nodiscard]] bool ExecuteGuestGraphicsDrawIndexedSpirv(
         std::span<const uint32_t> vs_spirv_words,
@@ -194,10 +237,21 @@ public:
         int32_t base_vertex_location,
         uint32_t start_instance_location,
         const std::vector<uint32_t>& sgpr_state,
-        bool* out_cache_hit = nullptr);
+        bool* out_cache_hit = nullptr,
+        std::span<const GuestBufferBinding> vertex_buffers = {},
+        GuestBufferBinding cbv0 = {});
 
 private:
     bool InitVulkanBackend(uint32_t width, uint32_t height);
+    bool EnsureOffscreenTargets(uint32_t width, uint32_t height);
+    bool EnsureDummyBuffer();
+    bool EnsureBindlessComputeLayout();
+    bool EnsureBindlessGraphicsLayout();
+    uint32_t FindMemoryType(uint32_t type_bits, VkMemoryPropertyFlags req) const;
+    GuestVulkanBuffer* SyncGuestBufferInternal(
+        uint64_t guest_va,
+        const void* data,
+        size_t byte_size);
     void ShutdownVulkanBackend();
 
     static constexpr uint32_t kSwapChainBufferCount = 3;
@@ -226,6 +280,13 @@ private:
     VkSampler                           vk_default_bindless_sampler_ = VK_NULL_HANDLE;
     std::unordered_map<uint32_t, BindlessBufferResource> bindless_buffers_;
     std::unordered_map<uint32_t, BindlessTextureResource> bindless_textures_;
+    std::unordered_map<uint64_t, GuestVulkanBuffer>      guest_vmem_buffers_;
+    VkBuffer                            vk_dummy_buffer_              = VK_NULL_HANDLE;
+    VkDeviceMemory                      vk_dummy_memory_              = VK_NULL_HANDLE;
+    VkImage                             vk_offscreen_image_           = VK_NULL_HANDLE;
+    VkDeviceMemory                      vk_offscreen_memory_          = VK_NULL_HANDLE;
+    VkImageView                         vk_offscreen_view_            = VK_NULL_HANDLE;
+    bool                                offscreen_has_draw_           = false;
     VkImage                             vk_depth_image_               = VK_NULL_HANDLE;
     VkDeviceMemory                      vk_depth_memory_              = VK_NULL_HANDLE;
     VkImageView                         vk_depth_view_                = VK_NULL_HANDLE;
@@ -234,6 +295,9 @@ private:
     std::unordered_map<uint64_t, CachedGraphicsPipeline> graphics_pipeline_cache_;
     std::unordered_map<uint64_t, CachedComputePipeline> compute_pipeline_cache_;
     std::unique_ptr<VramBudgetManager>  vk_vram_budget_;
+    std::atomic<uint64_t>               submitted_draw_count_{0};
+    std::atomic<uint64_t>               submitted_dispatch_count_{0};
+    std::atomic<uint64_t>               present_submitted_count_{0};
 
     ID3D12Device10*                     device_                   = nullptr;
     ID3D12CommandQueue*                 direct_queue_             = nullptr;

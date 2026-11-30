@@ -1,5 +1,6 @@
 #include "scarlett/cpu/guest_thread_bridge.hpp"
 #include "scarlett/gx12/gx12_device.hpp"
+#include "scarlett/gx12/gx12_display.hpp"
 #include "scarlett/gx12/pso_cache.hpp"
 #include "scarlett/kernelx/sync_primitives.hpp"
 #include "scarlett/shader_lifter/xs2_cfg_parser.hpp"
@@ -1153,6 +1154,281 @@ int main() {
                      static_cast<unsigned long long>(d3d12x_ctx.GetValidatedGraphicsDraws()),
                      static_cast<unsigned long long>(sync_state.observed_fence),
                      sync_state.counter);
+    }
+
+    // 13. Verify DXBC/DXIL Container Translation + PsoCacheManager Bytecode Cache + Real Vulkan Buffer/Draw/Dispatch Execution
+    {
+        scarlett::shader_lifter::DxilSpirvCompiler dxc_compiler;
+        if (dxc_compiler.IsAvailable()) {
+            const std::string vs_hlsl = R"(
+                cbuffer TintCB : register(b0) { float4 tint; };
+                struct VSIn {
+                    float4 pos : POSITION;
+                    float4 col : COLOR0;
+                };
+                struct VSOut {
+                    float4 pos : SV_Position;
+                    float4 col : COLOR0;
+                };
+                VSOut main(VSIn i) {
+                    VSOut o;
+                    o.pos = i.pos;
+                    o.col = i.col * tint;
+                    return o;
+                }
+            )";
+            const std::string ps_hlsl = R"(
+                struct PSIn {
+                    float4 pos : SV_Position;
+                    float4 col : COLOR0;
+                };
+                float4 main(PSIn i) : SV_Target0 {
+                    return i.col;
+                }
+            )";
+            const std::string cs_hlsl = R"(
+                RWByteAddressBuffer uav0 : register(u0);
+                [numthreads(1, 1, 1)]
+                void main(uint3 tid : SV_DispatchThreadID) {
+                    uav0.Store(0, 0x12345678u);
+                    uav0.Store(4, 0xCAFEBABEu);
+                }
+            )";
+
+            const auto vs_dxil = dxc_compiler.CompileHlslToDxil(vs_hlsl, L"main", L"vs_6_0");
+            const auto ps_dxil = dxc_compiler.CompileHlslToDxil(ps_hlsl, L"main", L"ps_6_0");
+            const auto cs_dxil = dxc_compiler.CompileHlslToDxil(cs_hlsl, L"main", L"cs_6_0");
+            assert(vs_dxil.success && ps_dxil.success && cs_dxil.success);
+
+            uint32_t vs_magic = 0, ps_magic = 0, cs_magic = 0;
+            std::memcpy(&vs_magic, vs_dxil.container_bytes.data(), 4);
+            std::memcpy(&ps_magic, ps_dxil.container_bytes.data(), 4);
+            std::memcpy(&cs_magic, cs_dxil.container_bytes.data(), 4);
+            assert(vs_magic == 0x43425844U && ps_magic == 0x43425844U && cs_magic == 0x43425844U);
+
+            auto run_stage13_pipeline = [&](bool enable_vulkan_offscreen) {
+                scarlett::gx12::Gx12Context ctx13;
+                assert(SUCCEEDED(ctx13.Initialize(arena_base, &dev_params)));
+
+                scarlett::gx12::ScarlettDisplayEngine display13;
+                if (enable_vulkan_offscreen) {
+                    assert(SUCCEEDED(display13.InitializeOffscreenVulkan(256U, 256U)));
+                    ctx13.AttachDisplayEngine(&display13);
+                }
+
+                scarlett::cpu::GuestThreadContext thread13(arena_base + 0x02C00000ULL, &ctx13);
+                assert(thread13.InitializeThreadEnvironment());
+
+                void* dev = nullptr;
+                assert(scarlett::cpu::HleMsAbi_D3D12XboxCreateDevice(nullptr, nullptr, nullptr, &dev) == 0);
+                const auto* dev_vtbl = *reinterpret_cast<const uint64_t* const*>(dev);
+
+                using FnCreateQueue   = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+                using FnCreateAlloc   = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, void**);
+                using FnCreateGfxPso  = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+                using FnCreateCmpPso  = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+                using FnCreateCmdList = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, void*, void*, const void*, void**);
+                using FnCreateHeap    = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+                using FnGetIncSize    = uint32_t (__attribute__((ms_abi)) *)(void*, uint32_t);
+                using FnCreateRootSig = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, size_t, const void*, void**);
+                using FnCreateCbv     = void (__attribute__((ms_abi)) *)(void*, const void*, uint64_t);
+                using FnCreateUav     = void (__attribute__((ms_abi)) *)(void*, void*, void*, const void*, uint64_t);
+                using FnCreateRes     = int32_t (__attribute__((ms_abi)) *)(void*, const void*, uint32_t, const void*, uint32_t, const void*, const void*, void**);
+                using FnResMap        = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, void**);
+                using FnResUnmap      = void (__attribute__((ms_abi)) *)(void*, uint32_t, const void*);
+                using FnResVa         = uint64_t (__attribute__((ms_abi)) *)(void*);
+                using FnHeapStart     = uint64_t* (__attribute__((ms_abi)) *)(void*, uint64_t*);
+
+                void* queue = nullptr; void* alloc = nullptr; void* root_sig = nullptr; void* heap = nullptr;
+                assert(reinterpret_cast<FnCreateQueue>(static_cast<uintptr_t>(dev_vtbl[8]))(dev, nullptr, nullptr, &queue) == 0);
+                assert(reinterpret_cast<FnCreateAlloc>(static_cast<uintptr_t>(dev_vtbl[9]))(dev, 0U, nullptr, &alloc) == 0);
+                const uint8_t root_blob[16] = {9, 8, 7, 6};
+                assert(reinterpret_cast<FnCreateRootSig>(static_cast<uintptr_t>(dev_vtbl[16]))(dev, 0U, root_blob, sizeof(root_blob), nullptr, &root_sig) == 0);
+                struct { uint32_t type, num_desc, flags, node_mask; } heap_desc{0U, 4U, 1U, 0U};
+                assert(reinterpret_cast<FnCreateHeap>(static_cast<uintptr_t>(dev_vtbl[14]))(dev, &heap_desc, nullptr, &heap) == 0);
+                const uint32_t inc_sz = reinterpret_cast<FnGetIncSize>(static_cast<uintptr_t>(dev_vtbl[15]))(dev, 0U);
+
+                const auto* heap_vtbl = *reinterpret_cast<const uint64_t* const*>(heap);
+                uint64_t cpu_start = 0ULL, gpu_start = 0ULL;
+                reinterpret_cast<FnHeapStart>(static_cast<uintptr_t>(heap_vtbl[9]))(heap, &cpu_start);
+                reinterpret_cast<FnHeapStart>(static_cast<uintptr_t>(heap_vtbl[10]))(heap, &gpu_start);
+
+                // Negative test: stage-mismatched DXBC container (VS passed as CS) must fail
+                struct {
+                    void* rs;
+                    struct { const void* code; size_t len; } cs;
+                    uint32_t node_mask;
+                    struct { const void* code; size_t len; } cached;
+                    uint32_t flags;
+                } bad_cmp_desc{root_sig, {vs_dxil.container_bytes.data(), vs_dxil.container_bytes.size()}, 0U, {}, 0U};
+                void* bad_pso = nullptr;
+                assert(reinterpret_cast<FnCreateCmpPso>(static_cast<uintptr_t>(dev_vtbl[11]))(dev, &bad_cmp_desc, nullptr, &bad_pso) < 0);
+
+                // Create Graphics & Compute PSOs from real DXBC/DXIL containers + verify bytecode cache hit
+                struct {
+                    void* rs;
+                    struct { const void* code; size_t len; } vs, ps, ds, hs, gs;
+                } gfx_desc{
+                    root_sig,
+                    {vs_dxil.container_bytes.data(), vs_dxil.container_bytes.size()},
+                    {ps_dxil.container_bytes.data(), ps_dxil.container_bytes.size()},
+                    {}, {}, {}
+                };
+                void* gfx_pso = nullptr;
+                assert(reinterpret_cast<FnCreateGfxPso>(static_cast<uintptr_t>(dev_vtbl[10]))(dev, &gfx_desc, nullptr, &gfx_pso) == 0);
+                assert(ctx13.GetOrCreatePsoCache().GetCachedShaderCount() == 2U);
+
+                void* gfx_pso_cached = nullptr;
+                assert(reinterpret_cast<FnCreateGfxPso>(static_cast<uintptr_t>(dev_vtbl[10]))(dev, &gfx_desc, nullptr, &gfx_pso_cached) == 0);
+                assert(gfx_pso_cached != nullptr);
+
+                struct {
+                    void* rs;
+                    struct { const void* code; size_t len; } cs;
+                    uint32_t node_mask;
+                    struct { const void* code; size_t len; } cached;
+                    uint32_t flags;
+                } cmp_desc{root_sig, {cs_dxil.container_bytes.data(), cs_dxil.container_bytes.size()}, 0U, {}, 0U};
+                void* cmp_pso = nullptr;
+                assert(reinterpret_cast<FnCreateCmpPso>(static_cast<uintptr_t>(dev_vtbl[11]))(dev, &cmp_desc, nullptr, &cmp_pso) == 0);
+                assert(ctx13.GetOrCreatePsoCache().GetCachedShaderCount() == 3U);
+
+                // Verify second CreateComputePipelineState hits shader cache for identical CS DXIL
+                cmp_desc.node_mask = 1U;
+                void* cmp_pso_2 = nullptr;
+                assert(reinterpret_cast<FnCreateCmpPso>(static_cast<uintptr_t>(dev_vtbl[11]))(dev, &cmp_desc, nullptr, &cmp_pso_2) == 0);
+                assert(ctx13.GetOrCreatePsoCache().GetShaderCacheHits() >= 1ULL);
+
+                // Create Committed Resources: VB (3 vertices x float4 pos + float4 color), IB, CBV, UAV
+                struct {
+                    uint32_t dimension; uint64_t alignment; uint64_t width; uint32_t height;
+                    uint16_t depth; uint16_t mips; uint32_t format;
+                } buf_desc{1U, 0ULL, 256ULL, 1U, 1U, 1U, 0U};
+                void* vb_res = nullptr; void* ib_res = nullptr; void* cb_res = nullptr; void* uav_res = nullptr;
+                assert(reinterpret_cast<FnCreateRes>(static_cast<uintptr_t>(dev_vtbl[27]))(dev, nullptr, 0U, &buf_desc, 0U, nullptr, nullptr, &vb_res) == 0);
+                assert(reinterpret_cast<FnCreateRes>(static_cast<uintptr_t>(dev_vtbl[27]))(dev, nullptr, 0U, &buf_desc, 0U, nullptr, nullptr, &ib_res) == 0);
+                assert(reinterpret_cast<FnCreateRes>(static_cast<uintptr_t>(dev_vtbl[27]))(dev, nullptr, 0U, &buf_desc, 0U, nullptr, nullptr, &cb_res) == 0);
+                assert(reinterpret_cast<FnCreateRes>(static_cast<uintptr_t>(dev_vtbl[27]))(dev, nullptr, 0U, &buf_desc, 0U, nullptr, nullptr, &uav_res) == 0);
+
+                auto write_buf = [&](void* res, const void* src, size_t len) -> uint64_t {
+                    const auto* rv = *reinterpret_cast<const uint64_t* const*>(res);
+                    void* ptr = nullptr;
+                    assert(reinterpret_cast<FnResMap>(static_cast<uintptr_t>(rv[8]))(res, 0U, nullptr, &ptr) == 0);
+                    if (src && len > 0) std::memcpy(ptr, src, len);
+                    else std::memset(ptr, 0, 256U);
+                    reinterpret_cast<FnResUnmap>(static_cast<uintptr_t>(rv[9]))(res, 0U, nullptr);
+                    return reinterpret_cast<FnResVa>(static_cast<uintptr_t>(rv[11]))(res);
+                };
+
+                struct Vertex { float pos[4]; float col[4]; };
+                const Vertex tri_verts[3] = {
+                    {{-0.8f, -0.8f, 0.5f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}},
+                    {{ 0.8f, -0.8f, 0.5f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}},
+                    {{ 0.0f,  0.8f, 0.5f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}}
+                };
+                const uint16_t tri_idx[3] = {0U, 1U, 2U};
+                const float tint_cb[4] = {0.25f, 1.0f, 0.5f, 1.0f}; // green-tinted white triangle
+
+                const uint64_t vb_va  = write_buf(vb_res, tri_verts, sizeof(tri_verts));
+                const uint64_t ib_va  = write_buf(ib_res, tri_idx, sizeof(tri_idx));
+                const uint64_t cb_va  = write_buf(cb_res, tint_cb, sizeof(tint_cb));
+                const uint64_t uav_va = write_buf(uav_res, nullptr, 0U);
+
+                struct { uint64_t buf_loc; uint32_t sz; uint32_t pad; } cbv_d{cb_va, 256U, 0U};
+                struct { uint32_t fmt, dim; } uav_d{0U, 1U};
+                reinterpret_cast<FnCreateCbv>(static_cast<uintptr_t>(dev_vtbl[17]))(dev, &cbv_d, cpu_start + 0ULL * inc_sz);
+                reinterpret_cast<FnCreateUav>(static_cast<uintptr_t>(dev_vtbl[19]))(dev, uav_res, nullptr, &uav_d, cpu_start + 1ULL * inc_sz);
+
+                void* cmd_list = nullptr;
+                assert(reinterpret_cast<FnCreateCmdList>(static_cast<uintptr_t>(dev_vtbl[12]))(
+                    dev, 0U, 0U, alloc, gfx_pso, nullptr, &cmd_list) == 0);
+                const auto* cl_vtbl = *reinterpret_cast<const uint64_t* const*>(cmd_list);
+
+                using FnClClose          = int32_t (__attribute__((ms_abi)) *)(void*);
+                using FnClSetPso         = void (__attribute__((ms_abi)) *)(void*, void*);
+                using FnClSetHeaps       = void (__attribute__((ms_abi)) *)(void*, uint32_t, void* const*);
+                using FnClSetGfxRootSig  = void (__attribute__((ms_abi)) *)(void*, void*);
+                using FnClSetCmpRootSig  = void (__attribute__((ms_abi)) *)(void*, void*);
+                using FnClSetGfxTable    = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint64_t);
+                using FnClSetCmpTable    = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint64_t);
+                using FnClSetIb          = void (__attribute__((ms_abi)) *)(void*, const void*);
+                using FnClSetVb          = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, const void*);
+                using FnClDrawIdx        = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+                using FnClDispatch       = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, uint32_t);
+
+                struct { uint64_t va; uint32_t sz, stride; } vb_view{vb_va, sizeof(tri_verts), sizeof(Vertex)};
+                struct { uint64_t va; uint32_t sz, fmt; } ib_view{ib_va, sizeof(tri_idx), 57U};
+
+                reinterpret_cast<FnClSetPso>(static_cast<uintptr_t>(cl_vtbl[25]))(cmd_list, gfx_pso);
+                reinterpret_cast<FnClSetHeaps>(static_cast<uintptr_t>(cl_vtbl[28]))(cmd_list, 1U, &heap);
+                reinterpret_cast<FnClSetGfxRootSig>(static_cast<uintptr_t>(cl_vtbl[30]))(cmd_list, root_sig);
+                reinterpret_cast<FnClSetGfxTable>(static_cast<uintptr_t>(cl_vtbl[32]))(cmd_list, 0U, gpu_start + 0ULL * inc_sz);
+                reinterpret_cast<FnClSetVb>(static_cast<uintptr_t>(cl_vtbl[44]))(cmd_list, 0U, 1U, &vb_view);
+                reinterpret_cast<FnClSetIb>(static_cast<uintptr_t>(cl_vtbl[43]))(cmd_list, &ib_view);
+                reinterpret_cast<FnClDrawIdx>(static_cast<uintptr_t>(cl_vtbl[13]))(cmd_list, 3U, 1U, 0U, 0, 0U);
+
+                reinterpret_cast<FnClSetPso>(static_cast<uintptr_t>(cl_vtbl[25]))(cmd_list, cmp_pso);
+                reinterpret_cast<FnClSetCmpRootSig>(static_cast<uintptr_t>(cl_vtbl[29]))(cmd_list, root_sig);
+                reinterpret_cast<FnClSetCmpTable>(static_cast<uintptr_t>(cl_vtbl[31]))(cmd_list, 0U, gpu_start + 1ULL * inc_sz);
+                reinterpret_cast<FnClDispatch>(static_cast<uintptr_t>(cl_vtbl[14]))(cmd_list, 1U, 1U, 1U);
+                assert(reinterpret_cast<FnClClose>(static_cast<uintptr_t>(cl_vtbl[9]))(cmd_list) == 0);
+
+                const auto* q_vtbl = *reinterpret_cast<const uint64_t* const*>(queue);
+                using FnExecCmdLists = void (__attribute__((ms_abi)) *)(void*, uint32_t, void* const*);
+                reinterpret_cast<FnExecCmdLists>(static_cast<uintptr_t>(q_vtbl[10]))(queue, 1U, &cmd_list);
+
+                void* swap_chain = scarlett::cpu::CreateGuestSwapChain(&ctx13, 3U);
+                assert(swap_chain != nullptr);
+                const auto* sc_vtbl = *reinterpret_cast<const uint64_t* const*>(swap_chain);
+                using FnSwapPresent = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t);
+                assert(reinterpret_cast<FnSwapPresent>(static_cast<uintptr_t>(sc_vtbl[8]))(swap_chain, 1U, 0U) == 0);
+
+                assert(ctx13.GetBoundGraphicsPipelineState().IsValid());
+                assert(ctx13.GetBoundComputePipelineState().IsValid());
+                assert(ctx13.GetValidatedGraphicsDraws() == 1ULL);
+                assert(ctx13.GetValidatedComputeDispatches() == 1ULL);
+                assert(ctx13.GetPresentCount() == 1ULL);
+
+                uint8_t center_rgba[4]{};
+                uint32_t uav_word0 = 0U, uav_word1 = 0U;
+                bool vulkan_active = (enable_vulkan_offscreen && display13.Device() != VK_NULL_HANDLE);
+                if (vulkan_active) {
+                    assert(display13.GetSubmittedDrawCount() == 1ULL);
+                    assert(display13.GetSubmittedDispatchCount() == 1ULL);
+                    assert(display13.GetPresentSubmittedCount() == 1ULL);
+                    assert(display13.GetRegisteredVmemBufferCount() >= 3U);
+
+                    const auto* uav_words = reinterpret_cast<const uint32_t*>(uav_va);
+                    uav_word0 = uav_words[0];
+                    uav_word1 = uav_words[1];
+                    assert(uav_word0 == 0x12345678U);
+                    assert(uav_word1 == 0xCAFEBABEU);
+
+                    assert(display13.ReadbackOffscreenColorPixel(128U, 128U, center_rgba));
+                    // Expect green-tinted triangle pixel around (64, 255, 128, 255)
+                    assert(center_rgba[1] >= 200U && center_rgba[0] <= 100U && center_rgba[2] >= 100U && center_rgba[3] == 255U);
+                } else {
+                    assert(display13.Device() == VK_NULL_HANDLE);
+                }
+
+                std::fprintf(stdout,
+                             "[TEST] Stage 13 %s Pipeline (CachedShaders=%zu, CacheHits=%llu, Draws=%llu, Dispatches=%llu, UAV=0x%08X/0x%08X, PixelRGBA=(%u,%u,%u,%u)) Verified.\n",
+                             vulkan_active ? "Vulkan-Active" : "Headless",
+                             ctx13.GetOrCreatePsoCache().GetCachedShaderCount(),
+                             static_cast<unsigned long long>(ctx13.GetOrCreatePsoCache().GetShaderCacheHits()),
+                             static_cast<unsigned long long>(ctx13.GetValidatedGraphicsDraws()),
+                             static_cast<unsigned long long>(ctx13.GetValidatedComputeDispatches()),
+                             uav_word0, uav_word1,
+                             center_rgba[0], center_rgba[1], center_rgba[2], center_rgba[3]);
+            };
+
+            // Verify both real Vulkan execution (offscreen) and headless VK_NULL_HANDLE fallback path
+            run_stage13_pipeline(true);
+            run_stage13_pipeline(false);
+        } else {
+            std::fprintf(stdout, "[TEST] Stage 13 skipped DXIL tests (libdxcompiler unavailable).\n");
+        }
+        std::fprintf(stdout, "\n");
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");

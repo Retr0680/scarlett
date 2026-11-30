@@ -3,6 +3,7 @@
 #include <atomic>
 #include "scarlett/gx12/gx12_device.hpp"
 #include "scarlett/gx12/gx12_display.hpp"
+#include "scarlett/gx12/pso_cache.hpp"
 #include "scarlett/shader_lifter/dxil_spirv_compiler.hpp"
 #include "scarlett/shader_lifter/xs2_cfg_parser.hpp"
 #include "scarlett/shader_lifter/xs2_divergence_emulator.hpp"
@@ -235,6 +236,12 @@ bool Gx12Context::DispatchCompute(
     validated_compute_dispatches_.fetch_add(1ULL, std::memory_order_relaxed);
     if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
         if (bound_compute_pso_.IsValid()) {
+            GuestBufferBinding uav0 = bound_cmp_uav0_;
+            GuestBufferBinding cbv0 = bound_cmp_cbv0_;
+            GuestBufferBinding srv0 = bound_cmp_srv0_;
+            if (uav0.guest_va != 0ULL && !uav0.host_data) uav0.host_data = reinterpret_cast<const void*>(uav0.guest_va);
+            if (cbv0.guest_va != 0ULL && !cbv0.host_data) cbv0.host_data = reinterpret_cast<const void*>(cbv0.guest_va);
+            if (srv0.guest_va != 0ULL && !srv0.host_data) srv0.host_data = reinterpret_cast<const void*>(srv0.guest_va);
             return display_engine_->ExecuteGuestComputeDispatchSpirv(
                 bound_compute_pso_.cs.spirv_words,
                 bound_compute_pso_.cs.entry_point.c_str(),
@@ -243,7 +250,10 @@ bool Gx12Context::DispatchCompute(
                 thread_group_count_z,
                 compute_sgpr_bank_,
                 vgpr_inout,
-                out_cache_hit);
+                out_cache_hit,
+                uav0,
+                cbv0,
+                srv0);
         }
         if (!bound_compute_microcode_.empty()) {
             return display_engine_->ExecuteGuestComputeDispatch(
@@ -369,6 +379,12 @@ void Gx12Context::IASetVertexBuffers(
         uint32_t bindless_slot = 0;
         if (v.BufferLocation != 0ULL && v.SizeInBytes > 0U) {
             bindless_slot = RegisterRdna2Buffer(v.BufferLocation, nullptr, v.SizeInBytes);
+            if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
+                (void)display_engine_->RegisterGuestVmemBuffer(
+                    v.BufferLocation,
+                    reinterpret_cast<const void*>(v.BufferLocation),
+                    v.SizeInBytes);
+            }
         }
         bound_vertex_buffers_[slot] = BoundVertexBufferView{
             .buffer_location = v.BufferLocation,
@@ -391,6 +407,10 @@ void Gx12Context::IASetIndexBuffer(
     bound_index_data_     = data ? data : reinterpret_cast<const void*>(guest_gpu_va);
     bound_index_bytes_    = byte_size;
     bound_index_is_32bit_ = is_32bit_index;
+    if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE &&
+        bound_index_data_ && byte_size > 0U) {
+        (void)display_engine_->RegisterGuestVmemBuffer(guest_gpu_va, bound_index_data_, byte_size);
+    }
     std::fprintf(stdout, "[GX12_IB] Bound Guest Index Buffer (GuestVA=0x%012llX, %zu bytes, %s).\n",
                  static_cast<unsigned long long>(guest_gpu_va), byte_size, is_32bit_index ? "R32_UINT" : "R16_UINT");
 }
@@ -412,6 +432,20 @@ bool Gx12Context::DrawIndexedInstanced(
     validated_graphics_draws_.fetch_add(1ULL, std::memory_order_relaxed);
     if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
         if (bound_graphics_pso_.IsValid()) {
+            std::vector<GuestBufferBinding> vbs;
+            for (const auto& vb : bound_vertex_buffers_) {
+                if (vb.buffer_location == 0ULL || vb.size_in_bytes == 0U) break;
+                vbs.push_back(GuestBufferBinding{
+                    .guest_va  = vb.buffer_location,
+                    .host_data = reinterpret_cast<const void*>(vb.buffer_location),
+                    .byte_size = vb.size_in_bytes,
+                    .stride    = vb.stride_in_bytes
+                });
+            }
+            GuestBufferBinding cbv0 = bound_gfx_cbv0_;
+            if (cbv0.guest_va != 0ULL && !cbv0.host_data) {
+                cbv0.host_data = reinterpret_cast<const void*>(cbv0.guest_va);
+            }
             return display_engine_->ExecuteGuestGraphicsDrawIndexedSpirv(
                 bound_graphics_pso_.vs.spirv_words,
                 bound_graphics_pso_.vs.entry_point.c_str(),
@@ -426,7 +460,9 @@ bool Gx12Context::DrawIndexedInstanced(
                 base_vertex_location,
                 start_instance_location,
                 graphics_sgpr_bank_,
-                out_cache_hit);
+                out_cache_hit,
+                vbs,
+                cbv0);
         }
         if (!bound_vs_microcode_.empty() && !bound_ps_microcode_.empty()) {
             return display_engine_->ExecuteGuestGraphicsDrawIndexed(
@@ -451,8 +487,17 @@ bool Gx12Context::DrawIndexedInstanced(
 
 void Gx12Context::RegisterCommittedResource(const CommittedResourceRecord& record) {
     if (record.guest_va == 0ULL) return;
-    std::scoped_lock lock(resource_state_mutex_);
-    committed_resources_[record.guest_va] = record;
+    {
+        std::scoped_lock lock(resource_state_mutex_);
+        committed_resources_[record.guest_va] = record;
+    }
+    if (record.dimension == D3D12_RESOURCE_DIMENSION_BUFFER && record.size_bytes > 0U &&
+        display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
+        (void)display_engine_->RegisterGuestVmemBuffer(
+            record.guest_va,
+            reinterpret_cast<const void*>(record.guest_va),
+            record.size_bytes);
+    }
 }
 
 bool Gx12Context::TransitionResourceState(
@@ -510,6 +555,13 @@ uint32_t Gx12Context::CreateConstantBufferView(
     const uint32_t slot = (buffer_gpu_va != 0ULL && size_bytes > 0U)
                         ? RegisterRdna2Buffer(buffer_gpu_va, nullptr, size_bytes)
                         : next_bindless_idx_.fetch_add(1, std::memory_order_relaxed);
+    if (buffer_gpu_va != 0ULL && size_bytes > 0U &&
+        display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
+        (void)display_engine_->RegisterGuestVmemBuffer(
+            buffer_gpu_va,
+            reinterpret_cast<const void*>(buffer_gpu_va),
+            size_bytes);
+    }
     if (dest_cpu_ptr != 0ULL) {
         std::scoped_lock lock(resource_state_mutex_);
         descriptor_views_[dest_cpu_ptr] = BoundDescriptorView{
@@ -563,6 +615,13 @@ uint32_t Gx12Context::CreateUnorderedAccessView(
     size_t size_bytes,
     DXGI_FORMAT format) {
     const uint32_t slot = RegisterRdna2Buffer(resource_va, reinterpret_cast<const void*>(resource_va), size_bytes);
+    if (resource_va != 0ULL && size_bytes > 0U &&
+        display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
+        (void)display_engine_->RegisterGuestVmemBuffer(
+            resource_va,
+            reinterpret_cast<const void*>(resource_va),
+            size_bytes);
+    }
     if (dest_cpu_ptr != 0ULL) {
         std::scoped_lock lock(resource_state_mutex_);
         descriptor_views_[dest_cpu_ptr] = BoundDescriptorView{
@@ -587,10 +646,18 @@ void Gx12Context::SetGraphicsRootDescriptorTable(
     uint64_t base_gpu_desc_ptr,
     uint32_t resolved_slot) noexcept {
     uint32_t slot = resolved_slot;
-    if (slot == 0U && base_gpu_desc_ptr != 0ULL) {
-        BoundDescriptorView view{};
-        if (TryGetDescriptorView(base_gpu_desc_ptr, view)) {
+    BoundDescriptorView view{};
+    if (base_gpu_desc_ptr != 0ULL && TryGetDescriptorView(base_gpu_desc_ptr, view)) {
+        if (slot == 0U) {
             slot = view.bindless_slot;
+        }
+        if (view.kind == BoundDescriptorKind::CBV && view.resource_va != 0ULL) {
+            bound_gfx_cbv0_ = GuestBufferBinding{
+                .guest_va  = view.resource_va,
+                .host_data = reinterpret_cast<const void*>(view.resource_va),
+                .byte_size = view.size_bytes,
+                .stride    = 0U
+            };
         }
     }
     if (root_parameter_index < bound_gfx_descriptor_tables_.size()) {
@@ -606,10 +673,32 @@ void Gx12Context::SetComputeRootDescriptorTable(
     uint64_t base_gpu_desc_ptr,
     uint32_t resolved_slot) noexcept {
     uint32_t slot = resolved_slot;
-    if (slot == 0U && base_gpu_desc_ptr != 0ULL) {
-        BoundDescriptorView view{};
-        if (TryGetDescriptorView(base_gpu_desc_ptr, view)) {
+    BoundDescriptorView view{};
+    if (base_gpu_desc_ptr != 0ULL && TryGetDescriptorView(base_gpu_desc_ptr, view)) {
+        if (slot == 0U) {
             slot = view.bindless_slot;
+        }
+        if (view.kind == BoundDescriptorKind::UAV && view.resource_va != 0ULL) {
+            bound_cmp_uav0_ = GuestBufferBinding{
+                .guest_va  = view.resource_va,
+                .host_data = reinterpret_cast<const void*>(view.resource_va),
+                .byte_size = view.size_bytes,
+                .stride    = 0U
+            };
+        } else if (view.kind == BoundDescriptorKind::CBV && view.resource_va != 0ULL) {
+            bound_cmp_cbv0_ = GuestBufferBinding{
+                .guest_va  = view.resource_va,
+                .host_data = reinterpret_cast<const void*>(view.resource_va),
+                .byte_size = view.size_bytes,
+                .stride    = 0U
+            };
+        } else if (view.kind == BoundDescriptorKind::SRV && view.resource_va != 0ULL) {
+            bound_cmp_srv0_ = GuestBufferBinding{
+                .guest_va  = view.resource_va,
+                .host_data = reinterpret_cast<const void*>(view.resource_va),
+                .byte_size = view.size_bytes,
+                .stride    = 0U
+            };
         }
     }
     if (root_parameter_index < bound_cmp_descriptor_tables_.size()) {
@@ -618,6 +707,41 @@ void Gx12Context::SetComputeRootDescriptorTable(
     if (slot != 0U) {
         SetComputeRoot32BitConstants(root_parameter_index, 1U, &slot, root_parameter_index);
     }
+}
+
+void Gx12Context::SetGraphicsConstantBuffer(uint64_t guest_va, const void* data, size_t size_bytes) noexcept {
+    bound_gfx_cbv0_ = GuestBufferBinding{
+        .guest_va  = guest_va,
+        .host_data = data ? data : reinterpret_cast<const void*>(guest_va),
+        .byte_size = size_bytes,
+        .stride    = 0U
+    };
+}
+
+void Gx12Context::SetComputeConstantBuffer(uint64_t guest_va, const void* data, size_t size_bytes) noexcept {
+    bound_cmp_cbv0_ = GuestBufferBinding{
+        .guest_va  = guest_va,
+        .host_data = data ? data : reinterpret_cast<const void*>(guest_va),
+        .byte_size = size_bytes,
+        .stride    = 0U
+    };
+}
+
+void Gx12Context::SetComputeUnorderedAccessBuffer(uint64_t guest_va, void* data, size_t size_bytes) noexcept {
+    bound_cmp_uav0_ = GuestBufferBinding{
+        .guest_va  = guest_va,
+        .host_data = data ? data : reinterpret_cast<const void*>(guest_va),
+        .byte_size = size_bytes,
+        .stride    = 0U
+    };
+}
+
+PsoCacheManager& Gx12Context::GetOrCreatePsoCache() {
+    std::scoped_lock lock(resource_state_mutex_);
+    if (!pso_cache_) {
+        pso_cache_ = std::make_unique<PsoCacheManager>(this);
+    }
+    return *pso_cache_;
 }
 
 bool Gx12Context::TryGetDescriptorView(uint64_t cpu_or_gpu_ptr, BoundDescriptorView& out) const {
@@ -997,6 +1121,20 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                 validated_graphics_draws_.fetch_add(1ULL, std::memory_order_relaxed);
                 if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
                     if (bound_graphics_pso_.IsValid()) {
+                        std::vector<GuestBufferBinding> vbs;
+                        for (const auto& vb : bound_vertex_buffers_) {
+                            if (vb.buffer_location == 0ULL || vb.size_in_bytes == 0U) break;
+                            vbs.push_back(GuestBufferBinding{
+                                .guest_va  = vb.buffer_location,
+                                .host_data = reinterpret_cast<const void*>(vb.buffer_location),
+                                .byte_size = vb.size_in_bytes,
+                                .stride    = vb.stride_in_bytes
+                            });
+                        }
+                        GuestBufferBinding cbv0 = bound_gfx_cbv0_;
+                        if (cbv0.guest_va != 0ULL && !cbv0.host_data) {
+                            cbv0.host_data = reinterpret_cast<const void*>(cbv0.guest_va);
+                        }
                         if (!display_engine_->ExecuteGuestGraphicsDrawIndexedSpirv(
                                 bound_graphics_pso_.vs.spirv_words,
                                 bound_graphics_pso_.vs.entry_point.c_str(),
@@ -1006,7 +1144,10 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                                 bound_index_bytes_,
                                 bound_index_is_32bit_,
                                 index_count, 1, 0, 0, 0,
-                                graphics_sgpr_bank_)) {
+                                graphics_sgpr_bank_,
+                                nullptr,
+                                vbs,
+                                cbv0)) {
                             return false;
                         }
                     } else if (!DrawIndexedInstanced(index_count, 1, 0, 0, 0)) {
@@ -1045,12 +1186,22 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                 if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
                     std::vector<uint32_t> pm4_cs_vgprs(16, 0);
                     if (bound_compute_pso_.IsValid()) {
+                        GuestBufferBinding uav0 = bound_cmp_uav0_;
+                        GuestBufferBinding cbv0 = bound_cmp_cbv0_;
+                        GuestBufferBinding srv0 = bound_cmp_srv0_;
+                        if (uav0.guest_va != 0ULL && !uav0.host_data) uav0.host_data = reinterpret_cast<const void*>(uav0.guest_va);
+                        if (cbv0.guest_va != 0ULL && !cbv0.host_data) cbv0.host_data = reinterpret_cast<const void*>(cbv0.guest_va);
+                        if (srv0.guest_va != 0ULL && !srv0.host_data) srv0.host_data = reinterpret_cast<const void*>(srv0.guest_va);
                         if (!display_engine_->ExecuteGuestComputeDispatchSpirv(
                                 bound_compute_pso_.cs.spirv_words,
                                 bound_compute_pso_.cs.entry_point.c_str(),
                                 dim_x, dim_y, dim_z,
                                 compute_sgpr_bank_,
-                                pm4_cs_vgprs)) {
+                                pm4_cs_vgprs,
+                                nullptr,
+                                uav0,
+                                cbv0,
+                                srv0)) {
                             return false;
                         }
                     } else if (!DispatchCompute(dim_x, dim_y, dim_z, pm4_cs_vgprs)) {

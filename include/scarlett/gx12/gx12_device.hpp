@@ -23,6 +23,14 @@ class DxilSpirvCompiler;
 namespace scarlett::gx12 {
 
 class ScarlettDisplayEngine;
+class PsoCacheManager;
+
+struct GuestBufferBinding {
+    uint64_t    guest_va  = 0;
+    const void* host_data = nullptr;
+    size_t      byte_size = 0;
+    uint32_t    stride    = 0;
+};
 
 enum class SpirvShaderStage : uint8_t {
     Compute = 0,
@@ -332,6 +340,11 @@ public:
         uint64_t base_gpu_desc_ptr,
         uint32_t resolved_slot = 0) noexcept;
 
+    void SetGraphicsConstantBuffer(uint64_t guest_va, const void* data, size_t size_bytes) noexcept;
+    void SetComputeConstantBuffer(uint64_t guest_va, const void* data, size_t size_bytes) noexcept;
+    void SetComputeUnorderedAccessBuffer(uint64_t guest_va, void* data, size_t size_bytes) noexcept;
+    PsoCacheManager& GetOrCreatePsoCache();
+
     [[nodiscard]] bool TryGetDescriptorView(uint64_t cpu_or_gpu_ptr, BoundDescriptorView& out) const;
     [[nodiscard]] uint64_t GetBoundGraphicsRootSignature() const noexcept { return bound_graphics_root_sig_; }
     [[nodiscard]] uint64_t GetBoundComputeRootSignature() const noexcept { return bound_compute_root_sig_; }
@@ -405,6 +418,10 @@ private:
     uint64_t                         bound_sampler_heap_id_   = 0;
     std::array<uint32_t, 16>         bound_gfx_descriptor_tables_{};
     std::array<uint32_t, 16>         bound_cmp_descriptor_tables_{};
+    GuestBufferBinding               bound_gfx_cbv0_{};
+    GuestBufferBinding               bound_cmp_cbv0_{};
+    GuestBufferBinding               bound_cmp_uav0_{};
+    GuestBufferBinding               bound_cmp_srv0_{};
     mutable std::mutex               resource_state_mutex_;
     std::unordered_map<uint64_t, CommittedResourceRecord> committed_resources_;
     std::unordered_map<uint64_t, RootSignatureRecord>     root_signatures_;
@@ -426,6 +443,7 @@ private:
     Gx12GraphicsPipelineState        bound_graphics_pso_{};
     std::unordered_map<uint64_t, BoundSpirvShader> lifted_spirv_cache_;
     std::unique_ptr<shader_lifter::DxilSpirvCompiler> spirv_compiler_;
+    std::unique_ptr<PsoCacheManager> pso_cache_;
     std::atomic<uint64_t>            validated_compute_dispatches_{0ULL};
     std::atomic<uint64_t>            validated_graphics_draws_{0ULL};
     VramBudgetManager vram_budget_; // Added line

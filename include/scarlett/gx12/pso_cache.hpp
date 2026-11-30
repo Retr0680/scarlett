@@ -41,10 +41,25 @@ public:
         std::span<const uint32_t> cs_spirv_words,
         ID3D12PipelineState** ppHostPso) noexcept;
 
+    [[nodiscard]] bool TryLookupCachedShader(
+        uint64_t bytecode_hash,
+        SpirvShaderStage stage,
+        BoundSpirvShader& out_shader);
+
+    [[nodiscard]] size_t GetCachedShaderCount() const;
+    [[nodiscard]] uint64_t GetShaderCacheHits() const;
+
 private:
-    Gx12Context* ctx_;
-    std::mutex   cache_mutex_;
+    bool TryExtractOrLiftShaderSpirvCached(
+        const D3D12_SHADER_BYTECODE& bytecode,
+        SpirvShaderStage stage,
+        BoundSpirvShader& out_shader);
+
+    Gx12Context*       ctx_;
+    mutable std::mutex cache_mutex_;
     std::unordered_map<std::string, XboxPsoCacheEntry> pso_cache_;
+    std::unordered_map<uint64_t, BoundSpirvShader>     shader_spirv_cache_;
+    uint64_t                                           shader_cache_hits_ = 0ULL;
 
     static std::string HashPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc) noexcept;
     static std::string HashComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc) noexcept;

@@ -1,4 +1,5 @@
 #include "scarlett/cpu/guest_thread_bridge.hpp"
+#include "scarlett/gx12/pso_cache.hpp"
 #include "scarlett/kernelx/kernelx_mvp.hpp"
 #include "scarlett/kernelx/sync_primitives.hpp"
 #include <algorithm>
@@ -145,6 +146,7 @@ struct GuestRootSignatureObject {
 struct GuestPsoObject {
     GuestComHeader header;
     bool                  is_compute = false;
+    ID3D12PipelineState*  host_pso   = nullptr;
     std::vector<uint32_t> vs_isa;
     std::vector<uint32_t> ps_isa;
     std::vector<uint32_t> cs_isa;
@@ -662,18 +664,24 @@ extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
         if (!cl) continue;
         for (const auto& cmd : cl->commands) {
             if (cmd.kind == RecordedCmd::Kind::SetPso && cmd.pso) {
-                if (cmd.pso->is_compute) {
-                    if (!cmd.pso->cs_isa.empty() && cmd.pso->cs_isa[0] == 0x07230203U) {
-                        (void)q->gx12->BindComputeShaderSpirv(cmd.pso->cs_isa);
+                bool bound_via_host_pso = false;
+                if (cmd.pso->host_pso) {
+                    bound_via_host_pso = q->gx12->SetPipelineState(cmd.pso->host_pso);
+                }
+                if (!bound_via_host_pso) {
+                    if (cmd.pso->is_compute) {
+                        if (!cmd.pso->cs_isa.empty() && cmd.pso->cs_isa[0] == 0x07230203U) {
+                            (void)q->gx12->BindComputeShaderSpirv(cmd.pso->cs_isa);
+                        } else {
+                            q->gx12->SetComputeShaderMicrocode(cmd.pso->cs_isa);
+                        }
                     } else {
-                        q->gx12->SetComputeShaderMicrocode(cmd.pso->cs_isa);
-                    }
-                } else {
-                    if (!cmd.pso->vs_isa.empty() && !cmd.pso->ps_isa.empty() &&
-                        cmd.pso->vs_isa[0] == 0x07230203U && cmd.pso->ps_isa[0] == 0x07230203U) {
-                        (void)q->gx12->BindGraphicsShadersSpirv(cmd.pso->vs_isa, cmd.pso->ps_isa);
-                    } else {
-                        q->gx12->SetGraphicsShaderMicrocode(cmd.pso->vs_isa, cmd.pso->ps_isa);
+                        if (!cmd.pso->vs_isa.empty() && !cmd.pso->ps_isa.empty() &&
+                            cmd.pso->vs_isa[0] == 0x07230203U && cmd.pso->ps_isa[0] == 0x07230203U) {
+                            (void)q->gx12->BindGraphicsShadersSpirv(cmd.pso->vs_isa, cmd.pso->ps_isa);
+                        } else {
+                            q->gx12->SetGraphicsShaderMicrocode(cmd.pso->vs_isa, cmd.pso->ps_isa);
+                        }
                     }
                 }
             } else if (cmd.kind == RecordedCmd::Kind::SetRootSig) {
@@ -893,8 +901,32 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateGraphicsPipelineState(
     if (tl_stats) ++tl_stats->com_create_pso_calls;
     if (!dev || !p_desc || !pp_pipeline_state) return static_cast<int32_t>(0x80070057U);
 
+    ID3D12PipelineState* host_pso = nullptr;
+    if (dev->gx12) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d3d_desc{};
+        d3d_desc.VS.pShaderBytecode = p_desc->vs.p_shader_bytecode;
+        d3d_desc.VS.BytecodeLength  = p_desc->vs.bytecode_length;
+        d3d_desc.PS.pShaderBytecode = p_desc->ps.p_shader_bytecode;
+        d3d_desc.PS.BytecodeLength  = p_desc->ps.bytecode_length;
+        d3d_desc.DS.pShaderBytecode = p_desc->ds.p_shader_bytecode;
+        d3d_desc.DS.BytecodeLength  = p_desc->ds.bytecode_length;
+        d3d_desc.HS.pShaderBytecode = p_desc->hs.p_shader_bytecode;
+        d3d_desc.HS.BytecodeLength  = p_desc->hs.bytecode_length;
+        d3d_desc.GS.pShaderBytecode = p_desc->gs.p_shader_bytecode;
+        d3d_desc.GS.BytecodeLength  = p_desc->gs.bytecode_length;
+        d3d_desc.NumRenderTargets   = 1U;
+        d3d_desc.RTVFormats[0]      = DXGI_FORMAT_R8G8B8A8_UNORM;
+        const HRESULT hr = dev->gx12->GetOrCreatePsoCache().CreateGraphicsPipelineStateX(&d3d_desc, &host_pso);
+        if (FAILED(hr)) {
+            return static_cast<int32_t>(hr);
+        }
+    }
+
     void* blk = AllocComArenaBlock(0x1000);
-    if (!blk) return static_cast<int32_t>(0x8007000EU);
+    if (!blk) {
+        if (host_pso) host_pso->Release();
+        return static_cast<int32_t>(0x8007000EU);
+    }
     auto* pso = new (blk) GuestPsoObject{};
     auto* vtbl = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(blk) + 0x200);
     for (int i = 0; i < 16; ++i) vtbl[i] = reinterpret_cast<uint64_t>(&Com_NotImplemented);
@@ -907,6 +939,7 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateGraphicsPipelineState(
     pso->header.magic     = 0x44335031U;
     pso->header.gx12      = dev->gx12;
     pso->is_compute       = false;
+    pso->host_pso         = host_pso;
 
     if (p_desc->vs.p_shader_bytecode && p_desc->vs.bytecode_length >= 4) {
         const size_t dwords = p_desc->vs.bytecode_length / 4;
@@ -918,7 +951,9 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateGraphicsPipelineState(
         const auto* src = static_cast<const uint32_t*>(p_desc->ps.p_shader_bytecode);
         pso->ps_isa.assign(src, src + dwords);
     }
-    if (dev->gx12 && !pso->vs_isa.empty() && !pso->ps_isa.empty()) {
+    if (dev->gx12 && host_pso) {
+        (void)dev->gx12->SetPipelineState(host_pso);
+    } else if (dev->gx12 && !pso->vs_isa.empty() && !pso->ps_isa.empty()) {
         dev->gx12->SetGraphicsShaderMicrocode(pso->vs_isa, pso->ps_isa);
     }
     *pp_pipeline_state = pso;
@@ -935,8 +970,23 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateComputePipelineState(
     if (tl_stats) ++tl_stats->com_create_compute_pso_calls;
     if (!dev || !p_desc || !pp_pipeline_state) return static_cast<int32_t>(0x80070057U);
 
+    ID3D12PipelineState* host_pso = nullptr;
+    if (dev->gx12) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC d3d_desc{};
+        d3d_desc.CS.pShaderBytecode = p_desc->cs.p_shader_bytecode;
+        d3d_desc.CS.BytecodeLength  = p_desc->cs.bytecode_length;
+        d3d_desc.NodeMask           = p_desc->node_mask;
+        const HRESULT hr = dev->gx12->GetOrCreatePsoCache().CreateComputePipelineStateX(&d3d_desc, &host_pso);
+        if (FAILED(hr)) {
+            return static_cast<int32_t>(hr);
+        }
+    }
+
     void* blk = AllocComArenaBlock(0x1000);
-    if (!blk) return static_cast<int32_t>(0x8007000EU);
+    if (!blk) {
+        if (host_pso) host_pso->Release();
+        return static_cast<int32_t>(0x8007000EU);
+    }
     auto* pso = new (blk) GuestPsoObject{};
     auto* vtbl = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(blk) + 0x200);
     for (int i = 0; i < 16; ++i) vtbl[i] = reinterpret_cast<uint64_t>(&Com_NotImplemented);
@@ -949,13 +999,16 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateComputePipelineState(
     pso->header.magic     = 0x44334331U;
     pso->header.gx12      = dev->gx12;
     pso->is_compute       = true;
+    pso->host_pso         = host_pso;
 
     if (p_desc->cs.p_shader_bytecode && p_desc->cs.bytecode_length >= 4) {
         const size_t dwords = p_desc->cs.bytecode_length / 4;
         const auto* src = static_cast<const uint32_t*>(p_desc->cs.p_shader_bytecode);
         pso->cs_isa.assign(src, src + dwords);
     }
-    if (dev->gx12 && !pso->cs_isa.empty()) {
+    if (dev->gx12 && host_pso) {
+        (void)dev->gx12->SetPipelineState(host_pso);
+    } else if (dev->gx12 && !pso->cs_isa.empty()) {
         dev->gx12->SetComputeShaderMicrocode(pso->cs_isa);
     }
     *pp_pipeline_state = pso;

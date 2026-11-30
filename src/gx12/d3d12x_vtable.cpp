@@ -1,4 +1,5 @@
 #include "scarlett/gx12/d3d12x_vtable.hpp"
+#include "scarlett/gx12/pso_cache.hpp"
 #include "scarlett/gx12/rdna2_descriptor.hpp"
 #include "scarlett/kernelx/kernelx_mvp.hpp"
 #include <algorithm>
@@ -306,6 +307,26 @@ static HRESULT SCARLETT_MS_ABI Dev_WaitFrameEventX(
         Type, TimeoutInMs, pReserved, Flags, pFramePipelineToken);
 }
 
+static HRESULT SCARLETT_MS_ABI Dev_CreateGraphicsPipelineState(
+    XboxDeviceImpl* impl,
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pDesc,
+    REFIID /*riid*/,
+    void** ppPipelineState) {
+    if (!impl || !impl->gx12_ctx || !pDesc || !ppPipelineState) return E_INVALIDARG;
+    return impl->gx12_ctx->GetOrCreatePsoCache().CreateGraphicsPipelineStateX(
+        pDesc, reinterpret_cast<ID3D12PipelineState**>(ppPipelineState));
+}
+
+static HRESULT SCARLETT_MS_ABI Dev_CreateComputePipelineState(
+    XboxDeviceImpl* impl,
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC* pDesc,
+    REFIID /*riid*/,
+    void** ppPipelineState) {
+    if (!impl || !impl->gx12_ctx || !pDesc || !ppPipelineState) return E_INVALIDARG;
+    return impl->gx12_ctx->GetOrCreatePsoCache().CreateComputePipelineStateX(
+        pDesc, reinterpret_cast<ID3D12PipelineState**>(ppPipelineState));
+}
+
 // -----------------------------------------------------------------------------
 // 2. Central XboxDeviceImpl COM VTable Construction
 // -----------------------------------------------------------------------------
@@ -318,8 +339,8 @@ static const ID3D12DeviceXboxVtbl kDeviceVtbl = {
     &Dev_GetNodeCount,                    // 7
     nullptr,                              // 8 CreateCommandQueue
     nullptr,                              // 9 CreateCommandAllocator
-    nullptr,                              // 10 CreateGraphicsPipelineState
-    nullptr,                              // 11 CreateComputePipelineState
+    &Dev_CreateGraphicsPipelineState,     // 10 CreateGraphicsPipelineState
+    &Dev_CreateComputePipelineState,      // 11 CreateComputePipelineState
     nullptr,                              // 12 CreateCommandList
     nullptr,                              // 13 CheckFeatureSupport
     &Dev_CreateDescriptorHeap,            // 14
