@@ -1984,6 +1984,240 @@ int main() {
                      static_cast<unsigned long long>(rumble_calls));
     }
 
+    // ---------------------------------------------------------
+    // 16. Dynamic Module Loading, Missing-Import Stubs, VEH & RaiseException Handling
+    // ---------------------------------------------------------
+    {
+        const std::filesystem::path pkg16_root = std::filesystem::temp_directory_path() / ("scarlett_stage16_mod_" + std::to_string(getpid()));
+        std::filesystem::remove_all(pkg16_root);
+        std::filesystem::create_directories(pkg16_root);
+        scarlett::xstorage::VirtualVolumeRouter::Initialize(pkg16_root);
+
+        // Synthesize a guest PE32+ DLL (`helper16.dll`) exporting HelperAdd42(int x) -> x + 42
+        auto build_helper_dll = []() -> std::vector<uint8_t> {
+            constexpr uint32_t kHdr = 0x200U, kText = 0x1000U, kRdata = 0x2000U, kSec = 0x200U;
+            std::vector<uint8_t> img(kHdr + kSec * 2U, 0U);
+            auto w16 = [&](size_t off, uint16_t v) { std::memcpy(img.data() + off, &v, 2U); };
+            auto w32 = [&](size_t off, uint32_t v) { std::memcpy(img.data() + off, &v, 4U); };
+            auto w64 = [&](size_t off, uint64_t v) { std::memcpy(img.data() + off, &v, 8U); };
+
+            w16(0x00, 0x5A4DU); w32(0x3C, 0x80U);
+            w32(0x80, 0x00004550U); w16(0x84, 0x8664U); w16(0x86, 2U);
+            w16(0x94, 0x00F0U); w16(0x96, 0x2022U); // IMAGE_FILE_DLL | EXECUTABLE_IMAGE
+            constexpr size_t kOpt = 0x98U;
+            w16(kOpt + 0x00, 0x020BU);
+            w32(kOpt + 0x10, kText + 0x10U); // EntryPoint
+            w64(kOpt + 0x18, 0x0000000180000000ULL);
+            w32(kOpt + 0x20, 0x1000U); w32(kOpt + 0x24, 0x200U);
+            w32(kOpt + 0x38, 0x3000U); w32(kOpt + 0x3C, kHdr);
+            w32(kOpt + 0x5C, 16U);
+            w32(kOpt + 0x70, kRdata);  w32(kOpt + 0x74, 0x80U); // Export Directory
+
+            constexpr size_t kSec0 = 0x188U, kSec1 = 0x1B0U;
+            std::memcpy(img.data() + kSec0, ".text", 5U);
+            w32(kSec0 + 0x08, kSec); w32(kSec0 + 0x0C, kText);
+            w32(kSec0 + 0x10, kSec); w32(kSec0 + 0x14, kHdr); w32(kSec0 + 0x24, 0x60000020U);
+            std::memcpy(img.data() + kSec1, ".rdata", 6U);
+            w32(kSec1 + 0x08, kSec); w32(kSec1 + 0x0C, kRdata);
+            w32(kSec1 + 0x10, kSec); w32(kSec1 + 0x14, kHdr + kSec); w32(kSec1 + 0x24, 0x40000040U);
+
+            // .text+0x00: lea eax, [rcx + 42]; ret (HelperAdd42)
+            const uint8_t fn_add42[4] = {0x8D, 0x41, 0x2A, 0xC3};
+            std::memcpy(img.data() + kHdr, fn_add42, sizeof(fn_add42));
+            // .text+0x10: xor eax, eax; ret (DllMain)
+            const uint8_t fn_main[3]  = {0x31, 0xC0, 0xC3};
+            std::memcpy(img.data() + kHdr + 0x10U, fn_main, sizeof(fn_main));
+
+            // .rdata Export Directory at +0x00
+            const size_t rd = kHdr + kSec;
+            w32(rd + 0x10, 1U);                // Base ordinal
+            w32(rd + 0x14, 1U);                // NumberOfFunctions
+            w32(rd + 0x18, 1U);                // NumberOfNames
+            w32(rd + 0x1C, kRdata + 0x30U);    // AddressOfFunctions
+            w32(rd + 0x20, kRdata + 0x38U);    // AddressOfNames
+            w32(rd + 0x24, kRdata + 0x40U);    // AddressOfNameOrdinals
+            w32(rd + 0x30, kText);             // Function RVA -> HelperAdd42
+            w32(rd + 0x38, kRdata + 0x50U);    // Name RVA
+            w16(rd + 0x40, 0U);                // Ordinal index
+            std::memcpy(img.data() + rd + 0x50U, "HelperAdd42", 12U);
+            return img;
+        };
+
+        {
+            const auto dll_bytes = build_helper_dll();
+            std::FILE* f_dll = std::fopen((pkg16_root / "helper16.dll").c_str(), "wb");
+            assert(f_dll != nullptr);
+            std::fwrite(dll_bytes.data(), 1, dll_bytes.size(), f_dll);
+            std::fclose(f_dll);
+        }
+
+        // Synthesize a guest PE32+ executable importing a missing symbol (`missing_sdk.dll!MissingSdkInit`)
+        auto build_missing_import_exe = []() -> std::vector<uint8_t> {
+            constexpr uint32_t kHdr = 0x200U, kText = 0x1000U, kRdata = 0x2000U, kSec = 0x200U;
+            std::vector<uint8_t> img(kHdr + kSec * 2U, 0U);
+            auto w16 = [&](size_t off, uint16_t v) { std::memcpy(img.data() + off, &v, 2U); };
+            auto w32 = [&](size_t off, uint32_t v) { std::memcpy(img.data() + off, &v, 4U); };
+            auto w64 = [&](size_t off, uint64_t v) { std::memcpy(img.data() + off, &v, 8U); };
+
+            w16(0x00, 0x5A4DU); w32(0x3C, 0x80U);
+            w32(0x80, 0x00004550U); w16(0x84, 0x8664U); w16(0x86, 2U); w16(0x94, 0x00F0U);
+            constexpr size_t kOpt = 0x98U;
+            w16(kOpt + 0x00, 0x020BU);
+            w32(kOpt + 0x10, kText);
+            w64(kOpt + 0x18, 0x0000000140000000ULL);
+            w32(kOpt + 0x20, 0x1000U); w32(kOpt + 0x24, 0x200U);
+            w32(kOpt + 0x38, 0x3000U); w32(kOpt + 0x3C, kHdr);
+            w32(kOpt + 0x5C, 16U);
+            w32(kOpt + 0x78, kRdata); w32(kOpt + 0x7C, 40U); // Import Directory
+
+            constexpr size_t kSec0 = 0x188U, kSec1 = 0x1B0U;
+            std::memcpy(img.data() + kSec0, ".text", 5U);
+            w32(kSec0 + 0x08, kSec); w32(kSec0 + 0x0C, kText);
+            w32(kSec0 + 0x10, kSec); w32(kSec0 + 0x14, kHdr); w32(kSec0 + 0x24, 0x60000020U);
+            std::memcpy(img.data() + kSec1, ".rdata", 6U);
+            w32(kSec1 + 0x08, kSec); w32(kSec1 + 0x0C, kRdata);
+            w32(kSec1 + 0x10, kSec); w32(kSec1 + 0x14, kHdr + kSec); w32(kSec1 + 0x24, 0x40000040U);
+
+            const size_t rd = kHdr + kSec;
+            w32(rd + 0x00, kRdata + 0x40U); // ILT
+            w32(rd + 0x0C, kRdata + 0x60U); // DLL Name
+            w32(rd + 0x10, kRdata + 0x40U); // IAT
+            w64(rd + 0x40, kRdata + 0x80U);
+            std::memcpy(img.data() + rd + 0x60U, "missing_sdk.dll", 16U);
+            w16(rd + 0x80, 0U);
+            std::memcpy(img.data() + rd + 0x82U, "MissingSdkInit", 15U);
+
+            // .text: sub rsp, 0x28; call qword [rip + disp32(iat=0x2040, next_ip=0x100A)]; add rsp, 0x28; ret
+            const int32_t disp = static_cast<int32_t>((kRdata + 0x40U) - (kText + 10U));
+            uint8_t stub_caller[15] = {
+                0x48, 0x83, 0xEC, 0x28,
+                0xFF, 0x15, 0, 0, 0, 0,
+                0x48, 0x83, 0xC4, 0x28,
+                0xC3
+            };
+            std::memcpy(&stub_caller[6], &disp, sizeof(disp));
+            std::memcpy(img.data() + kHdr, stub_caller, sizeof(stub_caller));
+            return img;
+        };
+
+        scarlett::gx12::Gx12Context ctx16;
+        assert(SUCCEEDED(ctx16.Initialize(arena_base, &dev_params)));
+        scarlett::cpu::GuestThreadContext thread16(arena_base + 0x04200000ULL, &ctx16);
+        assert(thread16.InitializeThreadEnvironment());
+
+        scarlett::loader::PeXvcLoader loader16;
+        loader16.ClearDiagnostics();
+        thread16.BindDefaultHleThunks(loader16);
+
+        const auto missing_exe = build_missing_import_exe();
+        const uint64_t exe16_base = arena_base + 0x04400000ULL;
+
+        // 1. Strict mode must fail load and report the missing import
+        loader16.SetAllowUnresolvedImports(false);
+        scarlett::loader::LoadedImage strict_img{};
+        assert(!loader16.LoadFromMemory(missing_exe, exe16_base, strict_img, "missing_imp.exe"));
+        assert(strict_img.unresolved_imports.size() == 1U);
+        assert(strict_img.unresolved_imports[0] == "missing_sdk.dll!MissingSdkInit");
+
+        // 2. Safe fallback mode succeeds, binds stub thunk, and executes cleanly returning 0
+        loader16.SetAllowUnresolvedImports(true);
+        scarlett::loader::LoadedImage soft_img{};
+        assert(loader16.LoadFromMemory(missing_exe, exe16_base, soft_img, "missing_imp.exe"));
+        assert(soft_img.unresolved_count == 1U);
+        assert(thread16.ExecuteEntryPoint(soft_img.entry_point_va, soft_img.mapped_base) == 0ULL);
+
+        const auto diags = loader16.GetUnresolvedImportDiagnostics();
+        assert(diags.size() == 1U);
+        assert(diags[0].module_name == "missing_sdk.dll");
+        assert(diags[0].symbol_name == "MissingSdkInit");
+        assert(diags[0].call_count == 1ULL);
+
+        // 3. Dynamic module resolution: GetModuleHandleW / LoadLibraryA / LoadLibraryW / GetProcAddress
+        assert(scarlett::cpu::HleMsAbi_GetModuleHandleW(nullptr) == reinterpret_cast<HMODULE>(soft_img.mapped_base));
+        HMODULE h_kernelx = scarlett::cpu::HleMsAbi_GetModuleHandleW(u"kernelx.dll");
+        HMODULE h_k32     = scarlett::cpu::HleMsAbi_GetModuleHandleA("kernel32.dll");
+        HMODULE h_xgr     = scarlett::cpu::HleMsAbi_LoadLibraryA("xgameruntime.dll");
+        assert(h_kernelx != nullptr && h_k32 != nullptr && h_xgr != nullptr);
+
+        using FnGetConsoleType = DWORD (SCARLETT_MS_ABI *)();
+        auto* fn_console_type = reinterpret_cast<FnGetConsoleType>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(h_kernelx, "GetConsoleType"));
+        assert(fn_console_type != nullptr && fn_console_type() == 4U);
+        assert(scarlett::cpu::HleMsAbi_GetProcAddress(h_xgr, "XUserGetGamertag") != nullptr);
+        assert(scarlett::cpu::HleMsAbi_GetProcAddress(h_k32, "RaiseException") != nullptr);
+
+        HMODULE h_helper = scarlett::cpu::HleMsAbi_LoadLibraryW(u"G:\\helper16.dll");
+        assert(h_helper != nullptr);
+        using FnHelperAdd42 = uint32_t (SCARLETT_MS_ABI *)(uint32_t);
+        auto* fn_add42 = reinterpret_cast<FnHelperAdd42>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(h_helper, "HelperAdd42"));
+        assert(fn_add42 != nullptr && fn_add42(100U) == 142U);
+
+        // 4. RaiseException(0x406D1388) + RtlAddVectoredExceptionHandler + SetUnhandledExceptionFilter
+        const char* tname = "RenderWorker16";
+        ULONG_PTR tname_args[4] = {0x1000ULL, reinterpret_cast<ULONG_PTR>(tname), 0x1001ULL, 0ULL};
+        scarlett::cpu::HleMsAbi_RaiseException(EXCEPTION_MSVC_SET_THREAD_NAME, 0U, 4U, tname_args);
+        assert(thread16.stats().thread_name_exceptions_handled == 1U);
+
+        struct VehVerify {
+            struct State {
+                std::vector<int> order;
+                DWORD last_code = 0U;
+                ULONG_PTR last_param0 = 0ULL;
+                int unhandled_calls = 0;
+            };
+            static State& S() {
+                static State st;
+                return st;
+            }
+
+            static LONG SCARLETT_MS_ABI FirstHandler(PEXCEPTION_POINTERS ep) {
+                S().order.push_back(1);
+                if (ep && ep->ExceptionRecord) {
+                    S().last_code = ep->ExceptionRecord->ExceptionCode;
+                    S().last_param0 = ep->ExceptionRecord->ExceptionInformation[0];
+                }
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            static LONG SCARLETT_MS_ABI SecondHandler(PEXCEPTION_POINTERS ep) {
+                S().order.push_back(2);
+                (void)ep;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            static LONG SCARLETT_MS_ABI UnhandledFilter(PEXCEPTION_POINTERS ep) {
+                ++S().unhandled_calls;
+                if (ep && ep->ExceptionRecord) S().last_code = ep->ExceptionRecord->ExceptionCode;
+                return EXCEPTION_EXECUTE_HANDLER;
+            }
+        };
+
+        HANDLE veh2 = scarlett::cpu::HleMsAbi_RtlAddVectoredExceptionHandler(0U, &VehVerify::SecondHandler);
+        HANDLE veh1 = scarlett::cpu::HleMsAbi_RtlAddVectoredExceptionHandler(1U, &VehVerify::FirstHandler);
+        assert(veh1 != nullptr && veh2 != nullptr);
+
+        const ULONG_PTR custom_arg = 0xCAFE1234ULL;
+        scarlett::cpu::HleMsAbi_RaiseException(0xE0001234U, 0U, 1U, &custom_arg);
+        assert(VehVerify::S().order.size() == 2U && VehVerify::S().order[0] == 1 && VehVerify::S().order[1] == 2);
+        assert(VehVerify::S().last_code == 0xE0001234U && VehVerify::S().last_param0 == 0xCAFE1234ULL);
+
+        assert(scarlett::cpu::HleMsAbi_RtlRemoveVectoredExceptionHandler(veh1) == 1U);
+        assert(scarlett::cpu::HleMsAbi_RtlRemoveVectoredExceptionHandler(veh2) == 1U);
+        const auto prev_filter = scarlett::cpu::HleMsAbi_SetUnhandledExceptionFilter(&VehVerify::UnhandledFilter);
+        scarlett::cpu::HleMsAbi_RaiseException(0xE0005678U, 0U, 0U, nullptr);
+        assert(VehVerify::S().unhandled_calls == 1 && VehVerify::S().last_code == 0xE0005678U);
+        (void)scarlett::cpu::HleMsAbi_SetUnhandledExceptionFilter(prev_filter);
+
+        loader16.ClearDiagnostics();
+        std::filesystem::remove_all(pkg16_root);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 16 DynamicModules/VEH/RaiseException/MissingImports (HelperAdd42=%u, StubCalls=%llu, VEH=%u, ThreadNameSEH=%u) Verified.\n\n",
+                     fn_add42(100U),
+                     static_cast<unsigned long long>(diags[0].call_count),
+                     thread16.stats().veh_dispatch_calls,
+                     thread16.stats().thread_name_exceptions_handled);
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }

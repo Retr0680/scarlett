@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
         "====================================================================\n");
 
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <path_to_exe_or_xvc_or_game_dir> [--content <dir>] [--save <dir>] [--scratch <dir>]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <path_to_exe_or_xvc_or_game_dir> [--content <dir>] [--save <dir>] [--scratch <dir>] [--allow-unresolved-imports] [--strict-imports]\n", argv[0]);
         return 1;
     }
 
@@ -98,6 +98,7 @@ int main(int argc, char** argv) {
     std::filesystem::path override_content;
     std::filesystem::path override_save;
     std::filesystem::path override_scratch;
+    bool allow_unresolved_imports = true;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--content" && i + 1 < argc) {
@@ -106,6 +107,10 @@ int main(int argc, char** argv) {
             override_save = std::filesystem::absolute(argv[++i]);
         } else if (arg == "--scratch" && i + 1 < argc) {
             override_scratch = std::filesystem::absolute(argv[++i]);
+        } else if (arg == "--allow-unresolved-imports") {
+            allow_unresolved_imports = true;
+        } else if (arg == "--strict-imports") {
+            allow_unresolved_imports = false;
         } else if (raw_target.empty()) {
             raw_target = std::filesystem::absolute(arg);
         }
@@ -223,6 +228,7 @@ int main(int argc, char** argv) {
     }
 
     scarlett::loader::PeXvcLoader loader;
+    loader.SetAllowUnresolvedImports(allow_unresolved_imports);
     guest_thread.BindDefaultHleThunks(loader);
 
     // 9. Load PE32+ executable or XVC (`msft-xvd`) package into the 64 GB arena
@@ -235,13 +241,14 @@ int main(int argc, char** argv) {
     }
 
     std::fprintf(stdout,
-        "[BOOT] Loaded %s Image @ 0x%012llX (Entry=0x%012llX, Sections=%zu, Relocs=%u, Imports=%u)\n",
+        "[BOOT] Loaded %s Image @ 0x%012llX (Entry=0x%012llX, Sections=%zu, Relocs=%u, Imports=%u, Stubbed=%u)\n",
         image.from_xvc_package ? "XVC+PE32+" : "PE32+",
         static_cast<unsigned long long>(image.mapped_base),
         static_cast<unsigned long long>(image.entry_point_va),
         image.sections.size(),
         image.relocs_applied,
-        image.imports_resolved);
+        image.imports_resolved,
+        image.unresolved_count);
 
     // 10. Execute Guest EntryPoint (`ms_abi` + GS TEB swap)
     std::fprintf(stdout, "[BOOT] Jumping to Guest EntryPoint...\n\n");
@@ -252,5 +259,16 @@ int main(int argc, char** argv) {
 
     std::fprintf(stdout, "\n[BOOT] Guest returned cleanly with exit code: %d (0x%llX)\n",
                  exit_code, static_cast<unsigned long long>(guest_exit));
+
+    const auto missing_diags = loader.GetUnresolvedImportDiagnostics();
+    if (!missing_diags.empty()) {
+        std::fprintf(stdout, "[BOOT] Unresolved Import Summary (%zu unique stubbed symbol(s)):\n",
+                     missing_diags.size());
+        for (const auto& d : missing_diags) {
+            std::fprintf(stdout, "       - %s!%s (calls=%llu)\n",
+                         d.module_name.c_str(), d.symbol_name.c_str(),
+                         static_cast<unsigned long long>(d.call_count));
+        }
+    }
     return exit_code;
 }

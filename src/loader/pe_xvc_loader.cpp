@@ -1,9 +1,12 @@
 #include "scarlett/loader/pe_xvc_loader.hpp"
+#include "scarlett/kernelx/kernelx_mvp.hpp"
+#include "scarlett/xstorage/virtual_volume_router.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <sys/mman.h>
 
 namespace scarlett::loader {
@@ -82,6 +85,20 @@ struct BaseRelocBlock {
     uint32_t page_rva;
     uint32_t block_size;
 };
+
+struct ExportDirectory {
+    uint32_t characteristics;
+    uint32_t time_date_stamp;
+    uint16_t major_version;
+    uint16_t minor_version;
+    uint32_t name_rva;
+    uint32_t base_ordinal;
+    uint32_t number_of_functions;
+    uint32_t number_of_names;
+    uint32_t address_of_functions_rva;
+    uint32_t address_of_names_rva;
+    uint32_t address_of_name_ordinals_rva;
+};
 #pragma pack(pop)
 
 std::string ToLowerAscii(std::string s) {
@@ -89,6 +106,185 @@ std::string ToLowerAscii(std::string s) {
         return static_cast<char>(std::tolower(c));
     });
     return s;
+}
+
+std::string NormalizeModuleName(std::string_view name) {
+    std::string raw(name);
+    for (char& c : raw) {
+        if (c == '\\') c = '/';
+    }
+    const size_t slash = raw.find_last_of('/');
+    std::string base = (slash != std::string::npos) ? raw.substr(slash + 1) : raw;
+    return ToLowerAscii(std::move(base));
+}
+
+struct RegisteredModule {
+    std::string module_name;
+    void*       handle      = nullptr;
+    uint64_t    base_va     = 0;
+    uint32_t    image_size  = 0;
+    bool        is_main_exe = false;
+    bool        is_hle_only = false;
+    std::unordered_map<std::string, uint64_t> exports;
+};
+
+struct StubSlot {
+    std::string module_name;
+    std::string symbol_name;
+    uint64_t    stub_va    = 0;
+    uint64_t    call_count = 0;
+};
+
+struct LoaderGlobalState {
+    std::mutex                        mtx;
+    PeXvcLoader*                      active_loader = nullptr;
+    std::vector<RegisteredModule>     modules;
+    uint64_t                          next_hle_handle = 0x7FF000010000ULL;
+    uint8_t*                          stub_page       = nullptr;
+    size_t                            stub_page_used  = 0;
+    std::vector<StubSlot>             unresolved;
+};
+
+LoaderGlobalState& GetLoaderState() {
+    static LoaderGlobalState state;
+    return state;
+}
+
+extern "C" uint64_t SCARLETT_MS_ABI UnresolvedImportBridge(uint32_t idx) {
+    auto& st = GetLoaderState();
+    std::scoped_lock lock(st.mtx);
+    if (idx < st.unresolved.size()) {
+        auto& rec = st.unresolved[idx];
+        ++rec.call_count;
+        if (rec.call_count <= 5ULL) {
+            std::fprintf(stderr,
+                         "[UNRESOLVED_IMPORT_CALL #%llu] %s!%s -> Safe-return 0 (S_OK).\n",
+                         static_cast<unsigned long long>(rec.call_count),
+                         rec.module_name.c_str(),
+                         rec.symbol_name.c_str());
+        }
+    }
+    return 0ULL;
+}
+
+uint64_t AllocateUnresolvedStubLocked(LoaderGlobalState& st, const std::string& mod_name, const std::string& sym_name) {
+    const std::string lower_mod = NormalizeModuleName(mod_name);
+    for (const auto& existing : st.unresolved) {
+        if (existing.module_name == lower_mod && existing.symbol_name == sym_name) {
+            return existing.stub_va;
+        }
+    }
+
+    if (!st.stub_page) {
+        void* p = mmap(nullptr, 64U * 1024U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED) {
+            st.stub_page = static_cast<uint8_t*>(p);
+            std::memset(st.stub_page, 0xCC, 64U * 1024U);
+        }
+    }
+
+    if (!st.stub_page || st.stub_page_used + 32U > 64U * 1024U) {
+        return reinterpret_cast<uint64_t>(&UnresolvedImportBridge);
+    }
+
+    const uint32_t idx = static_cast<uint32_t>(st.unresolved.size());
+    uint8_t* code = st.stub_page + st.stub_page_used;
+    st.stub_page_used += 32U;
+
+    // Tiny x86-64 ms_abi thunk: mov ecx, idx; movabs rax, &UnresolvedImportBridge; sub rsp, 0x28; call rax; add rsp, 0x28; ret
+    uint8_t tmpl[26] = {
+        0xB9, 0x00, 0x00, 0x00, 0x00,                               // mov ecx, idx (+1)
+        0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // movabs rax, addr (+7)
+        0x48, 0x83, 0xEC, 0x28,                                     // sub rsp, 0x28
+        0xFF, 0xD0,                                                 // call rax
+        0x48, 0x83, 0xC4, 0x28,                                     // add rsp, 0x28
+        0xC3                                                        // ret
+    };
+    const uint64_t fn_addr = reinterpret_cast<uint64_t>(&UnresolvedImportBridge);
+    std::memcpy(&tmpl[1], &idx, sizeof(idx));
+    std::memcpy(&tmpl[7], &fn_addr, sizeof(fn_addr));
+    std::memcpy(code, tmpl, sizeof(tmpl));
+    __builtin___clear_cache(reinterpret_cast<char*>(code), reinterpret_cast<char*>(code + sizeof(tmpl)));
+
+    const uint64_t stub_va = reinterpret_cast<uint64_t>(code);
+    st.unresolved.push_back(StubSlot{
+        .module_name = lower_mod,
+        .symbol_name = sym_name,
+        .stub_va     = stub_va,
+        .call_count  = 0ULL
+    });
+    return stub_va;
+}
+
+void RegisterModuleLocked(
+    LoaderGlobalState& st,
+    const std::string& mod_name,
+    uint64_t base_va,
+    uint32_t size,
+    bool is_main_exe,
+    bool is_hle_only,
+    const std::unordered_map<std::string, uint64_t>* exports = nullptr) {
+    const std::string norm = NormalizeModuleName(mod_name);
+    if (is_main_exe) {
+        for (auto& existing : st.modules) {
+            existing.is_main_exe = false;
+        }
+    }
+    for (auto& m : st.modules) {
+        if (m.module_name == norm) {
+            if (base_va != 0ULL) {
+                m.base_va    = base_va;
+                m.handle     = reinterpret_cast<void*>(base_va);
+                m.image_size = size;
+                m.is_hle_only = is_hle_only;
+            }
+            if (is_main_exe) m.is_main_exe = true;
+            if (exports) {
+                for (const auto& [k, v] : *exports) {
+                    m.exports[k] = v;
+                }
+            }
+            return;
+        }
+    }
+    if (base_va == 0ULL) {
+        base_va = st.next_hle_handle;
+        st.next_hle_handle += 0x10000ULL;
+    }
+    RegisteredModule rec{};
+    rec.module_name = norm;
+    rec.handle      = reinterpret_cast<void*>(base_va);
+    rec.base_va     = base_va;
+    rec.image_size  = size;
+    rec.is_main_exe = is_main_exe;
+    rec.is_hle_only = is_hle_only;
+    if (exports) rec.exports = *exports;
+    st.modules.push_back(std::move(rec));
+}
+
+void EnsureBuiltinHleModulesRegisteredLocked(LoaderGlobalState& st, const std::unordered_map<std::string, uint64_t>& thunk_table) {
+    static constexpr const char* kBuiltinDlls[] = {
+        "kernelx.dll",
+        "kernel32.dll",
+        "xgameruntime.dll",
+        "d3d12_x.dll",
+        "d3d12.dll",
+        "dxgi.dll",
+        "gameinput.dll",
+        "xaudio2_9.dll",
+        "mmdevapi.dll",
+        "xg_x.dll"
+    };
+    for (const char* dll : kBuiltinDlls) {
+        RegisterModuleLocked(st, dll, 0ULL, 0U, false, true);
+    }
+    for (const auto& [key, addr] : thunk_table) {
+        const size_t bang = key.find('!');
+        if (bang != std::string::npos) {
+            RegisterModuleLocked(st, key.substr(0, bang), 0ULL, 0U, false, true);
+        }
+    }
 }
 
 uint64_t DefaultHleStubEntry() {
@@ -105,17 +301,46 @@ PeXvcLoader::PeXvcLoader() {
     RegisterHleThunk("d3d12_x.dll", "D3D12XboxCreateDevice", stub_addr + 0x40);
     RegisterHleThunk("d3d12.dll",   "D3D12CreateDevice", stub_addr + 0x40);
     RegisterHleThunk("xg_x.dll",    "XGCreateTexture2DComputer", stub_addr + 0x50);
+    auto& st = GetLoaderState();
+    std::scoped_lock lock(st.mtx);
+    EnsureBuiltinHleModulesRegisteredLocked(st, thunk_table_);
+}
+
+PeXvcLoader::~PeXvcLoader() {
+    auto& st = GetLoaderState();
+    std::scoped_lock lock(st.mtx);
+    if (st.active_loader == this) {
+        st.active_loader = nullptr;
+    }
+}
+
+void PeXvcLoader::SetActiveLoader(PeXvcLoader* loader) noexcept {
+    auto& st = GetLoaderState();
+    std::scoped_lock lock(st.mtx);
+    st.active_loader = loader;
+}
+
+PeXvcLoader* PeXvcLoader::GetActiveLoader() noexcept {
+    auto& st = GetLoaderState();
+    std::scoped_lock lock(st.mtx);
+    return st.active_loader;
 }
 
 void PeXvcLoader::RegisterHleThunk(const std::string& module_name, const std::string& symbol_name, uint64_t host_thunk_addr) {
-    thunk_table_[ToLowerAscii(module_name) + "!" + symbol_name] = host_thunk_addr;
+    const std::string norm_mod = NormalizeModuleName(module_name);
+    thunk_table_[norm_mod + "!" + symbol_name] = host_thunk_addr;
+    auto& st = GetLoaderState();
+    std::scoped_lock lock(st.mtx);
+    RegisterModuleLocked(st, norm_mod, 0ULL, 0U, false, true);
 }
 
 bool PeXvcLoader::LoadFromMemory(
     std::span<const uint8_t> image_bytes,
     uint64_t target_guest_base,
-    LoadedImage& out_image) const {
+    LoadedImage& out_image,
+    const std::string& module_name) const {
     out_image = LoadedImage{};
+    out_image.module_name = NormalizeModuleName(module_name.empty() ? "main.exe" : module_name);
     size_t pe_offset = 0;
 
     // Detect XVC/XVD container header ("msft-xvd" signature at offset 0x200)
@@ -237,16 +462,55 @@ bool PeXvcLoader::LoadFromMemory(
                     sym_name = reinterpret_cast<const char*>(target_guest_base + hint_name_rva + 2);
                 }
                 const std::string key = mod_lower + "!" + sym_name;
-                const auto it = thunk_table_.find(key);
-                const uint64_t resolved = (it != thunk_table_.end())
-                    ? it->second
-                    : reinterpret_cast<uint64_t>(&DefaultHleStubEntry);
+                uint64_t resolved = FindThunkAddress(mod_lower, sym_name);
+                if (resolved == 0ULL) {
+                    const std::string missing = std::string(mod_raw) + "!" + sym_name;
+                    out_image.unresolved_imports.push_back(missing);
+                    ++out_image.unresolved_count;
+                    if (!allow_unresolved_imports_) {
+                        std::fprintf(stderr, "[PE_XVC] Fatal: Unresolved import %s in strict mode.\n", missing.c_str());
+                        return false;
+                    }
+                    auto& st = GetLoaderState();
+                    std::scoped_lock lock(st.mtx);
+                    resolved = AllocateUnresolvedStubLocked(st, mod_raw, sym_name);
+                    std::fprintf(stdout, "[PE_XVC] Stubbed Missing Import %s -> 0x%012llX (safe-return 0)\n",
+                                 missing.c_str(), static_cast<unsigned long long>(resolved));
+                } else {
+                    ++out_image.imports_resolved;
+                    std::fprintf(stdout, "[PE_XVC] Resolved Import %s!%s -> 0x%012llX\n",
+                                 mod_raw, sym_name.c_str(), static_cast<unsigned long long>(resolved));
+                }
                 iat[idx] = resolved;
-                ++out_image.imports_resolved;
-                std::fprintf(stdout, "[PE_XVC] Resolved Import %s!%s -> 0x%012llX\n",
-                             mod_raw, sym_name.c_str(), static_cast<unsigned long long>(resolved));
             }
             ++desc;
+        }
+    }
+
+    // Parse PE Export Directory (DataDirectory[0]) if present for dynamic GetProcAddress resolution
+    const DataDirectory exp_dir = opt->data_directories[0];
+    if (exp_dir.virtual_address != 0 && exp_dir.size >= sizeof(ExportDirectory) &&
+        exp_dir.virtual_address + sizeof(ExportDirectory) <= aligned_image_size) {
+        const auto* exp = reinterpret_cast<const ExportDirectory*>(target_guest_base + exp_dir.virtual_address);
+        if (exp->address_of_functions_rva != 0 && exp->number_of_functions > 0 &&
+            exp->address_of_functions_rva + exp->number_of_functions * sizeof(uint32_t) <= aligned_image_size) {
+            const auto* fn_rvas = reinterpret_cast<const uint32_t*>(target_guest_base + exp->address_of_functions_rva);
+            for (uint32_t f = 0; f < exp->number_of_functions; ++f) {
+                if (fn_rvas[f] != 0) {
+                    out_image.exports["#" + std::to_string(exp->base_ordinal + f)] = target_guest_base + fn_rvas[f];
+                }
+            }
+            if (exp->address_of_names_rva != 0 && exp->address_of_name_ordinals_rva != 0 && exp->number_of_names > 0) {
+                const auto* name_rvas = reinterpret_cast<const uint32_t*>(target_guest_base + exp->address_of_names_rva);
+                const auto* name_ords = reinterpret_cast<const uint16_t*>(target_guest_base + exp->address_of_name_ordinals_rva);
+                for (uint32_t n = 0; n < exp->number_of_names; ++n) {
+                    const uint16_t ord_idx = name_ords[n];
+                    if (ord_idx < exp->number_of_functions && name_rvas[n] < aligned_image_size && fn_rvas[ord_idx] != 0) {
+                        const char* exp_name = reinterpret_cast<const char*>(target_guest_base + name_rvas[n]);
+                        out_image.exports[exp_name] = target_guest_base + fn_rvas[ord_idx];
+                    }
+                }
+            }
         }
     }
 
@@ -263,13 +527,30 @@ bool PeXvcLoader::LoadFromMemory(
     out_image.mapped_base    = target_guest_base;
     out_image.entry_point_va = target_guest_base + opt->address_of_entry_point;
     out_image.size_of_image  = opt->size_of_image;
-    std::fprintf(stdout, "[PE_XVC] Mapped %s Image @ 0x%012llX (Entry=0x%012llX, Sections=%zu, Relocs=%u, Imports=%u)\n",
+
+    {
+        auto& st = GetLoaderState();
+        std::scoped_lock lock(st.mtx);
+        const bool is_dll = (coff->characteristics & 0x2000U) != 0 ||
+                            out_image.module_name.ends_with(".dll");
+        RegisterModuleLocked(
+            st,
+            out_image.module_name,
+            out_image.mapped_base,
+            out_image.size_of_image,
+            !is_dll,
+            false,
+            &out_image.exports);
+    }
+
+    std::fprintf(stdout, "[PE_XVC] Mapped %s Image @ 0x%012llX (Entry=0x%012llX, Sections=%zu, Relocs=%u, Imports=%u, Stubbed=%u)\n",
                  out_image.from_xvc_package ? "XVC+PE32+" : "PE32+",
                  static_cast<unsigned long long>(out_image.mapped_base),
                  static_cast<unsigned long long>(out_image.entry_point_va),
                  out_image.sections.size(),
                  out_image.relocs_applied,
-                 out_image.imports_resolved);
+                 out_image.imports_resolved,
+                 out_image.unresolved_count);
     return true;
 }
 
@@ -284,7 +565,143 @@ bool PeXvcLoader::LoadFromFile(
     file.seekg(0, std::ios::beg);
     std::vector<uint8_t> buf(static_cast<size_t>(size));
     if (!file.read(reinterpret_cast<char*>(buf.data()), size)) return false;
-    return LoadFromMemory(buf, target_guest_base, out_image);
+    const std::string mod_name = std::filesystem::path(host_path).filename().string();
+    return LoadFromMemory(buf, target_guest_base, out_image, mod_name);
+}
+
+uint64_t PeXvcLoader::FindThunkAddress(std::string_view module_name, std::string_view symbol_name) const {
+    const std::string norm_mod = NormalizeModuleName(module_name);
+    const std::string key = norm_mod + "!" + std::string(symbol_name);
+    if (const auto it = thunk_table_.find(key); it != thunk_table_.end()) {
+        return it->second;
+    }
+    // Check kernel32 -> kernelx alias
+    if (norm_mod == "kernel32.dll" || norm_mod == "kernel32") {
+        if (const auto it = thunk_table_.find("kernelx.dll!" + std::string(symbol_name)); it != thunk_table_.end()) {
+            return it->second;
+        }
+    }
+    // Check exports already loaded from guest PE images
+    {
+        auto& st = GetLoaderState();
+        std::scoped_lock lock(st.mtx);
+        for (const auto& m : st.modules) {
+            if (m.module_name == norm_mod) {
+                if (const auto eit = m.exports.find(std::string(symbol_name)); eit != m.exports.end()) {
+                    return eit->second;
+                }
+            }
+        }
+    }
+    if (void* master_ptr = scarlett::kernelx::ResolveMasterScarlettExport(norm_mod, symbol_name)) {
+        return reinterpret_cast<uint64_t>(master_ptr);
+    }
+    return 0ULL;
+}
+
+void* PeXvcLoader::GetLoadedModuleHandle(std::string_view module_name) const {
+    auto& st = GetLoaderState();
+    std::scoped_lock lock(st.mtx);
+    EnsureBuiltinHleModulesRegisteredLocked(st, thunk_table_);
+
+    if (module_name.empty()) {
+        for (const auto& m : st.modules) {
+            if (m.is_main_exe) return m.handle;
+        }
+        return st.modules.empty() ? nullptr : st.modules.front().handle;
+    }
+
+    const std::string norm = NormalizeModuleName(module_name);
+    const std::string with_dll = norm.ends_with(".dll") || norm.ends_with(".exe") ? norm : (norm + ".dll");
+    for (const auto& m : st.modules) {
+        if (m.module_name == norm || m.module_name == with_dll) {
+            return m.handle;
+        }
+    }
+    return nullptr;
+}
+
+void* PeXvcLoader::LoadDynamicModule(std::string_view module_name) {
+    if (module_name.empty()) return nullptr;
+    if (void* existing = GetLoadedModuleHandle(module_name)) {
+        return existing;
+    }
+
+    const std::string translated = scarlett::xstorage::VirtualVolumeRouter::IsInitialized()
+        ? scarlett::xstorage::VirtualVolumeRouter::TranslateGuestPathUtf8(module_name)
+        : std::string(module_name);
+
+    std::error_code ec;
+    std::filesystem::path disk_path(translated);
+    if (!std::filesystem::is_regular_file(disk_path, ec)) {
+        disk_path = std::filesystem::path(std::string(module_name));
+    }
+    if (!std::filesystem::is_regular_file(disk_path, ec)) {
+        const std::string norm = NormalizeModuleName(module_name);
+        if (scarlett::xstorage::VirtualVolumeRouter::IsInitialized()) {
+            const auto g_cand = std::filesystem::path(
+                scarlett::xstorage::VirtualVolumeRouter::TranslateGuestPathUtf8("G:\\" + norm));
+            if (std::filesystem::is_regular_file(g_cand, ec)) {
+                disk_path = g_cand;
+            }
+        }
+    }
+    if (!std::filesystem::is_regular_file(disk_path, ec)) {
+        return nullptr;
+    }
+
+    const uint64_t load_base = next_dynamic_image_base_;
+    LoadedImage dyn_img{};
+    if (!LoadFromFile(disk_path.string(), load_base, dyn_img)) {
+        return nullptr;
+    }
+    const uint64_t aligned_advance = (static_cast<uint64_t>(dyn_img.size_of_image) + 0xFFFFULL) & ~0xFFFFULL;
+    next_dynamic_image_base_ += std::max<uint64_t>(0x10000ULL, aligned_advance);
+    return reinterpret_cast<void*>(dyn_img.mapped_base);
+}
+
+uint64_t PeXvcLoader::LookupModuleExport(void* hmodule, std::string_view symbol_or_ordinal) const {
+    if (!hmodule || symbol_or_ordinal.empty()) return 0ULL;
+
+    std::string target_mod;
+    {
+        auto& st = GetLoaderState();
+        std::scoped_lock lock(st.mtx);
+        EnsureBuiltinHleModulesRegisteredLocked(st, thunk_table_);
+        for (const auto& m : st.modules) {
+            if (m.handle == hmodule) {
+                if (const auto it = m.exports.find(std::string(symbol_or_ordinal)); it != m.exports.end()) {
+                    return it->second;
+                }
+                target_mod = m.module_name;
+                break;
+            }
+        }
+    }
+    if (target_mod.empty()) return 0ULL;
+    return FindThunkAddress(target_mod, symbol_or_ordinal);
+}
+
+std::vector<UnresolvedImportDiagnostic> PeXvcLoader::GetUnresolvedImportDiagnostics() const {
+    auto& st = GetLoaderState();
+    std::scoped_lock lock(st.mtx);
+    std::vector<UnresolvedImportDiagnostic> out;
+    out.reserve(st.unresolved.size());
+    for (const auto& s : st.unresolved) {
+        out.push_back(UnresolvedImportDiagnostic{
+            .module_name = s.module_name,
+            .symbol_name = s.symbol_name,
+            .call_count  = s.call_count
+        });
+    }
+    return out;
+}
+
+void PeXvcLoader::ClearDiagnostics() const {
+    auto& st = GetLoaderState();
+    std::scoped_lock lock(st.mtx);
+    st.unresolved.clear();
+    // Preserve loaded built-ins/thunk registrations while resetting per-run stub diagnostics
 }
 
 bool PeXvcLoader::ResolvePackageTarget(

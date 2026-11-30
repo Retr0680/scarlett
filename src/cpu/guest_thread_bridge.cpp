@@ -1662,6 +1662,179 @@ extern "C" __attribute__((ms_abi)) HANDLE HleMsAbi_CreateThread(
     return h;
 }
 
+namespace {
+
+struct VehEntry {
+    HANDLE                      cookie  = nullptr;
+    PVECTORED_EXCEPTION_HANDLER handler = nullptr;
+};
+
+std::mutex                    g_veh_mtx;
+std::vector<VehEntry>         g_veh_handlers;
+uint64_t                      g_next_veh_cookie = 0x56454800ULL;
+LPTOP_LEVEL_EXCEPTION_FILTER  g_unhandled_filter = nullptr;
+
+scarlett::loader::PeXvcLoader& FallbackLoader() {
+    static scarlett::loader::PeXvcLoader loader;
+    return loader;
+}
+
+scarlett::loader::PeXvcLoader& ActiveOrFallbackLoader() {
+    if (auto* ldr = scarlett::loader::PeXvcLoader::GetActiveLoader()) {
+        return *ldr;
+    }
+    return FallbackLoader();
+}
+
+} // namespace
+
+extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_GetModuleHandleA(LPCSTR lpModuleName) {
+    if (tl_stats) ++tl_stats->module_lookup_calls;
+    const std::string_view sv = lpModuleName ? std::string_view(lpModuleName) : std::string_view{};
+    void* h = ActiveOrFallbackLoader().GetLoadedModuleHandle(sv);
+    return static_cast<HMODULE>(h);
+}
+
+extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_GetModuleHandleW(LPCWSTR lpModuleName) {
+    if (tl_stats) ++tl_stats->module_lookup_calls;
+    if (!lpModuleName) {
+        return static_cast<HMODULE>(ActiveOrFallbackLoader().GetLoadedModuleHandle(std::string_view{}));
+    }
+    const std::string utf8 = scarlett::utf::ToUtf8(lpModuleName);
+    return static_cast<HMODULE>(ActiveOrFallbackLoader().GetLoadedModuleHandle(utf8));
+}
+
+extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_LoadLibraryA(LPCSTR lpLibFileName) {
+    if (tl_stats) ++tl_stats->module_lookup_calls;
+    if (!lpLibFileName) return nullptr;
+    return static_cast<HMODULE>(ActiveOrFallbackLoader().LoadDynamicModule(lpLibFileName));
+}
+
+extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_LoadLibraryW(LPCWSTR lpLibFileName) {
+    if (tl_stats) ++tl_stats->module_lookup_calls;
+    if (!lpLibFileName) return nullptr;
+    const std::string utf8 = scarlett::utf::ToUtf8(lpLibFileName);
+    return static_cast<HMODULE>(ActiveOrFallbackLoader().LoadDynamicModule(utf8));
+}
+
+extern "C" __attribute__((ms_abi)) void* HleMsAbi_GetProcAddress(HMODULE hModule, LPCSTR lpProcName) {
+    if (tl_stats) ++tl_stats->module_lookup_calls;
+    if (!hModule || !lpProcName) return nullptr;
+
+    std::string sym_name;
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(lpProcName);
+    if (raw <= 0xFFFFULL) {
+        sym_name = "#" + std::to_string(static_cast<uint32_t>(raw));
+    } else {
+        sym_name = lpProcName;
+    }
+
+    const uint64_t addr = ActiveOrFallbackLoader().LookupModuleExport(hModule, sym_name);
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(addr));
+}
+
+extern "C" __attribute__((ms_abi)) HANDLE HleMsAbi_RtlAddVectoredExceptionHandler(
+    ULONG First,
+    PVECTORED_EXCEPTION_HANDLER Handler) {
+    if (!Handler) return nullptr;
+    std::scoped_lock lock(g_veh_mtx);
+    HANDLE cookie = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(g_next_veh_cookie += 8ULL));
+    VehEntry entry{cookie, Handler};
+    if (First != 0U) {
+        g_veh_handlers.insert(g_veh_handlers.begin(), entry);
+    } else {
+        g_veh_handlers.push_back(entry);
+    }
+    return cookie;
+}
+
+extern "C" __attribute__((ms_abi)) ULONG HleMsAbi_RtlRemoveVectoredExceptionHandler(HANDLE Handle) {
+    if (!Handle) return 0U;
+    std::scoped_lock lock(g_veh_mtx);
+    const size_t erased = std::erase_if(g_veh_handlers, [Handle](const VehEntry& e) {
+        return e.cookie == Handle;
+    });
+    return erased > 0 ? 1U : 0U;
+}
+
+extern "C" __attribute__((ms_abi)) LPTOP_LEVEL_EXCEPTION_FILTER HleMsAbi_SetUnhandledExceptionFilter(
+    LPTOP_LEVEL_EXCEPTION_FILTER lpTopLevelExceptionFilter) {
+    std::scoped_lock lock(g_veh_mtx);
+    LPTOP_LEVEL_EXCEPTION_FILTER prev = g_unhandled_filter;
+    g_unhandled_filter = lpTopLevelExceptionFilter;
+    return prev;
+}
+
+extern "C" __attribute__((ms_abi)) void HleMsAbi_RaiseException(
+    DWORD dwExceptionCode,
+    DWORD dwExceptionFlags,
+    DWORD nNumberOfArguments,
+    const ULONG_PTR* lpArguments) {
+    if (tl_stats) ++tl_stats->raise_exception_calls;
+
+    // Handle MSVC debugger SetThreadName exception cleanly as a non-fatal no-op
+    if (dwExceptionCode == EXCEPTION_MSVC_SET_THREAD_NAME) {
+        const char* thread_name = "(unnamed)";
+        if (nNumberOfArguments >= 2U && lpArguments && lpArguments[1] != 0ULL) {
+            thread_name = reinterpret_cast<const char*>(static_cast<uintptr_t>(lpArguments[1]));
+        }
+        if (tl_stats) ++tl_stats->thread_name_exceptions_handled;
+        std::fprintf(stdout,
+                     "[GUEST_SEH] Handled MSVC SetThreadName (0x406D1388, Name='%s') cleanly.\n",
+                     thread_name);
+        return;
+    }
+
+    if (dwExceptionCode == DBG_PRINTEXCEPTION_C || dwExceptionCode == DBG_PRINTEXCEPTION_WIDE_C) {
+        return;
+    }
+
+    EXCEPTION_RECORD rec{};
+    rec.ExceptionCode    = dwExceptionCode;
+    rec.ExceptionFlags   = dwExceptionFlags;
+    rec.ExceptionAddress = __builtin_return_address(0);
+    rec.NumberParameters = std::min<DWORD>(nNumberOfArguments, 15U);
+    if (lpArguments && rec.NumberParameters > 0U) {
+        for (DWORD i = 0; i < rec.NumberParameters; ++i) {
+            rec.ExceptionInformation[i] = lpArguments[i];
+        }
+    }
+
+    CONTEXT ctx{};
+    ctx.Rip = reinterpret_cast<uint64_t>(rec.ExceptionAddress);
+    EXCEPTION_POINTERS ep{&rec, &ctx};
+
+    std::vector<PVECTORED_EXCEPTION_HANDLER> snapshot;
+    LPTOP_LEVEL_EXCEPTION_FILTER fallback_filter = nullptr;
+    {
+        std::scoped_lock lock(g_veh_mtx);
+        snapshot.reserve(g_veh_handlers.size());
+        for (const auto& entry : g_veh_handlers) {
+            if (entry.handler) snapshot.push_back(entry.handler);
+        }
+        fallback_filter = g_unhandled_filter;
+    }
+
+    for (auto handler : snapshot) {
+        if (tl_stats) ++tl_stats->veh_dispatch_calls;
+        const LONG action = handler(&ep);
+        if (action == EXCEPTION_CONTINUE_EXECUTION) {
+            return;
+        }
+    }
+
+    if (fallback_filter) {
+        const LONG action = fallback_filter(&ep);
+        if (action == EXCEPTION_CONTINUE_EXECUTION || action == EXCEPTION_EXECUTE_HANDLER) {
+            return;
+        }
+    }
+
+    std::fprintf(stderr,
+                 "[GUEST_SEH] Unhandled Guest RaiseException(Code=0x%08X, Flags=0x%X, Args=%u).\n",
+                 dwExceptionCode, dwExceptionFlags, nNumberOfArguments);
+}
+
 GuestThreadContext::GuestThreadContext(uint64_t thread_arena_base, scarlett::gx12::Gx12Context* gx12_ctx)
     : arena_base_(thread_arena_base), gx12_ctx_(gx12_ctx) {}
 
@@ -1672,6 +1845,7 @@ GuestThreadContext::~GuestThreadContext() {
 }
 
 void GuestThreadContext::BindDefaultHleThunks(scarlett::loader::PeXvcLoader& loader) {
+    scarlett::loader::PeXvcLoader::SetActiveLoader(&loader);
     scarlett::kernelx::ForEachMasterScarlettExport(
         [](std::string_view mod, std::string_view fn, void* ptr, void* ctx) {
             if (!ptr || !ctx) return;

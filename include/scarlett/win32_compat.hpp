@@ -232,6 +232,8 @@ inline constexpr DWORD   DBG_PRINTEXCEPTION_WIDE_C     = 0x4001000A;
 
 inline constexpr LONG    EXCEPTION_CONTINUE_EXECUTION  = -1;
 inline constexpr LONG    EXCEPTION_CONTINUE_SEARCH     = 0;
+inline constexpr LONG    EXCEPTION_EXECUTE_HANDLER     = 1;
+inline constexpr DWORD   EXCEPTION_MSVC_SET_THREAD_NAME = 0x406D1388U;
 
 inline constexpr DWORD   INFINITE                      = 0xFFFFFFFFU;
 inline constexpr DWORD   WAIT_OBJECT_0                 = 0x00000000U;
@@ -390,6 +392,7 @@ struct EXCEPTION_POINTERS {
 };
 using PEXCEPTION_POINTERS = EXCEPTION_POINTERS*;
 using PVECTORED_EXCEPTION_HANDLER = LONG (SCARLETT_MS_ABI *)(PEXCEPTION_POINTERS);
+using LPTOP_LEVEL_EXCEPTION_FILTER = LONG (SCARLETT_MS_ABI *)(PEXCEPTION_POINTERS);
 
 struct IUnknown {
     virtual HRESULT SCARLETT_MS_ABI QueryInterface(REFIID riid, void** ppvObject) = 0;

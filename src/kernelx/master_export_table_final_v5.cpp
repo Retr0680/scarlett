@@ -69,6 +69,15 @@ static const ExportEntry kMasterExports[] = {
     {"kernelx.dll", "TryEnterCriticalSection",   reinterpret_cast<void*>(&HLE_TryEnterCriticalSection)},
     {"kernelx.dll", "LeaveCriticalSection",      reinterpret_cast<void*>(&HLE_LeaveCriticalSection)},
     {"kernelx.dll", "DeleteCriticalSection",     reinterpret_cast<void*>(&HLE_DeleteCriticalSection)},
+    {"kernelx.dll", "GetModuleHandleA",          reinterpret_cast<void*>(&scarlett::cpu::HleMsAbi_GetModuleHandleA)},
+    {"kernelx.dll", "GetModuleHandleW",          reinterpret_cast<void*>(&scarlett::cpu::HleMsAbi_GetModuleHandleW)},
+    {"kernelx.dll", "LoadLibraryA",              reinterpret_cast<void*>(&scarlett::cpu::HleMsAbi_LoadLibraryA)},
+    {"kernelx.dll", "LoadLibraryW",              reinterpret_cast<void*>(&scarlett::cpu::HleMsAbi_LoadLibraryW)},
+    {"kernelx.dll", "GetProcAddress",            reinterpret_cast<void*>(&scarlett::cpu::HleMsAbi_GetProcAddress)},
+    {"kernelx.dll", "RtlAddVectoredExceptionHandler",    reinterpret_cast<void*>(&scarlett::cpu::HleMsAbi_RtlAddVectoredExceptionHandler)},
+    {"kernelx.dll", "RtlRemoveVectoredExceptionHandler", reinterpret_cast<void*>(&scarlett::cpu::HleMsAbi_RtlRemoveVectoredExceptionHandler)},
+    {"kernelx.dll", "SetUnhandledExceptionFilter",       reinterpret_cast<void*>(&scarlett::cpu::HleMsAbi_SetUnhandledExceptionFilter)},
+    {"kernelx.dll", "RaiseException",                    reinterpret_cast<void*>(&scarlett::cpu::HleMsAbi_RaiseException)},
 
     // --- xgameruntime.dll (XTaskQueue, XAsync, XUser, XStore, XGameSave) ---
     {"xgameruntime.dll", "XTaskQueueCreate",                     reinterpret_cast<void*>(&scarlett::xgr::HLE_XTaskQueueCreate)},

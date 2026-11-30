@@ -72,6 +72,10 @@ struct HleBridgeStats {
     uint64_t last_copied_bytes              = 0;
     uint64_t last_fence_value               = 0;
     uint64_t last_device_handle             = 0;
+    uint32_t module_lookup_calls            = 0;
+    uint32_t raise_exception_calls          = 0;
+    uint32_t veh_dispatch_calls             = 0;
+    uint32_t thread_name_exceptions_handled = 0;
 };
 
 void* CreateGuestSwapChain(scarlett::gx12::Gx12Context* gx12, uint32_t buffer_count = 3U);
@@ -88,6 +92,20 @@ extern "C" __attribute__((ms_abi)) HANDLE HleMsAbi_CreateThread(
     LPVOID lpParameter,
     DWORD dwCreationFlags,
     LPDWORD lpThreadId);
+
+extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_GetModuleHandleA(LPCSTR lpModuleName);
+extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_GetModuleHandleW(LPCWSTR lpModuleName);
+extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_LoadLibraryA(LPCSTR lpLibFileName);
+extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_LoadLibraryW(LPCWSTR lpLibFileName);
+extern "C" __attribute__((ms_abi)) void*   HleMsAbi_GetProcAddress(HMODULE hModule, LPCSTR lpProcName);
+
+extern "C" __attribute__((ms_abi)) HANDLE  HleMsAbi_RtlAddVectoredExceptionHandler(
+    ULONG First, PVECTORED_EXCEPTION_HANDLER Handler);
+extern "C" __attribute__((ms_abi)) ULONG   HleMsAbi_RtlRemoveVectoredExceptionHandler(HANDLE Handle);
+extern "C" __attribute__((ms_abi)) LPTOP_LEVEL_EXCEPTION_FILTER HleMsAbi_SetUnhandledExceptionFilter(
+    LPTOP_LEVEL_EXCEPTION_FILTER lpTopLevelExceptionFilter);
+extern "C" __attribute__((ms_abi)) void    HleMsAbi_RaiseException(
+    DWORD dwExceptionCode, DWORD dwExceptionFlags, DWORD nNumberOfArguments, const ULONG_PTR* lpArguments);
 class GuestThreadContext {
 public:
     GuestThreadContext(uint64_t thread_arena_base, scarlett::gx12::Gx12Context* gx12_ctx);
