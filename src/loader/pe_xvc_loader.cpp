@@ -122,6 +122,26 @@ bool PeXvcLoader::LoadFromMemory(
     if (image_bytes.size() >= 0x1040 && std::memcmp(image_bytes.data() + 0x200, "msft-xvd", 8) == 0) {
         out_image.from_xvc_package = true;
         pe_offset = 0x1000;
+        // Fallback scan for page-aligned embedded PE32+ executable inside larger XVC containers
+        auto has_pe32_plus_at = [&](size_t off) -> bool {
+            if (off + sizeof(DosHeader) > image_bytes.size()) return false;
+            const auto* d = reinterpret_cast<const DosHeader*>(image_bytes.data() + off);
+            if (d->e_magic != 0x5A4DU || d->e_lfanew < sizeof(DosHeader)) return false;
+            if (off + d->e_lfanew + 4 + sizeof(CoffHeader) + sizeof(OptionalHeader64) > image_bytes.size()) return false;
+            const uint8_t* nt = image_bytes.data() + off + d->e_lfanew;
+            if (std::memcmp(nt, "PE\0\0", 4) != 0) return false;
+            const auto* cf = reinterpret_cast<const CoffHeader*>(nt + 4);
+            const auto* op = reinterpret_cast<const OptionalHeader64*>(nt + 4 + sizeof(CoffHeader));
+            return cf->machine == 0x8664U && op->magic == 0x020BU;
+        };
+        if (!has_pe32_plus_at(pe_offset)) {
+            for (size_t scan = 0x1000; scan + sizeof(DosHeader) <= image_bytes.size(); scan += 0x1000) {
+                if (has_pe32_plus_at(scan)) {
+                    pe_offset = scan;
+                    break;
+                }
+            }
+        }
     }
 
     if (image_bytes.size() < pe_offset + sizeof(DosHeader)) return false;
@@ -265,6 +285,103 @@ bool PeXvcLoader::LoadFromFile(
     std::vector<uint8_t> buf(static_cast<size_t>(size));
     if (!file.read(reinterpret_cast<char*>(buf.data()), size)) return false;
     return LoadFromMemory(buf, target_guest_base, out_image);
+}
+
+bool PeXvcLoader::ResolvePackageTarget(
+    const std::filesystem::path& input_path,
+    ResolvedPackageTarget& out_target) {
+    std::error_code ec;
+    const std::filesystem::path abs_input = std::filesystem::absolute(input_path, ec);
+    if (ec || !std::filesystem::exists(abs_input, ec)) {
+        return false;
+    }
+
+    auto resolve_content_dir = [](const std::filesystem::path& pkg_root) -> std::filesystem::path {
+        std::error_code cec;
+        const auto c1 = pkg_root / "Content";
+        if (std::filesystem::is_directory(c1, cec)) return c1;
+        const auto c2 = pkg_root / "content";
+        if (std::filesystem::is_directory(c2, cec)) return c2;
+        return pkg_root;
+    };
+
+    out_target = ResolvedPackageTarget{};
+    if (std::filesystem::is_directory(abs_input, ec)) {
+        out_target.is_directory_package = true;
+        out_target.package_root         = abs_input;
+        out_target.content_root         = resolve_content_dir(abs_input);
+        out_target.title_storage_root   = abs_input / "_title_scratch";
+        out_target.scratch_root         = abs_input / "_system_shared";
+
+        // 1. Inspect MicrosoftGame.config for <Executable Name="..."/>
+        const auto cfg_path = abs_input / "MicrosoftGame.config";
+        if (std::filesystem::exists(cfg_path, ec)) {
+            std::ifstream cfg(cfg_path);
+            std::string xml((std::istreambuf_iterator<char>(cfg)), std::istreambuf_iterator<char>());
+            const std::string lower_xml = ToLowerAscii(xml);
+            const size_t exe_tag = lower_xml.find("<executable");
+            if (exe_tag != std::string::npos) {
+                const size_t name_attr = lower_xml.find("name=", exe_tag);
+                if (name_attr != std::string::npos) {
+                    const size_t q1 = xml.find_first_of("\"'", name_attr + 5);
+                    const size_t q2 = (q1 != std::string::npos) ? xml.find_first_of("\"'", q1 + 1) : std::string::npos;
+                    if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1) {
+                        std::string exe_rel = xml.substr(q1 + 1, q2 - q1 - 1);
+                        std::replace(exe_rel.begin(), exe_rel.end(), '\\', '/');
+                        const auto candidate = abs_input / exe_rel;
+                        if (std::filesystem::is_regular_file(candidate, ec)) {
+                            out_target.executable_path = candidate;
+                        } else if (std::filesystem::is_regular_file(out_target.content_root / exe_rel, ec)) {
+                            out_target.executable_path = out_target.content_root / exe_rel;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback scan: default.exe, any .exe, or any .xvc in package_root / content_root
+        if (out_target.executable_path.empty()) {
+            std::vector<std::filesystem::path> exe_candidates;
+            std::vector<std::filesystem::path> xvc_candidates;
+            for (const auto& search_dir : {abs_input, out_target.content_root}) {
+                if (!std::filesystem::is_directory(search_dir, ec)) continue;
+                for (const auto& entry : std::filesystem::directory_iterator(search_dir, ec)) {
+                    if (!entry.is_regular_file(ec)) continue;
+                    const std::string ext = ToLowerAscii(entry.path().extension().string());
+                    if (ext == ".exe") {
+                        exe_candidates.push_back(entry.path());
+                    } else if (ext == ".xvc") {
+                        xvc_candidates.push_back(entry.path());
+                    }
+                }
+            }
+            std::sort(exe_candidates.begin(), exe_candidates.end());
+            std::sort(xvc_candidates.begin(), xvc_candidates.end());
+            for (const auto& c : exe_candidates) {
+                if (ToLowerAscii(c.filename().string()) == "default.exe") {
+                    out_target.executable_path = c;
+                    break;
+                }
+            }
+            if (out_target.executable_path.empty() && !exe_candidates.empty()) {
+                out_target.executable_path = exe_candidates.front();
+            } else if (out_target.executable_path.empty() && !xvc_candidates.empty()) {
+                out_target.executable_path = xvc_candidates.front();
+                out_target.is_xvc_package  = true;
+            }
+        }
+
+        return !out_target.executable_path.empty();
+    }
+
+    const std::string ext = ToLowerAscii(abs_input.extension().string());
+    out_target.executable_path = abs_input;
+    out_target.package_root    = abs_input.parent_path();
+    out_target.content_root    = resolve_content_dir(out_target.package_root);
+    out_target.title_storage_root = out_target.package_root / "_title_scratch";
+    out_target.scratch_root    = out_target.package_root / "_system_shared";
+    out_target.is_xvc_package  = (ext == ".xvc" || ext == ".xvd");
+    return true;
 }
 
 } // namespace scarlett::loader

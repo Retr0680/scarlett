@@ -15,7 +15,10 @@
 #include "scarlett/xgr/token_broker.hpp"
 #include "scarlett/xgr/gamesave.hpp"
 #include "scarlett/xgr/gamesave_transaction.hpp"
+#include "scarlett/xgr/gameinput_hle.hpp"
+#include "scarlett/xgr/acp_audio_hle.hpp"
 
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -1736,6 +1739,249 @@ int main() {
             std::fprintf(stdout, "[TEST] Stage 14 skipped DXIL tests (libdxcompiler unavailable).\n");
         }
         std::fprintf(stdout, "\n");
+    }
+
+    // ---------------------------------------------------------
+    // 15. Multi-Frame Live Runtime Loop: Package G:/D: File I/O + DirectStorage-X + GameInput + XAudio2 Ring + 3x Present
+    // ---------------------------------------------------------
+    {
+        const std::filesystem::path pkg15_root = std::filesystem::temp_directory_path() / ("scarlett_stage15_pkg_" + std::to_string(getpid()));
+        const std::filesystem::path pkg15_content = pkg15_root / "Content";
+        std::filesystem::remove_all(pkg15_root);
+        std::filesystem::create_directories(pkg15_root / "assets");
+        std::filesystem::create_directories(pkg15_content);
+
+        // Write MicrosoftGame.config + dummy XVC container + asset blobs on G:\ and D:\.
+        {
+            std::FILE* f_cfg = std::fopen((pkg15_root / "MicrosoftGame.config").c_str(), "wb");
+            assert(f_cfg != nullptr);
+            const char cfg_xml[] = "<Game><ExecutableList><Executable Name=\"title.xvc\"/></ExecutableList></Game>\n";
+            std::fwrite(cfg_xml, 1, sizeof(cfg_xml) - 1, f_cfg);
+            std::fclose(f_cfg);
+
+            // Minimal valid PE32+ inside an XVC ("msft-xvd") header at 0x1000
+            std::vector<uint8_t> xvc_buf(0x1400U, 0U);
+            std::memcpy(xvc_buf.data() + 0x200U, "msft-xvd", 8U);
+            uint16_t mz = 0x5A4DU; uint32_t lfanew = 0x80U;
+            std::memcpy(xvc_buf.data() + 0x1000U, &mz, 2U);
+            std::memcpy(xvc_buf.data() + 0x103CU, &lfanew, 4U);
+            std::memcpy(xvc_buf.data() + 0x1080U, "PE\0\0", 4U);
+            uint16_t mach = 0x8664U, magic = 0x020BU;
+            std::memcpy(xvc_buf.data() + 0x1084U, &mach, 2U);
+            std::memcpy(xvc_buf.data() + 0x1098U, &magic, 2U);
+            std::FILE* f_xvc = std::fopen((pkg15_root / "title.xvc").c_str(), "wb");
+            assert(f_xvc != nullptr);
+            std::fwrite(xvc_buf.data(), 1, xvc_buf.size(), f_xvc);
+            std::fclose(f_xvc);
+
+            const char asset_msg[] = "SCARLETT_STAGE15_STREAM_ASSET_PAYLOAD_0123456789ABCDEF";
+            std::FILE* f_a = std::fopen((pkg15_root / "assets" / "level0.bin").c_str(), "wb");
+            assert(f_a != nullptr);
+            std::fwrite(asset_msg, 1, sizeof(asset_msg) - 1U, f_a);
+            std::fclose(f_a);
+
+            const char data_msg[] = "D_DRIVE_LOCALIZED_TEXTURES_OK";
+            std::FILE* f_d = std::fopen((pkg15_content / "loc.dat").c_str(), "wb");
+            assert(f_d != nullptr);
+            std::fwrite(data_msg, 1, sizeof(data_msg) - 1U, f_d);
+            std::fclose(f_d);
+        }
+
+        scarlett::loader::ResolvedPackageTarget pkg_target{};
+        assert(scarlett::loader::PeXvcLoader::ResolvePackageTarget(pkg15_root, pkg_target));
+        assert(pkg_target.is_directory_package);
+        assert(pkg_target.package_root == std::filesystem::absolute(pkg15_root));
+        assert(pkg_target.content_root == std::filesystem::absolute(pkg15_content));
+        assert(pkg_target.executable_path == std::filesystem::absolute(pkg15_root / "title.xvc"));
+
+        scarlett::xstorage::VirtualVolumeRouter::Initialize(
+            pkg_target.package_root,
+            pkg_target.content_root,
+            pkg_target.title_storage_root,
+            pkg_target.scratch_root);
+
+        // Verify Win32/KernelX FindFirstFileW / FindNextFileW / FindClose, CreateFileW, GetFileSizeEx, SetFilePointerEx, ReadFile on G:\ and D:\.
+        WIN32_FIND_DATAW find_data{};
+        HANDLE hfind = scarlett::xstorage::VirtualVolumeRouter::HLE_FindFirstFileW(u"G:\\assets\\*.bin", &find_data);
+        assert(hfind != INVALID_HANDLE_VALUE);
+        assert(scarlett::utf::ToUtf8(find_data.cFileName) == "level0.bin");
+        assert(!scarlett::xstorage::VirtualVolumeRouter::HLE_FindNextFileW(hfind, &find_data));
+        assert(scarlett::xstorage::VirtualVolumeRouter::HLE_FindClose(hfind));
+
+        HANDLE hf_g = scarlett::xstorage::VirtualVolumeRouter::HLE_CreateFileW(
+            u"G:\\assets\\level0.bin", GENERIC_READ, 0U, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(hf_g != INVALID_HANDLE_VALUE);
+        LARGE_INTEGER g_sz{};
+        assert(scarlett::xstorage::VirtualVolumeRouter::HLE_GetFileSizeEx(hf_g, &g_sz));
+        assert(g_sz.QuadPart == 54);
+        LARGE_INTEGER seek_off{}, new_pos{};
+        seek_off.QuadPart = 9;
+        assert(scarlett::xstorage::VirtualVolumeRouter::HLE_SetFilePointerEx(hf_g, seek_off, &new_pos, FILE_BEGIN));
+        assert(new_pos.QuadPart == 9);
+        char read_sub[8]{};
+        DWORD bytes_read = 0U;
+        assert(scarlett::xstorage::VirtualVolumeRouter::HLE_ReadFile(hf_g, read_sub, 7U, &bytes_read, nullptr) && bytes_read == 7U);
+        assert(std::memcmp(read_sub, "STAGE15", 7U) == 0);
+        assert(scarlett::kernelx::HLE_CloseHandle(hf_g));
+
+        HANDLE hf_d = scarlett::xstorage::VirtualVolumeRouter::HLE_CreateFileW(
+            u"D:\\loc.dat", GENERIC_READ, 0U, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(hf_d != INVALID_HANDLE_VALUE);
+        char d_buf[32]{};
+        assert(scarlett::xstorage::VirtualVolumeRouter::HLE_ReadFile(hf_d, d_buf, 29U, &bytes_read, nullptr) && bytes_read == 29U);
+        assert(std::memcmp(d_buf, "D_DRIVE_LOCALIZED_TEXTURES_OK", 29U) == 0);
+        assert(scarlett::kernelx::HLE_CloseHandle(hf_d));
+
+        // DirectStorage-X streaming from G:\assets\level0.bin into VMEM
+        uint8_t* stream_dst = reinterpret_cast<uint8_t*>(arena_base + 0x03E00000ULL);
+        assert(mprotect(stream_dst, 0x10000U, PROT_READ | PROT_WRITE) == 0);
+        std::memset(stream_dst, 0, 0x1000U);
+
+        HANDLE hf_ds = scarlett::xstorage::VirtualVolumeRouter::HLE_CreateFileW(
+            u"G:\\assets\\level0.bin", GENERIC_READ, 0U, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(hf_ds != INVALID_HANDLE_VALUE);
+
+        scarlett::xstorage::XboxDirectStorageQueue ds_q15(64U);
+        scarlett::gx12::Gx12Context ctx15;
+        assert(SUCCEEDED(ctx15.Initialize(arena_base, &dev_params)));
+        detail::LinuxD3D12FenceStub ds_fence15(0ULL);
+
+        scarlett::xstorage::DStorageRequestXbox ds_req15{};
+        ds_req15.file_handle       = hf_ds;
+        ds_req15.file_offset       = 0ULL;
+        ds_req15.uncompressed_size = 54U;
+        ds_req15.destination_va    = stream_dst;
+        ds_q15.EnqueueRequest(&ds_req15);
+        ds_q15.EnqueueSignal(&ds_fence15, 100ULL);
+        ds_q15.Submit();
+        ds_q15.WaitForIdle();
+        assert(ds_fence15.GetCompletedValue() == 100ULL);
+        assert(std::memcmp(stream_dst, "SCARLETT_STAGE15_STREAM_ASSET_PAYLOAD_0123456789ABCDEF", 54U) == 0);
+        assert(scarlett::kernelx::HLE_CloseHandle(hf_ds));
+
+        // GameInput setup (headless-safe + synthetic fallback state + SetRumbleState verification)
+        void* gi_raw = nullptr;
+        assert(SUCCEEDED(scarlett::xgr::HLE_GameInputCreate(&gi_raw)) && gi_raw != nullptr);
+        auto* gi = static_cast<scarlett::xgr::IGameInput*>(gi_raw);
+        if (!scarlett::xgr::HLE_GameInputHasPhysicalGamepad()) {
+            scarlett::xgr::GameInputGamepadState sim{};
+            sim.buttons = scarlett::xgr::GameInputGamepadA | scarlett::xgr::GameInputGamepadDPadRight;
+            sim.left_thumbstick_x = 0.75f;
+            sim.right_trigger     = 0.50f;
+            scarlett::xgr::HLE_GameInputSetSyntheticState(&sim);
+        }
+
+        // XAudio2 setup with real IXAudio2VoiceCallback tracking OnBufferStart / OnBufferEnd / OnStreamEnd
+        struct AudioCbTracker final : public scarlett::xgr::IXAudio2VoiceCallback {
+            std::atomic<uint32_t> started{0U};
+            std::atomic<uint32_t> ended{0U};
+            std::atomic<uint32_t> stream_ended{0U};
+            void SCARLETT_MS_ABI OnVoiceProcessingPassStart(UINT32) override {}
+            void SCARLETT_MS_ABI OnVoiceProcessingPassEnd() override {}
+            void SCARLETT_MS_ABI OnStreamEnd() override { stream_ended.fetch_add(1U, std::memory_order_relaxed); }
+            void SCARLETT_MS_ABI OnBufferStart(void*) override { started.fetch_add(1U, std::memory_order_relaxed); }
+            void SCARLETT_MS_ABI OnBufferEnd(void*) override { ended.fetch_add(1U, std::memory_order_relaxed); }
+            void SCARLETT_MS_ABI OnLoopEnd(void*) override {}
+            void SCARLETT_MS_ABI OnVoiceError(void*, HRESULT) override {}
+        } audio_cb;
+
+        scarlett::xgr::IXAudio2* xa2 = nullptr;
+        scarlett::xgr::IXAudio2MasteringVoice* master_v = nullptr;
+        scarlett::xgr::IXAudio2SourceVoice* src_v = nullptr;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XAudio2Create(&xa2, 0U, 0U)) && xa2 != nullptr);
+        assert(SUCCEEDED(xa2->CreateMasteringVoice(&master_v, 2U, 48000U, 0U, nullptr, nullptr, 0U)));
+
+        WAVEFORMATEX pcm_fmt{};
+        pcm_fmt.wFormatTag      = WAVE_FORMAT_PCM;
+        pcm_fmt.nChannels       = 2U;
+        pcm_fmt.nSamplesPerSec  = 48000U;
+        pcm_fmt.wBitsPerSample  = 16U;
+        pcm_fmt.nBlockAlign     = 4U;
+        pcm_fmt.nAvgBytesPerSec = 48000U * 4U;
+        assert(SUCCEEDED(xa2->CreateSourceVoice(&src_v, &pcm_fmt, 0U, 2.0f, &audio_cb, nullptr, nullptr)));
+        assert(SUCCEEDED(src_v->Start(0U, 0U)));
+
+        // Submit 3 PCM chunks (~16 ms = 768 frames = 3072 bytes each -> 1 frame per audio pump step)
+        std::vector<uint8_t> pcm_chunk(768U * 4U, 0x2AU);
+        for (uint32_t f = 0; f < 3U; ++f) {
+            scarlett::xgr::XAUDIO2_BUFFER xbuf{};
+            xbuf.Flags      = (f == 2U) ? 0x0040U : 0U; // End-of-stream on final buffer
+            xbuf.AudioBytes = static_cast<UINT32>(pcm_chunk.size());
+            xbuf.pAudioData = pcm_chunk.data();
+            xbuf.pContext   = reinterpret_cast<void*>(static_cast<uintptr_t>(f + 1U));
+            assert(SUCCEEDED(src_v->SubmitSourceBuffer(&xbuf, nullptr)));
+        }
+
+        // Display + Guest swapchain for 3 consecutive Presented frames
+        scarlett::gx12::ScarlettDisplayEngine display15;
+        assert(SUCCEEDED(display15.InitializeOffscreenVulkan(128U, 128U)));
+        ctx15.AttachDisplayEngine(&display15);
+
+        scarlett::cpu::GuestThreadContext thread15(arena_base + 0x03C00000ULL, &ctx15);
+        assert(thread15.InitializeThreadEnvironment());
+        void* sc15 = scarlett::cpu::CreateGuestSwapChain(&ctx15, 3U);
+        assert(sc15 != nullptr);
+        const auto* sc15_vtbl = *reinterpret_cast<const uint64_t* const*>(sc15);
+        using FnSwapPresent = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t);
+
+        uint64_t prev_seq = 0ULL;
+        for (uint32_t frame = 0; frame < 3U; ++frame) {
+            scarlett::xgr::IGameInputReading* reading = nullptr;
+            assert(SUCCEEDED(gi->vtbl->GetCurrentReading(gi, scarlett::xgr::GameInputKindGamepad, nullptr, &reading)));
+            assert(reading != nullptr);
+            const uint64_t seq = reading->vtbl->GetSequenceNumber(reading, scarlett::xgr::GameInputKindGamepad);
+            assert(seq > prev_seq);
+            prev_seq = seq;
+
+            scarlett::xgr::GameInputGamepadState gstate{};
+            assert(reading->vtbl->GetGamepadState(reading, &gstate));
+            if (!scarlett::xgr::HLE_GameInputHasPhysicalGamepad()) {
+                assert((gstate.buttons & scarlett::xgr::GameInputGamepadA) != 0U);
+            }
+
+            scarlett::xgr::IGameInputDevice* gdev = nullptr;
+            reading->vtbl->GetDevice(reading, &gdev);
+            assert(gdev != nullptr);
+            const scarlett::xgr::GameInputRumbleParams rumble{0.3f * static_cast<float>(frame + 1U), 0.25f, 0.1f, 0.2f};
+            gdev->vtbl->SetRumbleState(gdev, &rumble);
+            gdev->vtbl->Release(gdev);
+            reading->vtbl->Release(reading);
+
+            // Drain 16ms audio frame deterministically & Present frame
+            (void)scarlett::xgr::HLE_XAudio2PumpAudio(xa2, 16U);
+            assert(reinterpret_cast<FnSwapPresent>(static_cast<uintptr_t>(sc15_vtbl[8]))(sc15, 1U, 0U) == 0);
+        }
+
+        // Verify all 3 audio chunks drained (with final OnBufferEnd + OnStreamEnd)
+        scarlett::xgr::XAUDIO2_VOICE_STATE vstate{};
+        src_v->GetState(&vstate);
+        assert(vstate.BuffersQueued == 0U);
+        assert(vstate.SamplesPlayed == 768ULL * 3ULL);
+        assert(audio_cb.started.load() == 3U);
+        assert(audio_cb.ended.load() == 3U);
+        assert(audio_cb.stream_ended.load() == 1U);
+        assert(scarlett::xgr::HLE_XAudio2GetRingBufferedBytes(src_v) == pcm_chunk.size() * 3U);
+
+        uint64_t rumble_calls = 0ULL;
+        const auto last_rumble = scarlett::xgr::HLE_GameInputGetLastRumbleState(&rumble_calls);
+        assert(rumble_calls >= 3ULL);
+        assert(last_rumble.low_frequency >= 0.89f && last_rumble.low_frequency <= 0.91f);
+        assert(ctx15.GetPresentCount() == 3ULL);
+
+        scarlett::xgr::HLE_GameInputSetSyntheticState(nullptr);
+        src_v->DestroyVoice();
+        master_v->DestroyVoice();
+        xa2->Release();
+        gi->vtbl->Release(gi);
+        ctx15.AttachDisplayEngine(nullptr);
+        std::filesystem::remove_all(pkg15_root);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 15 Multi-Frame Loop (Presents=%llu, AudioSamples=%llu, OnBufferEnd=%u, RumbleCalls=%llu) Verified.\n\n",
+                     static_cast<unsigned long long>(ctx15.GetPresentCount()),
+                     static_cast<unsigned long long>(vstate.SamplesPlayed),
+                     audio_cb.ended.load(),
+                     static_cast<unsigned long long>(rumble_calls));
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");

@@ -90,24 +90,56 @@ int main(int argc, char** argv) {
         "====================================================================\n");
 
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <path_to_xbox_gamecore_exe_or_xvc>\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <path_to_exe_or_xvc_or_game_dir> [--content <dir>] [--save <dir>] [--scratch <dir>]\n", argv[0]);
         return 1;
     }
 
-    const std::filesystem::path pkg_path = std::filesystem::absolute(argv[1]);
-    if (!std::filesystem::exists(pkg_path)) {
-        std::fprintf(stderr, "[BOOT] Fatal: Target package not found: %s\n", pkg_path.string().c_str());
+    std::filesystem::path raw_target;
+    std::filesystem::path override_content;
+    std::filesystem::path override_save;
+    std::filesystem::path override_scratch;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--content" && i + 1 < argc) {
+            override_content = std::filesystem::absolute(argv[++i]);
+        } else if (arg == "--save" && i + 1 < argc) {
+            override_save = std::filesystem::absolute(argv[++i]);
+        } else if (arg == "--scratch" && i + 1 < argc) {
+            override_scratch = std::filesystem::absolute(argv[++i]);
+        } else if (raw_target.empty()) {
+            raw_target = std::filesystem::absolute(arg);
+        }
+    }
+
+    if (raw_target.empty() || !std::filesystem::exists(raw_target)) {
+        std::fprintf(stderr, "[BOOT] Fatal: Target package not found: %s\n", raw_target.string().c_str());
         return 1;
     }
 
-    // 1. Mount Virtual Volumes (G:\, D:\, T:\, S:\) relative to the package directory
-    scarlett::xstorage::VirtualVolumeRouter::Initialize(pkg_path.parent_path());
+    scarlett::loader::ResolvedPackageTarget resolved_pkg{};
+    if (!scarlett::loader::PeXvcLoader::ResolvePackageTarget(raw_target, resolved_pkg)) {
+        std::fprintf(stderr, "[BOOT] Fatal: Unable to locate launchable PE32+/XVC target in: %s\n", raw_target.string().c_str());
+        return 1;
+    }
+    if (!override_content.empty()) resolved_pkg.content_root = override_content;
+    if (!override_save.empty()) resolved_pkg.title_storage_root = override_save;
+    if (!override_scratch.empty()) resolved_pkg.scratch_root = override_scratch;
+
+    std::fprintf(stdout,
+                 "[BOOT] Package Target: %s (Kind=%s)\n",
+                 resolved_pkg.executable_path.string().c_str(),
+                 resolved_pkg.is_directory_package ? "Directory" : (resolved_pkg.is_xvc_package ? "XVC" : "PE32+"));
+
+    // 1. Mount Virtual Volumes (G:\ package root, D:\ content, T:\ title storage, S:\ scratch)
+    scarlett::xstorage::VirtualVolumeRouter::Initialize(
+        resolved_pkg.package_root,
+        resolved_pkg.content_root,
+        resolved_pkg.title_storage_root,
+        resolved_pkg.scratch_root);
     if (!scarlett::xstorage::VirtualVolumeRouter::IsInitialized()) {
         std::fprintf(stderr, "[BOOT] Fatal: VirtualVolumeRouter initialization failed.\n");
         return 1;
     }
-    std::fprintf(stdout, "[VFS] S:\\       -> %s\n",
-                 scarlett::xstorage::VirtualVolumeRouter::TranslateGuestPathUtf8("S:\\").c_str());
 
     RuntimeSubsystems rt;
 
@@ -196,8 +228,9 @@ int main(int argc, char** argv) {
     // 9. Load PE32+ executable or XVC (`msft-xvd`) package into the 64 GB arena
     constexpr uint64_t kDefaultImageBase = 0x020001800000ULL;
     scarlett::loader::LoadedImage image{};
-    if (!loader.LoadFromFile(pkg_path.string(), kDefaultImageBase, image)) {
-        std::fprintf(stderr, "[BOOT] Fatal: Failed to load PE32+/XVC image: %s\n", pkg_path.string().c_str());
+    if (!loader.LoadFromFile(resolved_pkg.executable_path.string(), kDefaultImageBase, image)) {
+        std::fprintf(stderr, "[BOOT] Fatal: Failed to load PE32+/XVC image: %s\n",
+                     resolved_pkg.executable_path.string().c_str());
         return 1;
     }
 

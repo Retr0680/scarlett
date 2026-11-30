@@ -240,6 +240,9 @@ inline constexpr DWORD   WAIT_TIMEOUT                  = 0x00000102U;
 inline constexpr DWORD   WAIT_FAILED                   = 0xFFFFFFFFU;
 inline constexpr DWORD   CREATE_SUSPENDED              = 0x00000004U;
 inline constexpr DWORD   STILL_ACTIVE                  = 259U;
+inline constexpr DWORD   FILE_BEGIN                    = 0U;
+inline constexpr DWORD   FILE_CURRENT                  = 1U;
+inline constexpr DWORD   FILE_END                      = 2U;
 
 constexpr bool SUCCEEDED(HRESULT hr) noexcept { return hr >= 0; }
 constexpr bool FAILED(HRESULT hr) noexcept    { return hr < 0; }
@@ -316,6 +319,20 @@ struct WIN32_FILE_ATTRIBUTE_DATA {
     DWORD    nFileSizeHigh;
     DWORD    nFileSizeLow;
 };
+
+struct WIN32_FIND_DATAW {
+    DWORD    dwFileAttributes;
+    FILETIME ftCreationTime;
+    FILETIME ftLastAccessTime;
+    FILETIME ftLastWriteTime;
+    DWORD    nFileSizeHigh;
+    DWORD    nFileSizeLow;
+    DWORD    dwReserved0;
+    DWORD    dwReserved1;
+    WCHAR    cFileName[MAX_PATH];
+    WCHAR    cAlternateFileName[14];
+};
+using LPWIN32_FIND_DATAW = WIN32_FIND_DATAW*;
 
 struct SYSTEM_INFO {
     uint16_t  wProcessorArchitecture;

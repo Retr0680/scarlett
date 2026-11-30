@@ -284,7 +284,52 @@ int main(int argc, char** argv) {
     assert(std::filesystem::exists(tmp_dir / "_title_scratch"));
     assert(std::filesystem::exists(tmp_dir / "_system_shared"));
 
-    // 2. Also run compiled Clang/LLD guest_pe_smoke.exe through scarlett_boot if present
+    // 2. Test launching a game directory with MicrosoftGame.config + Content/ directory
+    {
+        const std::filesystem::path pkg_dir = tmp_dir / "DirPackageGame";
+        const std::filesystem::path content_dir = pkg_dir / "Content";
+        std::filesystem::create_directories(content_dir);
+        const std::filesystem::path content_exe = content_dir / "GameTitle.exe";
+        {
+            const auto pe_bytes = BuildBootCliSmokePe32Plus();
+            std::ofstream out(content_exe, std::ios::binary | std::ios::trunc);
+            assert(out.good());
+            out.write(reinterpret_cast<const char*>(pe_bytes.data()),
+                      static_cast<std::streamsize>(pe_bytes.size()));
+            assert(out.good());
+        }
+        {
+            std::ofstream cfg(pkg_dir / "MicrosoftGame.config", std::ios::binary | std::ios::trunc);
+            cfg << "<Game><ExecutableList><Executable Name=\"Content\\GameTitle.exe\"/></ExecutableList></Game>\n";
+            assert(cfg.good());
+        }
+        const int dir_rc = RunHeadlessScarlettBoot(boot_bin, pkg_dir);
+        assert(dir_rc == 0);
+        assert(std::filesystem::exists(pkg_dir / "_title_scratch"));
+        assert(std::filesystem::exists(pkg_dir / "_system_shared"));
+    }
+
+    // 3. Test launching an msft-xvd (.xvc) wrapped package
+    {
+        const std::filesystem::path xvc_dir = tmp_dir / "XvcPackage";
+        std::filesystem::create_directories(xvc_dir);
+        const std::filesystem::path xvc_path = xvc_dir / "boot_smoke.xvc";
+        const auto pe_bytes = BuildBootCliSmokePe32Plus();
+        std::vector<uint8_t> xvc_blob(0x1000U + pe_bytes.size(), 0U);
+        std::memcpy(xvc_blob.data() + 0x200U, "msft-xvd", 8U);
+        std::memcpy(xvc_blob.data() + 0x1000U, pe_bytes.data(), pe_bytes.size());
+        {
+            std::ofstream out(xvc_path, std::ios::binary | std::ios::trunc);
+            assert(out.good());
+            out.write(reinterpret_cast<const char*>(xvc_blob.data()),
+                      static_cast<std::streamsize>(xvc_blob.size()));
+            assert(out.good());
+        }
+        const int xvc_rc = RunHeadlessScarlettBoot(boot_bin, xvc_path);
+        assert(xvc_rc == 0);
+    }
+
+    // 4. Also run compiled Clang/LLD guest_pe_smoke.exe through scarlett_boot if present
     const std::filesystem::path compiled_pe = self_dir / "guest_pe_smoke.exe";
     if (std::filesystem::exists(compiled_pe)) {
         const std::filesystem::path copied_pe = tmp_dir / "guest_pe_smoke.exe";

@@ -54,7 +54,74 @@ struct GameInputRumbleParams {
 };
 static_assert(sizeof(GameInputRumbleParams) == 16, "GameInputRumbleParams ABI size must be 16 bytes");
 
+// COM-compatible GDK GameInput interfaces (ms_abi vtables)
+struct IGameInputDeviceVtbl {
+    HRESULT  (SCARLETT_MS_ABI *QueryInterface)(void* This, REFIID riid, void** ppvObj);
+    ULONG    (SCARLETT_MS_ABI *AddRef)(void* This);
+    ULONG    (SCARLETT_MS_ABI *Release)(void* This);
+    const void* (SCARLETT_MS_ABI *GetDeviceInfo)(void* This);
+    uint32_t (SCARLETT_MS_ABI *GetDeviceStatus)(void* This);
+    void     (SCARLETT_MS_ABI *GetBatteryState)(void* This, void* state);
+    HRESULT  (SCARLETT_MS_ABI *CreateForceFeedbackEffect)(void* This, uint32_t motorIndex, const void* params, void** effect);
+    bool     (SCARLETT_MS_ABI *IsForceFeedbackMotorPoweredOn)(void* This, uint32_t motorIndex);
+    void     (SCARLETT_MS_ABI *SetForceFeedbackMotorGain)(void* This, uint32_t motorIndex, float masterGain);
+    HRESULT  (SCARLETT_MS_ABI *SetHapticMotorState)(void* This, uint32_t motorIndex, const void* params);
+    void     (SCARLETT_MS_ABI *SetRumbleState)(void* This, const GameInputRumbleParams* params);
+};
+
+struct IGameInputDevice {
+    const IGameInputDeviceVtbl* vtbl;
+};
+
+struct IGameInputReadingVtbl {
+    HRESULT  (SCARLETT_MS_ABI *QueryInterface)(void* This, REFIID riid, void** ppvObj);
+    ULONG    (SCARLETT_MS_ABI *AddRef)(void* This);
+    ULONG    (SCARLETT_MS_ABI *Release)(void* This);
+    uint32_t (SCARLETT_MS_ABI *GetInputKind)(void* This);
+    uint64_t (SCARLETT_MS_ABI *GetSequenceNumber)(void* This, uint32_t inputKind);
+    uint64_t (SCARLETT_MS_ABI *GetTimestamp)(void* This);
+    void     (SCARLETT_MS_ABI *GetDevice)(void* This, IGameInputDevice** device);
+    bool     (SCARLETT_MS_ABI *GetRawReport)(void* This, void** report);
+    uint32_t (SCARLETT_MS_ABI *GetControllerAxisCount)(void* This);
+    uint32_t (SCARLETT_MS_ABI *GetControllerAxisState)(void* This, uint32_t count, float* state);
+    uint32_t (SCARLETT_MS_ABI *GetControllerButtonCount)(void* This);
+    uint32_t (SCARLETT_MS_ABI *GetControllerButtonState)(void* This, uint32_t count, bool* state);
+    uint32_t (SCARLETT_MS_ABI *GetControllerSwitchCount)(void* This);
+    uint32_t (SCARLETT_MS_ABI *GetControllerSwitchState)(void* This, uint32_t count, void* state);
+    uint32_t (SCARLETT_MS_ABI *GetKeyCount)(void* This);
+    uint32_t (SCARLETT_MS_ABI *GetKeyState)(void* This, uint32_t count, void* state);
+    bool     (SCARLETT_MS_ABI *GetMouseState)(void* This, void* state);
+    bool     (SCARLETT_MS_ABI *GetTouchCount)(void* This);
+    uint32_t (SCARLETT_MS_ABI *GetTouchState)(void* This, uint32_t count, void* state);
+    bool     (SCARLETT_MS_ABI *GetMotionState)(void* This, void* state);
+    bool     (SCARLETT_MS_ABI *GetArcadeStickState)(void* This, void* state);
+    bool     (SCARLETT_MS_ABI *GetFlightStickState)(void* This, void* state);
+    bool     (SCARLETT_MS_ABI *GetGamepadState)(void* This, GameInputGamepadState* state);
+};
+
+struct IGameInputReading {
+    const IGameInputReadingVtbl* vtbl;
+};
+
+struct IGameInputVtbl {
+    HRESULT  (SCARLETT_MS_ABI *QueryInterface)(void* This, REFIID riid, void** ppvObj);
+    ULONG    (SCARLETT_MS_ABI *AddRef)(void* This);
+    ULONG    (SCARLETT_MS_ABI *Release)(void* This);
+    uint64_t (SCARLETT_MS_ABI *GetCurrentTimestamp)(void* This);
+    HRESULT  (SCARLETT_MS_ABI *GetCurrentReading)(
+        void* This, uint32_t inputKind, IGameInputDevice* device, IGameInputReading** reading);
+};
+
+struct IGameInput {
+    const IGameInputVtbl* vtbl;
+};
+
 // Exported entry point for GameInput.dll!GameInputCreate
-HRESULT __stdcall HLE_GameInputCreate(void** ppGameInput);
+HRESULT SCARLETT_MS_ABI HLE_GameInputCreate(void** ppGameInput);
+
+// Host/test telemetry & deterministic headless state injection
+void HLE_GameInputSetSyntheticState(const GameInputGamepadState* state) noexcept;
+GameInputRumbleParams HLE_GameInputGetLastRumbleState(uint64_t* out_rumble_calls = nullptr) noexcept;
+bool HLE_GameInputHasPhysicalGamepad() noexcept;
 
 }

@@ -1,12 +1,23 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace scarlett::loader {
+
+struct ResolvedPackageTarget {
+    std::filesystem::path executable_path;
+    std::filesystem::path package_root;       // Bound to G:
+    std::filesystem::path content_root;       // Bound to D:
+    std::filesystem::path title_storage_root; // Bound to T:
+    std::filesystem::path scratch_root;       // Bound to S:
+    bool                  is_directory_package = false;
+    bool                  is_xvc_package       = false;
+};
 
 struct MappedSectionInfo {
     std::string name;
@@ -40,6 +51,10 @@ public:
         const std::string& host_path,
         uint64_t target_guest_base,
         LoadedImage& out_image) const;
+
+    [[nodiscard]] static bool ResolvePackageTarget(
+        const std::filesystem::path& input_path,
+        ResolvedPackageTarget& out_target);
 
 private:
     std::unordered_map<std::string, uint64_t> thunk_table_;
