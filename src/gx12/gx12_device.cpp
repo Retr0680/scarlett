@@ -226,17 +226,39 @@ bool Gx12Context::DispatchCompute(
     uint32_t thread_group_count_z,
     std::vector<uint32_t>& vgpr_inout,
     bool* out_cache_hit) {
-    if (!display_engine_ || bound_compute_microcode_.empty()) {
+    if (thread_group_count_x == 0U || thread_group_count_y == 0U || thread_group_count_z == 0U) {
         return false;
     }
-    return display_engine_->ExecuteGuestComputeDispatch(
-        bound_compute_microcode_,
-        thread_group_count_x,
-        thread_group_count_y,
-        thread_group_count_z,
-        compute_sgpr_bank_,
-        vgpr_inout,
-        out_cache_hit);
+    if (!EnsureComputeSpirvBound()) {
+        return false;
+    }
+    validated_compute_dispatches_.fetch_add(1ULL, std::memory_order_relaxed);
+    if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
+        if (bound_compute_pso_.IsValid()) {
+            return display_engine_->ExecuteGuestComputeDispatchSpirv(
+                bound_compute_pso_.cs.spirv_words,
+                bound_compute_pso_.cs.entry_point.c_str(),
+                thread_group_count_x,
+                thread_group_count_y,
+                thread_group_count_z,
+                compute_sgpr_bank_,
+                vgpr_inout,
+                out_cache_hit);
+        }
+        if (!bound_compute_microcode_.empty()) {
+            return display_engine_->ExecuteGuestComputeDispatch(
+                bound_compute_microcode_,
+                thread_group_count_x,
+                thread_group_count_y,
+                thread_group_count_z,
+                compute_sgpr_bank_,
+                vgpr_inout,
+                out_cache_hit);
+        }
+        return false;
+    }
+    if (out_cache_hit) *out_cache_hit = false;
+    return true;
 }
 
 
@@ -257,7 +279,8 @@ uint32_t Gx12Context::RegisterRdna2Texture(
     const void* src_pixels = override_pixel_data ? override_pixel_data : reinterpret_cast<const void*>(guest_va);
     const size_t byte_size = (override_byte_size > 0) ? override_byte_size : expected_bytes;
 
-    if (display_engine_ && src_pixels && byte_size >= expected_bytes) {
+    if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE &&
+        src_pixels && byte_size >= expected_bytes) {
         if (!display_engine_->RegisterBindlessTexture2D(
                 slot, width, height, VK_FORMAT_R8G8B8A8_UNORM, src_pixels, expected_bytes)) {
             return 0;
@@ -292,18 +315,27 @@ bool Gx12Context::DrawInstanced(
     uint32_t start_vertex_location,
     uint32_t start_instance_location,
     bool* out_cache_hit) {
-    if (!display_engine_ || bound_vs_microcode_.empty() || bound_ps_microcode_.empty()) {
+    if (vertex_count_per_instance == 0U || instance_count == 0U) {
         return false;
     }
-    return display_engine_->ExecuteGuestGraphicsDraw(
-        bound_vs_microcode_,
-        bound_ps_microcode_,
-        vertex_count_per_instance,
-        instance_count,
-        start_vertex_location,
-        start_instance_location,
-        graphics_sgpr_bank_,
-        out_cache_hit);
+    if (!EnsureGraphicsSpirvBound()) {
+        return false;
+    }
+    validated_graphics_draws_.fetch_add(1ULL, std::memory_order_relaxed);
+    if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE &&
+        !bound_vs_microcode_.empty() && !bound_ps_microcode_.empty()) {
+        return display_engine_->ExecuteGuestGraphicsDraw(
+            bound_vs_microcode_,
+            bound_ps_microcode_,
+            vertex_count_per_instance,
+            instance_count,
+            start_vertex_location,
+            start_instance_location,
+            graphics_sgpr_bank_,
+            out_cache_hit);
+    }
+    if (out_cache_hit) *out_cache_hit = false;
+    return true;
 }
 
 
@@ -313,7 +345,8 @@ uint32_t Gx12Context::RegisterRdna2Buffer(
     size_t byte_size) {
     const uint32_t slot = next_bindless_idx_.fetch_add(1, std::memory_order_relaxed);
     const void* src_bytes = data ? data : reinterpret_cast<const void*>(guest_gpu_va);
-    if (display_engine_ && src_bytes && byte_size > 0) {
+    if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE &&
+        src_bytes && byte_size > 0) {
         if (!display_engine_->RegisterBindlessBuffer(slot, src_bytes, byte_size)) {
             return 0;
         }
@@ -324,11 +357,37 @@ uint32_t Gx12Context::RegisterRdna2Buffer(
 }
 
 
+void Gx12Context::IASetVertexBuffers(
+    uint32_t start_slot,
+    uint32_t num_views,
+    const D3D12_VERTEX_BUFFER_VIEW* views) noexcept {
+    if (!views || num_views == 0U) return;
+    for (uint32_t i = 0; i < num_views; ++i) {
+        const uint32_t slot = start_slot + i;
+        if (slot >= bound_vertex_buffers_.size()) break;
+        const auto& v = views[i];
+        uint32_t bindless_slot = 0;
+        if (v.BufferLocation != 0ULL && v.SizeInBytes > 0U) {
+            bindless_slot = RegisterRdna2Buffer(v.BufferLocation, nullptr, v.SizeInBytes);
+        }
+        bound_vertex_buffers_[slot] = BoundVertexBufferView{
+            .buffer_location = v.BufferLocation,
+            .size_in_bytes   = v.SizeInBytes,
+            .stride_in_bytes = v.StrideInBytes,
+            .bindless_slot   = bindless_slot
+        };
+        std::fprintf(stdout, "[GX12_VB] Bound VertexBuffer[%u] (VA=0x%012llX, Size=%u, Stride=%u, Slot=#%u).\n",
+                     slot, static_cast<unsigned long long>(v.BufferLocation),
+                     v.SizeInBytes, v.StrideInBytes, bindless_slot);
+    }
+}
+
 void Gx12Context::IASetIndexBuffer(
     uint64_t guest_gpu_va,
     const void* data,
     size_t byte_size,
     bool is_32bit_index) noexcept {
+    bound_index_va_       = guest_gpu_va;
     bound_index_data_     = data ? data : reinterpret_cast<const void*>(guest_gpu_va);
     bound_index_bytes_    = byte_size;
     bound_index_is_32bit_ = is_32bit_index;
@@ -343,23 +402,245 @@ bool Gx12Context::DrawIndexedInstanced(
     int32_t base_vertex_location,
     uint32_t start_instance_location,
     bool* out_cache_hit) {
-    if (!display_engine_ || bound_vs_microcode_.empty() || bound_ps_microcode_.empty() ||
-        !bound_index_data_ || bound_index_bytes_ == 0) {
+    if (!bound_index_data_ || bound_index_bytes_ == 0 ||
+        index_count_per_instance == 0 || instance_count == 0) {
         return false;
     }
-    return display_engine_->ExecuteGuestGraphicsDrawIndexed(
-        bound_vs_microcode_,
-        bound_ps_microcode_,
-        bound_index_data_,
-        bound_index_bytes_,
-        bound_index_is_32bit_,
-        index_count_per_instance,
-        instance_count,
-        start_index_location,
-        base_vertex_location,
-        start_instance_location,
-        graphics_sgpr_bank_,
-        out_cache_hit);
+    if (!EnsureGraphicsSpirvBound()) {
+        return false;
+    }
+    validated_graphics_draws_.fetch_add(1ULL, std::memory_order_relaxed);
+    if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
+        if (bound_graphics_pso_.IsValid()) {
+            return display_engine_->ExecuteGuestGraphicsDrawIndexedSpirv(
+                bound_graphics_pso_.vs.spirv_words,
+                bound_graphics_pso_.vs.entry_point.c_str(),
+                bound_graphics_pso_.ps.spirv_words,
+                bound_graphics_pso_.ps.entry_point.c_str(),
+                bound_index_data_,
+                bound_index_bytes_,
+                bound_index_is_32bit_,
+                index_count_per_instance,
+                instance_count,
+                start_index_location,
+                base_vertex_location,
+                start_instance_location,
+                graphics_sgpr_bank_,
+                out_cache_hit);
+        }
+        if (!bound_vs_microcode_.empty() && !bound_ps_microcode_.empty()) {
+            return display_engine_->ExecuteGuestGraphicsDrawIndexed(
+                bound_vs_microcode_,
+                bound_ps_microcode_,
+                bound_index_data_,
+                bound_index_bytes_,
+                bound_index_is_32bit_,
+                index_count_per_instance,
+                instance_count,
+                start_index_location,
+                base_vertex_location,
+                start_instance_location,
+                graphics_sgpr_bank_,
+                out_cache_hit);
+        }
+        return false;
+    }
+    if (out_cache_hit) *out_cache_hit = false;
+    return true;
+}
+
+void Gx12Context::RegisterCommittedResource(const CommittedResourceRecord& record) {
+    if (record.guest_va == 0ULL) return;
+    std::scoped_lock lock(resource_state_mutex_);
+    committed_resources_[record.guest_va] = record;
+}
+
+bool Gx12Context::TransitionResourceState(
+    uint64_t guest_va,
+    D3D12_RESOURCE_STATES before_state,
+    D3D12_RESOURCE_STATES after_state) {
+    (void)before_state;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    resource_barrier_count_.fetch_add(1ULL, std::memory_order_relaxed);
+    if (guest_va == 0ULL) return true;
+    std::scoped_lock lock(resource_state_mutex_);
+    if (auto it = committed_resources_.find(guest_va); it != committed_resources_.end()) {
+        it->second.current_state = after_state;
+        return true;
+    }
+    return false;
+}
+
+bool Gx12Context::TryGetCommittedResource(uint64_t guest_va, CommittedResourceRecord& out) const {
+    std::scoped_lock lock(resource_state_mutex_);
+    auto it = committed_resources_.find(guest_va);
+    if (it == committed_resources_.end()) return false;
+    out = it->second;
+    return true;
+}
+
+void Gx12Context::RegisterRootSignature(uint64_t handle_id, uint64_t blob_hash, size_t blob_bytes) {
+    if (handle_id == 0ULL) return;
+    std::scoped_lock lock(resource_state_mutex_);
+    root_signatures_[handle_id] = RootSignatureRecord{
+        .handle_id  = handle_id,
+        .blob_hash  = blob_hash,
+        .blob_bytes = blob_bytes
+    };
+}
+
+void Gx12Context::SetGraphicsRootSignature(uint64_t handle_id) noexcept {
+    bound_graphics_root_sig_ = handle_id;
+}
+
+void Gx12Context::SetComputeRootSignature(uint64_t handle_id) noexcept {
+    bound_compute_root_sig_ = handle_id;
+}
+
+void Gx12Context::RegisterDescriptorHeap(const DescriptorHeapRecord& heap) {
+    if (heap.handle_id == 0ULL) return;
+    std::scoped_lock lock(resource_state_mutex_);
+    descriptor_heaps_[heap.handle_id] = heap;
+}
+
+uint32_t Gx12Context::CreateConstantBufferView(
+    uint64_t dest_cpu_ptr,
+    uint64_t buffer_gpu_va,
+    uint32_t size_bytes) {
+    const uint32_t slot = (buffer_gpu_va != 0ULL && size_bytes > 0U)
+                        ? RegisterRdna2Buffer(buffer_gpu_va, nullptr, size_bytes)
+                        : next_bindless_idx_.fetch_add(1, std::memory_order_relaxed);
+    if (dest_cpu_ptr != 0ULL) {
+        std::scoped_lock lock(resource_state_mutex_);
+        descriptor_views_[dest_cpu_ptr] = BoundDescriptorView{
+            .kind          = BoundDescriptorKind::CBV,
+            .cpu_ptr       = dest_cpu_ptr,
+            .resource_va   = buffer_gpu_va,
+            .size_bytes    = size_bytes,
+            .bindless_slot = slot,
+            .format        = DXGI_FORMAT_UNKNOWN
+        };
+    }
+    return slot;
+}
+
+uint32_t Gx12Context::CreateShaderResourceView(
+    uint64_t dest_cpu_ptr,
+    uint64_t resource_va,
+    size_t size_bytes,
+    bool is_texture2d,
+    uint32_t width,
+    uint32_t height,
+    DXGI_FORMAT format) {
+    uint32_t slot = 0;
+    if (is_texture2d) {
+        Rdna2TextureDescriptor t_desc{};
+        t_desc.base_address_256b = static_cast<uint32_t>(resource_va >> 8);
+        const uint32_t w = (width > 0U) ? width : 1U;
+        const uint32_t h = (height > 0U) ? height : 1U;
+        t_desc.word2 = ((w - 1U) & 0x3FFFU) | (((h - 1U) & 0x3FFFU) << 14);
+        slot = RegisterRdna2Texture(t_desc, reinterpret_cast<const void*>(resource_va), size_bytes);
+    } else {
+        slot = RegisterRdna2Buffer(resource_va, reinterpret_cast<const void*>(resource_va), size_bytes);
+    }
+    if (dest_cpu_ptr != 0ULL) {
+        std::scoped_lock lock(resource_state_mutex_);
+        descriptor_views_[dest_cpu_ptr] = BoundDescriptorView{
+            .kind          = BoundDescriptorKind::SRV,
+            .cpu_ptr       = dest_cpu_ptr,
+            .resource_va   = resource_va,
+            .size_bytes    = size_bytes,
+            .bindless_slot = slot,
+            .format        = format
+        };
+    }
+    return slot;
+}
+
+uint32_t Gx12Context::CreateUnorderedAccessView(
+    uint64_t dest_cpu_ptr,
+    uint64_t resource_va,
+    size_t size_bytes,
+    DXGI_FORMAT format) {
+    const uint32_t slot = RegisterRdna2Buffer(resource_va, reinterpret_cast<const void*>(resource_va), size_bytes);
+    if (dest_cpu_ptr != 0ULL) {
+        std::scoped_lock lock(resource_state_mutex_);
+        descriptor_views_[dest_cpu_ptr] = BoundDescriptorView{
+            .kind          = BoundDescriptorKind::UAV,
+            .cpu_ptr       = dest_cpu_ptr,
+            .resource_va   = resource_va,
+            .size_bytes    = size_bytes,
+            .bindless_slot = slot,
+            .format        = format
+        };
+    }
+    return slot;
+}
+
+void Gx12Context::SetDescriptorHeaps(uint64_t srv_heap_id, uint64_t sampler_heap_id) noexcept {
+    bound_srv_heap_id_     = srv_heap_id;
+    bound_sampler_heap_id_ = sampler_heap_id;
+}
+
+void Gx12Context::SetGraphicsRootDescriptorTable(
+    uint32_t root_parameter_index,
+    uint64_t base_gpu_desc_ptr,
+    uint32_t resolved_slot) noexcept {
+    uint32_t slot = resolved_slot;
+    if (slot == 0U && base_gpu_desc_ptr != 0ULL) {
+        BoundDescriptorView view{};
+        if (TryGetDescriptorView(base_gpu_desc_ptr, view)) {
+            slot = view.bindless_slot;
+        }
+    }
+    if (root_parameter_index < bound_gfx_descriptor_tables_.size()) {
+        bound_gfx_descriptor_tables_[root_parameter_index] = slot;
+    }
+    if (slot != 0U) {
+        SetGraphicsRoot32BitConstants(root_parameter_index, 1U, &slot, root_parameter_index);
+    }
+}
+
+void Gx12Context::SetComputeRootDescriptorTable(
+    uint32_t root_parameter_index,
+    uint64_t base_gpu_desc_ptr,
+    uint32_t resolved_slot) noexcept {
+    uint32_t slot = resolved_slot;
+    if (slot == 0U && base_gpu_desc_ptr != 0ULL) {
+        BoundDescriptorView view{};
+        if (TryGetDescriptorView(base_gpu_desc_ptr, view)) {
+            slot = view.bindless_slot;
+        }
+    }
+    if (root_parameter_index < bound_cmp_descriptor_tables_.size()) {
+        bound_cmp_descriptor_tables_[root_parameter_index] = slot;
+    }
+    if (slot != 0U) {
+        SetComputeRoot32BitConstants(root_parameter_index, 1U, &slot, root_parameter_index);
+    }
+}
+
+bool Gx12Context::TryGetDescriptorView(uint64_t cpu_or_gpu_ptr, BoundDescriptorView& out) const {
+    std::scoped_lock lock(resource_state_mutex_);
+    auto it = descriptor_views_.find(cpu_or_gpu_ptr);
+    if (it == descriptor_views_.end()) return false;
+    out = it->second;
+    return true;
+}
+
+uint32_t Gx12Context::GetBoundGraphicsDescriptorSlot(uint32_t root_parameter_index) const noexcept {
+    if (root_parameter_index >= bound_gfx_descriptor_tables_.size()) return 0U;
+    return bound_gfx_descriptor_tables_[root_parameter_index];
+}
+
+uint32_t Gx12Context::GetBoundComputeDescriptorSlot(uint32_t root_parameter_index) const noexcept {
+    if (root_parameter_index >= bound_cmp_descriptor_tables_.size()) return 0U;
+    return bound_cmp_descriptor_tables_[root_parameter_index];
+}
+
+BoundVertexBufferView Gx12Context::GetBoundVertexBuffer(uint32_t slot) const noexcept {
+    if (slot >= bound_vertex_buffers_.size()) return BoundVertexBufferView{};
+    return bound_vertex_buffers_[slot];
 }
 
 

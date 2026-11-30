@@ -1,8 +1,114 @@
 #include "scarlett/kernelx/sync_primitives.hpp"
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <vector>
 
 namespace scarlett::kernelx {
+
+namespace {
+
+enum class WaitableKind : uint8_t {
+    Event  = 1,
+    Thread = 2
+};
+
+struct WaitableObject {
+    WaitableKind           kind         = WaitableKind::Event;
+    bool                   manual_reset = false;
+    bool                   signaled     = false;
+    bool                   finished     = false;
+    bool                   suspended    = false;
+    DWORD                  exit_code    = STILL_ACTIVE;
+    DWORD                  tid          = 0;
+    uint32_t               suspend_cnt  = 0;
+    std::function<DWORD()> thread_fn;
+    std::thread            worker;
+};
+
+struct WaitableRegistry {
+    std::mutex                                          mtx;
+    std::condition_variable                             cv;
+    uint64_t                                            next_handle = 0x00010000ULL;
+    DWORD                                               next_tid    = 0x2000U;
+    std::unordered_map<HANDLE, std::shared_ptr<WaitableObject>> handles;
+
+    std::mutex                                                      cs_mtx;
+    std::unordered_map<CRITICAL_SECTION*, std::shared_ptr<std::recursive_mutex>> cs_map;
+
+    ~WaitableRegistry() {
+        std::vector<std::shared_ptr<WaitableObject>> threads;
+        {
+            std::scoped_lock lock(mtx);
+            for (auto& [h, obj] : handles) {
+                if (obj->kind == WaitableKind::Thread) {
+                    threads.push_back(obj);
+                }
+            }
+            handles.clear();
+        }
+        for (auto& obj : threads) {
+            if (obj->worker.joinable()) {
+                obj->worker.join();
+            }
+        }
+    }
+};
+
+WaitableRegistry& GetWaitableRegistry() {
+    static WaitableRegistry reg;
+    return reg;
+}
+
+bool IsSignaledLocked(const WaitableObject& obj) noexcept {
+    if (obj.kind == WaitableKind::Event) {
+        return obj.signaled;
+    }
+    return obj.finished;
+}
+
+void ConsumeSignalLocked(WaitableObject& obj) noexcept {
+    if (obj.kind == WaitableKind::Event && !obj.manual_reset) {
+        obj.signaled = false;
+    }
+}
+
+std::shared_ptr<std::recursive_mutex> GetOrCreateCriticalSectionMutex(
+    LPCRITICAL_SECTION cs,
+    bool create_if_missing) {
+    if (!cs) return nullptr;
+    auto& reg = GetWaitableRegistry();
+    std::scoped_lock lock(reg.cs_mtx);
+    auto it = reg.cs_map.find(cs);
+    if (it != reg.cs_map.end()) {
+        return it->second;
+    }
+    if (!create_if_missing) return nullptr;
+    auto m = std::make_shared<std::recursive_mutex>();
+    reg.cs_map.emplace(cs, m);
+    return m;
+}
+
+void SpawnThreadWorker(const std::shared_ptr<WaitableObject>& obj) {
+    obj->worker = std::thread([obj]() {
+        DWORD rc = 0;
+        if (obj->thread_fn) {
+            rc = obj->thread_fn();
+        }
+        auto& reg = GetWaitableRegistry();
+        {
+            std::scoped_lock lock(reg.mtx);
+            obj->exit_code = rc;
+            obj->finished  = true;
+        }
+        reg.cv.notify_all();
+    });
+}
+
+} // namespace
 
 void __stdcall HLE_XAcquireSpinLock(XboxSpinLock* lock) noexcept {
     if (!lock) return;
@@ -22,7 +128,6 @@ void __stdcall HLE_XAcquireSpinLock(XboxSpinLock* lock) noexcept {
             CpuYield();
             spin_count++;
             if (spin_count > 4000) {
-                // Prevent hard lockups on highly oversubscribed host processors
                 Sleep(0);
                 spin_count = 0;
             }
@@ -39,6 +144,292 @@ void __stdcall HLE_XReleaseSpinLock(XboxSpinLock* lock) noexcept {
     if (!lock) return;
     lock->owner_thread = 0;
     lock->lock_value.store(0, std::memory_order_release);
+}
+
+HANDLE SCARLETT_MS_ABI HLE_CreateEventW(
+    LPSECURITY_ATTRIBUTES /*lpEventAttributes*/,
+    BOOL bManualReset,
+    BOOL bInitialState,
+    LPCWSTR /*lpName*/) noexcept {
+    auto obj = std::make_shared<WaitableObject>();
+    obj->kind         = WaitableKind::Event;
+    obj->manual_reset = (bManualReset != FALSE);
+    obj->signaled     = (bInitialState != FALSE);
+
+    auto& reg = GetWaitableRegistry();
+    std::scoped_lock lock(reg.mtx);
+    HANDLE h = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(reg.next_handle));
+    reg.next_handle += 8ULL;
+    reg.handles.emplace(h, std::move(obj));
+    return h;
+}
+
+BOOL SCARLETT_MS_ABI HLE_SetEvent(HANDLE hEvent) noexcept {
+    if (!hEvent || hEvent == INVALID_HANDLE_VALUE) return FALSE;
+    auto& reg = GetWaitableRegistry();
+    {
+        std::scoped_lock lock(reg.mtx);
+        auto it = reg.handles.find(hEvent);
+        if (it == reg.handles.end() || it->second->kind != WaitableKind::Event) {
+            return FALSE;
+        }
+        it->second->signaled = true;
+    }
+    reg.cv.notify_all();
+    return TRUE;
+}
+
+BOOL SCARLETT_MS_ABI HLE_ResetEvent(HANDLE hEvent) noexcept {
+    if (!hEvent || hEvent == INVALID_HANDLE_VALUE) return FALSE;
+    auto& reg = GetWaitableRegistry();
+    std::scoped_lock lock(reg.mtx);
+    auto it = reg.handles.find(hEvent);
+    if (it == reg.handles.end() || it->second->kind != WaitableKind::Event) {
+        return FALSE;
+    }
+    it->second->signaled = false;
+    return TRUE;
+}
+
+DWORD SCARLETT_MS_ABI HLE_WaitForSingleObject(
+    HANDLE hHandle,
+    DWORD dwMilliseconds) noexcept {
+    return HLE_WaitForSingleObjectEx(hHandle, dwMilliseconds, FALSE);
+}
+
+DWORD SCARLETT_MS_ABI HLE_WaitForSingleObjectEx(
+    HANDLE hHandle,
+    DWORD dwMilliseconds,
+    BOOL /*bAlertable*/) noexcept {
+    if (!hHandle || hHandle == INVALID_HANDLE_VALUE) return WAIT_FAILED;
+
+    auto& reg = GetWaitableRegistry();
+    std::unique_lock lock(reg.mtx);
+    auto it = reg.handles.find(hHandle);
+    if (it == reg.handles.end()) {
+        return WAIT_FAILED;
+    }
+    std::shared_ptr<WaitableObject> obj = it->second;
+
+    auto pred = [&] { return IsSignaledLocked(*obj); };
+    if (dwMilliseconds == INFINITE) {
+        reg.cv.wait(lock, pred);
+    } else if (!pred()) {
+        if (dwMilliseconds == 0U ||
+            !reg.cv.wait_for(lock, std::chrono::milliseconds(dwMilliseconds), pred)) {
+            return WAIT_TIMEOUT;
+        }
+    }
+
+    ConsumeSignalLocked(*obj);
+    return WAIT_OBJECT_0;
+}
+
+DWORD SCARLETT_MS_ABI HLE_WaitForMultipleObjects(
+    DWORD nCount,
+    const HANDLE* lpHandles,
+    BOOL bWaitAll,
+    DWORD dwMilliseconds) noexcept {
+    if (nCount == 0U || nCount > 64U || !lpHandles) return WAIT_FAILED;
+
+    auto& reg = GetWaitableRegistry();
+    std::unique_lock lock(reg.mtx);
+
+    std::vector<std::shared_ptr<WaitableObject>> objs;
+    objs.reserve(nCount);
+    for (DWORD i = 0; i < nCount; ++i) {
+        auto it = reg.handles.find(lpHandles[i]);
+        if (it == reg.handles.end()) return WAIT_FAILED;
+        objs.push_back(it->second);
+    }
+
+    if (bWaitAll != FALSE) {
+        auto all_pred = [&] {
+            for (const auto& o : objs) {
+                if (!IsSignaledLocked(*o)) return false;
+            }
+            return true;
+        };
+        if (dwMilliseconds == INFINITE) {
+            reg.cv.wait(lock, all_pred);
+        } else if (!all_pred()) {
+            if (dwMilliseconds == 0U ||
+                !reg.cv.wait_for(lock, std::chrono::milliseconds(dwMilliseconds), all_pred)) {
+                return WAIT_TIMEOUT;
+            }
+        }
+        for (auto& o : objs) {
+            ConsumeSignalLocked(*o);
+        }
+        return WAIT_OBJECT_0;
+    }
+
+    DWORD winner_idx = 0;
+    auto any_pred = [&] {
+        for (DWORD i = 0; i < nCount; ++i) {
+            if (IsSignaledLocked(*objs[i])) {
+                winner_idx = i;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (dwMilliseconds == INFINITE) {
+        reg.cv.wait(lock, any_pred);
+    } else if (!any_pred()) {
+        if (dwMilliseconds == 0U ||
+            !reg.cv.wait_for(lock, std::chrono::milliseconds(dwMilliseconds), any_pred)) {
+            return WAIT_TIMEOUT;
+        }
+    }
+
+    ConsumeSignalLocked(*objs[winner_idx]);
+    return WAIT_OBJECT_0 + winner_idx;
+}
+
+BOOL SCARLETT_MS_ABI HLE_CloseHandle(HANDLE hObject) noexcept {
+    if (!hObject || hObject == INVALID_HANDLE_VALUE) return FALSE;
+
+    std::shared_ptr<WaitableObject> removed;
+    {
+        auto& reg = GetWaitableRegistry();
+        std::scoped_lock lock(reg.mtx);
+        if (auto it = reg.handles.find(hObject); it != reg.handles.end()) {
+            removed = std::move(it->second);
+            reg.handles.erase(it);
+        }
+    }
+
+    if (removed) {
+        if (removed->kind == WaitableKind::Thread && removed->worker.joinable()) {
+            if (removed->finished) {
+                removed->worker.join();
+            } else {
+                removed->worker.detach();
+            }
+        }
+        return TRUE;
+    }
+
+    return ::CloseHandle(hObject);
+}
+
+void SCARLETT_MS_ABI HLE_InitializeCriticalSection(LPCRITICAL_SECTION lpCriticalSection) noexcept {
+    (void)HLE_InitializeCriticalSectionAndSpinCount(lpCriticalSection, 0U);
+}
+
+BOOL SCARLETT_MS_ABI HLE_InitializeCriticalSectionAndSpinCount(
+    LPCRITICAL_SECTION lpCriticalSection,
+    DWORD dwSpinCount) noexcept {
+    if (!lpCriticalSection) return FALSE;
+    lpCriticalSection->DebugInfo      = nullptr;
+    lpCriticalSection->LockCount      = -1;
+    lpCriticalSection->RecursionCount = 0;
+    lpCriticalSection->OwningThread   = nullptr;
+    lpCriticalSection->LockSemaphore  = nullptr;
+    lpCriticalSection->SpinCount      = dwSpinCount;
+    (void)GetOrCreateCriticalSectionMutex(lpCriticalSection, true);
+    return TRUE;
+}
+
+void SCARLETT_MS_ABI HLE_EnterCriticalSection(LPCRITICAL_SECTION lpCriticalSection) noexcept {
+    if (!lpCriticalSection) return;
+    auto mtx = GetOrCreateCriticalSectionMutex(lpCriticalSection, true);
+    if (!mtx) return;
+    mtx->lock();
+    ++lpCriticalSection->RecursionCount;
+    lpCriticalSection->OwningThread = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(GetCurrentThreadId()));
+}
+
+BOOL SCARLETT_MS_ABI HLE_TryEnterCriticalSection(LPCRITICAL_SECTION lpCriticalSection) noexcept {
+    if (!lpCriticalSection) return FALSE;
+    auto mtx = GetOrCreateCriticalSectionMutex(lpCriticalSection, true);
+    if (!mtx || !mtx->try_lock()) return FALSE;
+    ++lpCriticalSection->RecursionCount;
+    lpCriticalSection->OwningThread = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(GetCurrentThreadId()));
+    return TRUE;
+}
+
+void SCARLETT_MS_ABI HLE_LeaveCriticalSection(LPCRITICAL_SECTION lpCriticalSection) noexcept {
+    if (!lpCriticalSection) return;
+    auto mtx = GetOrCreateCriticalSectionMutex(lpCriticalSection, false);
+    if (!mtx) return;
+    if (lpCriticalSection->RecursionCount > 0) {
+        --lpCriticalSection->RecursionCount;
+    }
+    if (lpCriticalSection->RecursionCount == 0) {
+        lpCriticalSection->OwningThread = nullptr;
+    }
+    mtx->unlock();
+}
+
+void SCARLETT_MS_ABI HLE_DeleteCriticalSection(LPCRITICAL_SECTION lpCriticalSection) noexcept {
+    if (!lpCriticalSection) return;
+    auto& reg = GetWaitableRegistry();
+    std::scoped_lock lock(reg.cs_mtx);
+    reg.cs_map.erase(lpCriticalSection);
+}
+
+BOOL SCARLETT_MS_ABI HLE_GetExitCodeThread(HANDLE hThread, LPDWORD lpExitCode) noexcept {
+    if (!hThread || !lpExitCode) return FALSE;
+    auto& reg = GetWaitableRegistry();
+    std::scoped_lock lock(reg.mtx);
+    auto it = reg.handles.find(hThread);
+    if (it == reg.handles.end() || it->second->kind != WaitableKind::Thread) {
+        return FALSE;
+    }
+    *lpExitCode = it->second->finished ? it->second->exit_code : STILL_ACTIVE;
+    return TRUE;
+}
+
+DWORD SCARLETT_MS_ABI HLE_ResumeThread(HANDLE hThread) noexcept {
+    if (!hThread) return static_cast<DWORD>(-1);
+    std::shared_ptr<WaitableObject> obj;
+    {
+        auto& reg = GetWaitableRegistry();
+        std::scoped_lock lock(reg.mtx);
+        auto it = reg.handles.find(hThread);
+        if (it == reg.handles.end() || it->second->kind != WaitableKind::Thread) {
+            return static_cast<DWORD>(-1);
+        }
+        obj = it->second;
+        const DWORD prev = obj->suspend_cnt;
+        if (obj->suspend_cnt > 0U) {
+            --obj->suspend_cnt;
+        }
+        if (obj->suspend_cnt == 0U && obj->suspended) {
+            obj->suspended = false;
+            SpawnThreadWorker(obj);
+        }
+        return prev;
+    }
+}
+
+HANDLE CreateTrackedThreadHandle(
+    bool suspended,
+    std::function<DWORD()> thread_entry,
+    DWORD* out_tid) {
+    auto obj = std::make_shared<WaitableObject>();
+    obj->kind        = WaitableKind::Thread;
+    obj->suspended   = suspended;
+    obj->suspend_cnt = suspended ? 1U : 0U;
+    obj->thread_fn   = std::move(thread_entry);
+
+    HANDLE handle = nullptr;
+    {
+        auto& reg = GetWaitableRegistry();
+        std::scoped_lock lock(reg.mtx);
+        obj->tid = reg.next_tid++;
+        handle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(reg.next_handle));
+        reg.next_handle += 8ULL;
+        reg.handles.emplace(handle, obj);
+        if (!suspended) {
+            SpawnThreadWorker(obj);
+        }
+    }
+    if (out_tid) *out_tid = obj->tid;
+    return handle;
 }
 
 }

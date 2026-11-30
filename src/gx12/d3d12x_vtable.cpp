@@ -1,9 +1,64 @@
 #include "scarlett/gx12/d3d12x_vtable.hpp"
 #include "scarlett/gx12/rdna2_descriptor.hpp"
+#include "scarlett/kernelx/kernelx_mvp.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
 namespace scarlett::gx12 {
+
+namespace {
+
+class D3D12XResourceShim final : public detail::LinuxComStubBase<ID3D12Resource> {
+public:
+    D3D12XResourceShim(uint64_t gpu_va, size_t size_bytes) noexcept
+        : gpu_va_(gpu_va), size_bytes_(size_bytes) {}
+
+    HRESULT SCARLETT_MS_ABI Map(UINT, const void*, void** ppData) override {
+        if (!ppData) return E_POINTER;
+        *ppData = reinterpret_cast<void*>(gpu_va_);
+        return S_OK;
+    }
+    void SCARLETT_MS_ABI Unmap(UINT, const void*) override {}
+    D3D12_GPU_VIRTUAL_ADDRESS SCARLETT_MS_ABI GetGPUVirtualAddress() override { return gpu_va_; }
+
+    [[nodiscard]] size_t SizeBytes() const noexcept { return size_bytes_; }
+
+private:
+    uint64_t gpu_va_     = 0;
+    size_t   size_bytes_ = 0;
+};
+
+class D3D12XRootSignatureShim final : public detail::LinuxComStubBase<ID3D12RootSignature> {};
+
+class D3D12XDescriptorHeapShim final : public detail::LinuxComStubBase<ID3D12DescriptorHeap> {
+public:
+    explicit D3D12XDescriptorHeapShim(const D3D12_DESCRIPTOR_HEAP_DESC& desc) noexcept
+        : desc_(desc), storage_(std::max<size_t>(1U, desc.NumDescriptors) * 64U, 0U) {}
+
+    D3D12_CPU_DESCRIPTOR_HANDLE SCARLETT_MS_ABI GetCPUDescriptorHandleForHeapStart() override {
+        return D3D12_CPU_DESCRIPTOR_HANDLE{reinterpret_cast<SIZE_T>(storage_.data())};
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE SCARLETT_MS_ABI GetGPUDescriptorHandleForHeapStart() override {
+        return D3D12_GPU_DESCRIPTOR_HANDLE{reinterpret_cast<UINT64>(storage_.data())};
+    }
+
+private:
+    D3D12_DESCRIPTOR_HEAP_DESC desc_{};
+    std::vector<uint8_t>       storage_;
+};
+
+uint64_t HashBlobFnv1a(const void* data, size_t len) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(bytes[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+} // namespace
 
 // -----------------------------------------------------------------------------
 // 1. Monolithic ID3D12DeviceXbox COM Intercept Implementations
@@ -39,6 +94,63 @@ static ULONG SCARLETT_MS_ABI Dev_Release(XboxDeviceImpl* impl) {
     return rem;
 }
 
+static UINT SCARLETT_MS_ABI Dev_GetNodeCount(XboxDeviceImpl*) { return 1U; }
+
+static HRESULT SCARLETT_MS_ABI Dev_CreateDescriptorHeap(
+    XboxDeviceImpl* impl,
+    const D3D12_DESCRIPTOR_HEAP_DESC* pDesc,
+    REFIID,
+    void** ppvHeap) {
+    if (!impl || !pDesc || !ppvHeap) return E_INVALIDARG;
+    auto* heap = new (std::nothrow) D3D12XDescriptorHeapShim(*pDesc);
+    if (!heap) return E_OUTOFMEMORY;
+    if (impl->gx12_ctx) {
+        impl->gx12_ctx->RegisterDescriptorHeap(DescriptorHeapRecord{
+            .handle_id       = reinterpret_cast<uint64_t>(heap),
+            .type            = pDesc->Type,
+            .num_descriptors = pDesc->NumDescriptors,
+            .cpu_start       = static_cast<uint64_t>(heap->GetCPUDescriptorHandleForHeapStart().ptr),
+            .gpu_start       = heap->GetGPUDescriptorHandleForHeapStart().ptr,
+            .increment_size  = 64U
+        });
+    }
+    *ppvHeap = static_cast<ID3D12DescriptorHeap*>(heap);
+    return S_OK;
+}
+
+static UINT SCARLETT_MS_ABI Dev_GetDescriptorHandleIncrementSize(
+    XboxDeviceImpl*, D3D12_DESCRIPTOR_HEAP_TYPE) {
+    return 64U;
+}
+
+static HRESULT SCARLETT_MS_ABI Dev_CreateRootSignature(
+    XboxDeviceImpl* impl,
+    UINT,
+    const void* pBlobWithRootSignature,
+    SIZE_T blobLengthInBytes,
+    REFIID,
+    void** ppvRootSignature) {
+    if (!impl || !ppvRootSignature) return E_INVALIDARG;
+    auto* rs = new (std::nothrow) D3D12XRootSignatureShim();
+    if (!rs) return E_OUTOFMEMORY;
+    if (impl->gx12_ctx) {
+        const uint64_t h = (pBlobWithRootSignature && blobLengthInBytes > 0)
+                         ? HashBlobFnv1a(pBlobWithRootSignature, blobLengthInBytes) : 0ULL;
+        impl->gx12_ctx->RegisterRootSignature(reinterpret_cast<uint64_t>(rs), h, blobLengthInBytes);
+    }
+    *ppvRootSignature = static_cast<ID3D12RootSignature*>(rs);
+    return S_OK;
+}
+
+static void SCARLETT_MS_ABI Dev_CreateConstantBufferView(
+    XboxDeviceImpl* impl,
+    const D3D12_CONSTANT_BUFFER_VIEW_DESC* pDesc,
+    D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
+    if (!impl || !impl->gx12_ctx || !pDesc || DestDescriptor.ptr == 0) return;
+    (void)impl->gx12_ctx->CreateConstantBufferView(
+        static_cast<uint64_t>(DestDescriptor.ptr), pDesc->BufferLocation, pDesc->SizeInBytes);
+}
+
 static void SCARLETT_MS_ABI Dev_CreateShaderResourceView(
     XboxDeviceImpl* impl,
     ID3D12Resource* pResource,
@@ -50,16 +162,76 @@ static void SCARLETT_MS_ABI Dev_CreateShaderResourceView(
     void* guest_slot = reinterpret_cast<void*>(DestDescriptor.ptr);
     if (pResource || pDesc) {
         impl->desc_mat->MaterializeSrvInGuestMemory(pResource, pDesc, guest_slot);
+        if (impl->gx12_ctx && pResource) {
+            const uint64_t gpu_va = pResource->GetGPUVirtualAddress();
+            CommittedResourceRecord rec{};
+            const size_t sz = impl->gx12_ctx->TryGetCommittedResource(gpu_va, rec) ? rec.size_bytes : 256U;
+            const bool is_tex2d = pDesc && pDesc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D;
+            (void)impl->gx12_ctx->CreateShaderResourceView(
+                static_cast<uint64_t>(DestDescriptor.ptr), gpu_va, sz, is_tex2d,
+                rec.width ? rec.width : 1U, rec.height ? rec.height : 1U,
+                pDesc ? pDesc->Format : DXGI_FORMAT_R8G8B8A8_UNORM);
+        }
     } else {
         impl->desc_mat->MaterializeRawConsoleDescriptorInPlace(guest_slot);
     }
+}
+
+static void SCARLETT_MS_ABI Dev_CreateUnorderedAccessView(
+    XboxDeviceImpl* impl,
+    ID3D12Resource* pResource,
+    ID3D12Resource*,
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* pDesc,
+    D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
+    if (!impl || !impl->gx12_ctx || !pResource || DestDescriptor.ptr == 0) return;
+    const uint64_t gpu_va = pResource->GetGPUVirtualAddress();
+    CommittedResourceRecord rec{};
+    const size_t sz = impl->gx12_ctx->TryGetCommittedResource(gpu_va, rec) ? rec.size_bytes : 256U;
+    (void)impl->gx12_ctx->CreateUnorderedAccessView(
+        static_cast<uint64_t>(DestDescriptor.ptr), gpu_va, sz,
+        pDesc ? pDesc->Format : DXGI_FORMAT_UNKNOWN);
+}
+
+static HRESULT SCARLETT_MS_ABI Dev_CreateCommittedResource(
+    XboxDeviceImpl* impl,
+    const D3D12_HEAP_PROPERTIES*,
+    D3D12_HEAP_FLAGS,
+    const D3D12_RESOURCE_DESC* pDesc,
+    D3D12_RESOURCE_STATES InitialResourceState,
+    const D3D12_CLEAR_VALUE*,
+    REFIID,
+    void** ppvResource) {
+    if (!impl || !pDesc || !ppvResource) return E_INVALIDARG;
+    const uint64_t pixel_stride = (pDesc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) ? 4ULL : 1ULL;
+    const size_t raw_bytes = static_cast<size_t>(
+        std::max<uint64_t>(256ULL, pDesc->Width * std::max<UINT>(1U, pDesc->Height) * pixel_stride));
+    void* mem = ::VirtualAlloc(nullptr, raw_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) return E_OUTOFMEMORY;
+    std::memset(mem, 0, raw_bytes);
+    const uint64_t gpu_va = reinterpret_cast<uint64_t>(mem);
+    auto* res = new (std::nothrow) D3D12XResourceShim(gpu_va, raw_bytes);
+    if (!res) return E_OUTOFMEMORY;
+    if (impl->gx12_ctx) {
+        impl->gx12_ctx->RegisterCommittedResource(CommittedResourceRecord{
+            .guest_va      = gpu_va,
+            .size_bytes    = raw_bytes,
+            .dimension     = pDesc->Dimension,
+            .width         = static_cast<uint32_t>(pDesc->Width),
+            .height        = pDesc->Height,
+            .format        = pDesc->Format,
+            .current_state = InitialResourceState,
+            .bindless_slot = 0U
+        });
+    }
+    *ppvResource = static_cast<ID3D12Resource*>(res);
+    return S_OK;
 }
 
 static HRESULT SCARLETT_MS_ABI Dev_CreatePlacementResourceX(
     XboxDeviceImpl* impl,
     void* pAllocationInfo,
     const D3D12_RESOURCE_DESC* pDesc,
-    D3D12_RESOURCE_STATES /*InitialState*/,
+    D3D12_RESOURCE_STATES InitialState,
     const D3D12_CLEAR_VALUE* /*pOptimizedClearValue*/,
     REFIID /*riid*/,
     void** ppvResource) {
@@ -68,6 +240,21 @@ static HRESULT SCARLETT_MS_ABI Dev_CreatePlacementResourceX(
 
     const uint64_t* pGpuAddressField = static_cast<const uint64_t*>(pAllocationInfo);
     const uint64_t gpu_va = pGpuAddressField ? *pGpuAddressField : 0x20000020000ULL;
+
+    if (impl->gx12_ctx) {
+        const size_t raw_bytes = static_cast<size_t>(
+            std::max<uint64_t>(256ULL, pDesc->Width * std::max<UINT>(1U, pDesc->Height) * 4ULL));
+        impl->gx12_ctx->RegisterCommittedResource(CommittedResourceRecord{
+            .guest_va      = gpu_va,
+            .size_bytes    = raw_bytes,
+            .dimension     = pDesc->Dimension,
+            .width         = static_cast<uint32_t>(pDesc->Width),
+            .height        = pDesc->Height,
+            .format        = pDesc->Format,
+            .current_state = InitialState,
+            .bindless_slot = 0U
+        });
+    }
 
     std::fprintf(stdout,
         "[D3D12.X] CreatePlacementResourceX -> Size: %llu bytes | Format: %u | Target VA: 0x%012llX\n",
@@ -124,22 +311,36 @@ static HRESULT SCARLETT_MS_ABI Dev_WaitFrameEventX(
 // -----------------------------------------------------------------------------
 
 static const ID3D12DeviceXboxVtbl kDeviceVtbl = {
-    &Dev_QueryInterface,
-    &Dev_AddRef,
-    &Dev_Release,
-    nullptr, nullptr, nullptr, nullptr,
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    &Dev_CreateShaderResourceView,
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    &Dev_CreatePlacementResourceX,
-    &Dev_SetFrameIntervalX,
-    &Dev_ScheduleFrameEventX,
-    &Dev_WaitFrameEventX
+    &Dev_QueryInterface,                  // 0
+    &Dev_AddRef,                          // 1
+    &Dev_Release,                         // 2
+    nullptr, nullptr, nullptr, nullptr,   // 3..6 ID3D12Object
+    &Dev_GetNodeCount,                    // 7
+    nullptr,                              // 8 CreateCommandQueue
+    nullptr,                              // 9 CreateCommandAllocator
+    nullptr,                              // 10 CreateGraphicsPipelineState
+    nullptr,                              // 11 CreateComputePipelineState
+    nullptr,                              // 12 CreateCommandList
+    nullptr,                              // 13 CheckFeatureSupport
+    &Dev_CreateDescriptorHeap,            // 14
+    &Dev_GetDescriptorHandleIncrementSize,// 15
+    &Dev_CreateRootSignature,             // 16
+    &Dev_CreateConstantBufferView,        // 17
+    &Dev_CreateShaderResourceView,        // 18
+    &Dev_CreateUnorderedAccessView,       // 19
+    nullptr, nullptr, nullptr,            // 20..22 RTV, DSV, Sampler
+    nullptr, nullptr, nullptr, nullptr,   // 23..26 CopyDescriptors*, GetAllocInfo, GetCustomHeapProps
+    &Dev_CreateCommittedResource,         // 27
+    nullptr, nullptr,                     // 28..29 CreateHeap, CreatePlacedResource
+    &Dev_CreatePlacementResourceX,        // 30
+    &Dev_SetFrameIntervalX,               // 31
+    &Dev_ScheduleFrameEventX,             // 32
+    &Dev_WaitFrameEventX                  // 33
 };
 
 HRESULT SCARLETT_MS_ABI HLE_D3D12XboxCreateDevice(
     IUnknown* /*pAdapter*/,
-    const D3D12XBOX_CREATE_DEVICE_PARAMETERS* /*pCreateParams*/,
+    const D3D12XBOX_CREATE_DEVICE_PARAMETERS* pCreateParams,
     REFIID /*riid*/,
     void** ppDevice) {
 
@@ -148,6 +349,11 @@ HRESULT SCARLETT_MS_ABI HLE_D3D12XboxCreateDevice(
     auto* impl        = new XboxDeviceImpl();
     impl->vtbl        = &kDeviceVtbl;
     impl->gx12_ctx    = new Gx12Context();
+    if (auto* vmem = scarlett::kernelx::GetGlobalUnifiedMemoryManager()) {
+        (void)impl->gx12_ctx->Initialize(reinterpret_cast<uintptr_t>(vmem->GetArenaBase()), pCreateParams);
+    } else {
+        (void)impl->gx12_ctx->Initialize(0x020000000000ULL, pCreateParams);
+    }
     impl->display_eng = new ScarlettDisplayEngine();
     impl->desc_mat    = new Rdna2DescriptorMaterializer(impl->gx12_ctx);
 

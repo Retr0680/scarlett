@@ -233,6 +233,14 @@ inline constexpr DWORD   DBG_PRINTEXCEPTION_WIDE_C     = 0x4001000A;
 inline constexpr LONG    EXCEPTION_CONTINUE_EXECUTION  = -1;
 inline constexpr LONG    EXCEPTION_CONTINUE_SEARCH     = 0;
 
+inline constexpr DWORD   INFINITE                      = 0xFFFFFFFFU;
+inline constexpr DWORD   WAIT_OBJECT_0                 = 0x00000000U;
+inline constexpr DWORD   WAIT_ABANDONED                = 0x00000080U;
+inline constexpr DWORD   WAIT_TIMEOUT                  = 0x00000102U;
+inline constexpr DWORD   WAIT_FAILED                   = 0xFFFFFFFFU;
+inline constexpr DWORD   CREATE_SUSPENDED              = 0x00000004U;
+inline constexpr DWORD   STILL_ACTIVE                  = 259U;
+
 constexpr bool SUCCEEDED(HRESULT hr) noexcept { return hr >= 0; }
 constexpr bool FAILED(HRESULT hr) noexcept    { return hr < 0; }
 
@@ -332,6 +340,8 @@ struct CRITICAL_SECTION {
     HANDLE    LockSemaphore;
     ULONG_PTR SpinCount;
 };
+using LPCRITICAL_SECTION = CRITICAL_SECTION*;
+using LPTHREAD_START_ROUTINE = DWORD (SCARLETT_MS_ABI *)(LPVOID lpThreadParameter);
 
 struct SRWLOCK { void* Ptr; };
 

@@ -1,6 +1,8 @@
 #include "scarlett/win32_compat.hpp"
+#include "scarlett/cpu/guest_thread_bridge.hpp"
 #include "scarlett/kernelx/kernelx_mvp.hpp"
 #include "scarlett/kernelx/registry_spoof.hpp"
+#include "scarlett/kernelx/sync_primitives.hpp"
 #include "scarlett/xstorage/virtual_volume_router.hpp"
 #include "scarlett/xgr/xtaskqueue.hpp"
 #include "scarlett/xgr/xuser.hpp"
@@ -45,7 +47,22 @@ static const ExportEntry kMasterExports[] = {
     {"kernelx.dll", "GetFileAttributesW",        reinterpret_cast<void*>(&scarlett::xstorage::VirtualVolumeRouter::HLE_GetFileAttributesW)},
     {"kernelx.dll", "WriteFile",                 reinterpret_cast<void*>(&::WriteFile)},
     {"kernelx.dll", "ReadFile",                  reinterpret_cast<void*>(&::ReadFile)},
-    {"kernelx.dll", "CloseHandle",               reinterpret_cast<void*>(&::CloseHandle)},
+    {"kernelx.dll", "CloseHandle",               reinterpret_cast<void*>(&HLE_CloseHandle)},
+    {"kernelx.dll", "CreateThread",              reinterpret_cast<void*>(&scarlett::cpu::HleMsAbi_CreateThread)},
+    {"kernelx.dll", "GetExitCodeThread",         reinterpret_cast<void*>(&HLE_GetExitCodeThread)},
+    {"kernelx.dll", "ResumeThread",              reinterpret_cast<void*>(&HLE_ResumeThread)},
+    {"kernelx.dll", "CreateEventW",              reinterpret_cast<void*>(&HLE_CreateEventW)},
+    {"kernelx.dll", "SetEvent",                  reinterpret_cast<void*>(&HLE_SetEvent)},
+    {"kernelx.dll", "ResetEvent",                reinterpret_cast<void*>(&HLE_ResetEvent)},
+    {"kernelx.dll", "WaitForSingleObject",       reinterpret_cast<void*>(&HLE_WaitForSingleObject)},
+    {"kernelx.dll", "WaitForSingleObjectEx",     reinterpret_cast<void*>(&HLE_WaitForSingleObjectEx)},
+    {"kernelx.dll", "WaitForMultipleObjects",    reinterpret_cast<void*>(&HLE_WaitForMultipleObjects)},
+    {"kernelx.dll", "InitializeCriticalSection", reinterpret_cast<void*>(&HLE_InitializeCriticalSection)},
+    {"kernelx.dll", "InitializeCriticalSectionAndSpinCount", reinterpret_cast<void*>(&HLE_InitializeCriticalSectionAndSpinCount)},
+    {"kernelx.dll", "EnterCriticalSection",      reinterpret_cast<void*>(&HLE_EnterCriticalSection)},
+    {"kernelx.dll", "TryEnterCriticalSection",   reinterpret_cast<void*>(&HLE_TryEnterCriticalSection)},
+    {"kernelx.dll", "LeaveCriticalSection",      reinterpret_cast<void*>(&HLE_LeaveCriticalSection)},
+    {"kernelx.dll", "DeleteCriticalSection",     reinterpret_cast<void*>(&HLE_DeleteCriticalSection)},
 
     // --- xgameruntime.dll (XTaskQueue, XAsync, XUser, XStore, XGameSave) ---
     {"xgameruntime.dll", "XTaskQueueCreate",                     reinterpret_cast<void*>(&scarlett::xgr::HLE_XTaskQueueCreate)},

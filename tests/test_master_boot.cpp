@@ -1,6 +1,7 @@
 #include "scarlett/cpu/guest_thread_bridge.hpp"
 #include "scarlett/gx12/gx12_device.hpp"
 #include "scarlett/gx12/pso_cache.hpp"
+#include "scarlett/kernelx/sync_primitives.hpp"
 #include "scarlett/shader_lifter/xs2_cfg_parser.hpp"
 #include "scarlett/shader_lifter/xs2_divergence_emulator.hpp"
 #include "scarlett/shader_lifter/dxil_spirv_compiler.hpp"
@@ -911,6 +912,247 @@ int main() {
                      spirv_ctx.GetBoundGraphicsPipelineState().ps.spirv_words.size(),
                      static_cast<unsigned long long>(spirv_ctx.GetValidatedGraphicsDraws()),
                      static_cast<unsigned long long>(spirv_ctx.GetValidatedComputeDispatches()));
+    }
+
+    // 12. Verify D3D12X Resource/Descriptor/RootSig/IA Wiring + Multi-Threaded Guest Sync
+    {
+        scarlett::gx12::Gx12Context d3d12x_ctx;
+        assert(SUCCEEDED(d3d12x_ctx.Initialize(arena_base, &dev_params)));
+        scarlett::cpu::GuestThreadContext d3d12x_thread(arena_base + 0x02400000ULL, &d3d12x_ctx);
+        assert(d3d12x_thread.InitializeThreadEnvironment());
+
+        void* dev = nullptr;
+        assert(scarlett::cpu::HleMsAbi_D3D12XboxCreateDevice(nullptr, nullptr, nullptr, &dev) == 0);
+        assert(dev != nullptr);
+        const auto* dev_vtbl = *reinterpret_cast<const uint64_t* const*>(dev);
+
+        using FnCreateQueue   = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+        using FnCreateAlloc   = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, void**);
+        using FnCreateGfxPso  = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+        using FnCreateCmdList = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, void*, void*, const void*, void**);
+        using FnCreateHeap    = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+        using FnGetIncSize    = uint32_t (__attribute__((ms_abi)) *)(void*, uint32_t);
+        using FnCreateRootSig = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, size_t, const void*, void**);
+        using FnCreateCbv     = void (__attribute__((ms_abi)) *)(void*, const void*, uint64_t);
+        using FnCreateSrv     = void (__attribute__((ms_abi)) *)(void*, void*, const void*, uint64_t);
+        using FnCreateUav     = void (__attribute__((ms_abi)) *)(void*, void*, void*, const void*, uint64_t);
+        using FnCreateRes     = int32_t (__attribute__((ms_abi)) *)(void*, const void*, uint32_t, const void*, uint32_t, const void*, const void*, void**);
+        using FnCreateFence   = int32_t (__attribute__((ms_abi)) *)(void*, uint64_t, uint32_t, const void*, void**);
+
+        void* queue    = nullptr;
+        void* alloc    = nullptr;
+        void* fence    = nullptr;
+        void* root_sig = nullptr;
+        void* srv_heap = nullptr;
+        assert(reinterpret_cast<FnCreateQueue>(static_cast<uintptr_t>(dev_vtbl[8]))(dev, nullptr, nullptr, &queue) == 0);
+        assert(reinterpret_cast<FnCreateAlloc>(static_cast<uintptr_t>(dev_vtbl[9]))(dev, 0U, nullptr, &alloc) == 0);
+        assert(reinterpret_cast<FnCreateFence>(static_cast<uintptr_t>(dev_vtbl[36]))(dev, 0ULL, 0U, nullptr, &fence) == 0);
+
+        const uint8_t root_blob[16] = {1, 2, 3, 4, 5, 6, 7, 8};
+        assert(reinterpret_cast<FnCreateRootSig>(static_cast<uintptr_t>(dev_vtbl[16]))(
+            dev, 0U, root_blob, sizeof(root_blob), nullptr, &root_sig) == 0);
+
+        struct { uint32_t type, num_desc, flags, node_mask; } heap_desc{0U, 4U, 1U, 0U};
+        assert(reinterpret_cast<FnCreateHeap>(static_cast<uintptr_t>(dev_vtbl[14]))(
+            dev, &heap_desc, nullptr, &srv_heap) == 0);
+        const uint32_t inc_sz = reinterpret_cast<FnGetIncSize>(static_cast<uintptr_t>(dev_vtbl[15]))(dev, 0U);
+        assert(inc_sz == 32U);
+
+        // Create VB, IB, CB, and Texture2D committed resources
+        struct {
+            uint32_t dimension; uint64_t alignment; uint64_t width; uint32_t height;
+            uint16_t depth; uint16_t mips; uint32_t format;
+        } vb_desc{1U, 0ULL, 256ULL, 1U, 1U, 1U, 0U},
+          tex_desc{3U, 0ULL, 4ULL, 4U, 1U, 1U, 28U};
+
+        void* vb_res = nullptr; void* ib_res = nullptr; void* cb_res = nullptr; void* tex_res = nullptr;
+        assert(reinterpret_cast<FnCreateRes>(static_cast<uintptr_t>(dev_vtbl[27]))(dev, nullptr, 0U, &vb_desc, 0U, nullptr, nullptr, &vb_res) == 0);
+        assert(reinterpret_cast<FnCreateRes>(static_cast<uintptr_t>(dev_vtbl[27]))(dev, nullptr, 0U, &vb_desc, 0U, nullptr, nullptr, &ib_res) == 0);
+        assert(reinterpret_cast<FnCreateRes>(static_cast<uintptr_t>(dev_vtbl[27]))(dev, nullptr, 0U, &vb_desc, 0U, nullptr, nullptr, &cb_res) == 0);
+        assert(reinterpret_cast<FnCreateRes>(static_cast<uintptr_t>(dev_vtbl[27]))(dev, nullptr, 0U, &tex_desc, 0U, nullptr, nullptr, &tex_res) == 0);
+
+        using FnResMap   = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, void**);
+        using FnResUnmap = void (__attribute__((ms_abi)) *)(void*, uint32_t, const void*);
+        using FnResVa    = uint64_t (__attribute__((ms_abi)) *)(void*);
+
+        auto map_write = [&](void* res, const void* src, size_t len) -> uint64_t {
+            const auto* rvtbl = *reinterpret_cast<const uint64_t* const*>(res);
+            void* ptr = nullptr;
+            assert(reinterpret_cast<FnResMap>(static_cast<uintptr_t>(rvtbl[8]))(res, 0U, nullptr, &ptr) == 0);
+            std::memcpy(ptr, src, len);
+            reinterpret_cast<FnResUnmap>(static_cast<uintptr_t>(rvtbl[9]))(res, 0U, nullptr);
+            return reinterpret_cast<FnResVa>(static_cast<uintptr_t>(rvtbl[11]))(res);
+        };
+
+        const float vb_data[12] = {0.f, 0.5f, 0.f, 1.f, -0.5f, -0.5f, 0.f, 1.f, 0.5f, -0.5f, 0.f, 1.f};
+        const uint16_t ib_data[3] = {0U, 1U, 2U};
+        const uint32_t cb_data[4] = {0x11111111U, 0x22222222U, 0x33333333U, 0x44444444U};
+        const uint8_t tex_data[64] = {0xFFU};
+        const uint64_t vb_va  = map_write(vb_res, vb_data, sizeof(vb_data));
+        const uint64_t ib_va  = map_write(ib_res, ib_data, sizeof(ib_data));
+        const uint64_t cb_va  = map_write(cb_res, cb_data, sizeof(cb_data));
+        const uint64_t tex_va = map_write(tex_res, tex_data, sizeof(tex_data));
+
+        scarlett::gx12::CommittedResourceRecord rec_check{};
+        assert(d3d12x_ctx.TryGetCommittedResource(tex_va, rec_check));
+        assert(rec_check.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && rec_check.width == 4U && rec_check.height == 4U);
+
+        // Descriptor heap handles + CBV/SRV/UAV creation
+        using FnHeapStart = uint64_t* (__attribute__((ms_abi)) *)(void*, uint64_t*);
+        const auto* heap_vtbl = *reinterpret_cast<const uint64_t* const*>(srv_heap);
+        uint64_t cpu_start = 0ULL;
+        uint64_t gpu_start = 0ULL;
+        reinterpret_cast<FnHeapStart>(static_cast<uintptr_t>(heap_vtbl[9]))(srv_heap, &cpu_start);
+        reinterpret_cast<FnHeapStart>(static_cast<uintptr_t>(heap_vtbl[10]))(srv_heap, &gpu_start);
+        assert(cpu_start != 0ULL && gpu_start == cpu_start);
+
+        struct { uint64_t buf_loc; uint32_t sz; uint32_t pad; } cbv_desc{cb_va, 256U, 0U};
+        struct { uint32_t fmt, dim, map; uint32_t mips[4]; } srv_desc{28U, 4U, 0x1688U, {0U, 1U, 0U, 0U}};
+        struct { uint32_t fmt, dim; } uav_desc{0U, 1U};
+        reinterpret_cast<FnCreateCbv>(static_cast<uintptr_t>(dev_vtbl[17]))(dev, &cbv_desc, cpu_start + 0ULL * inc_sz);
+        reinterpret_cast<FnCreateSrv>(static_cast<uintptr_t>(dev_vtbl[18]))(dev, tex_res, &srv_desc, cpu_start + 1ULL * inc_sz);
+        reinterpret_cast<FnCreateUav>(static_cast<uintptr_t>(dev_vtbl[19]))(dev, cb_res, nullptr, &uav_desc, cpu_start + 2ULL * inc_sz);
+
+        // Create Graphics PSO & Command List
+        const uint32_t vs_isa[] = { 0x7E000203U, 0xC40018CFU, 0x00000000U, 0xBF810000U };
+        const uint32_t ps_isa[] = { 0x7E000211U, 0xC400180FU, 0x00000000U, 0xBF810000U };
+        struct {
+            void* rs;
+            struct { const void* code; size_t len; } vs, ps, ds, hs, gs;
+        } pso_desc{root_sig, {vs_isa, sizeof(vs_isa)}, {ps_isa, sizeof(ps_isa)}, {}, {}, {}};
+        void* pso = nullptr;
+        assert(reinterpret_cast<FnCreateGfxPso>(static_cast<uintptr_t>(dev_vtbl[10]))(dev, &pso_desc, nullptr, &pso) == 0);
+
+        void* cmd_list = nullptr;
+        assert(reinterpret_cast<FnCreateCmdList>(static_cast<uintptr_t>(dev_vtbl[12]))(
+            dev, 0U, 0U, alloc, pso, nullptr, &cmd_list) == 0);
+        const auto* cl_vtbl = *reinterpret_cast<const uint64_t* const*>(cmd_list);
+
+        using FnClClose        = int32_t (__attribute__((ms_abi)) *)(void*);
+        using FnClSetPso       = void (__attribute__((ms_abi)) *)(void*, void*);
+        using FnClBarrier      = void (__attribute__((ms_abi)) *)(void*, uint32_t, const void*);
+        using FnClSetHeaps     = void (__attribute__((ms_abi)) *)(void*, uint32_t, void* const*);
+        using FnClSetRootSig   = void (__attribute__((ms_abi)) *)(void*, void*);
+        using FnClSetRootTable = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint64_t);
+        using FnClSetIb        = void (__attribute__((ms_abi)) *)(void*, const void*);
+        using FnClSetVb        = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, const void*);
+        using FnClDrawIdx      = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+
+        struct { uint32_t type, flags; void* res; uint32_t sub, s_before, s_after; } barrier{
+            0U, 0U, tex_res, 0xFFFFFFFFU, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_GENERIC_READ
+        };
+        struct { uint64_t va; uint32_t sz, stride; } vb_view{vb_va, sizeof(vb_data), 16U};
+        struct { uint64_t va; uint32_t sz, fmt; } ib_view{ib_va, sizeof(ib_data), 57U};
+
+        reinterpret_cast<FnClSetPso>(static_cast<uintptr_t>(cl_vtbl[25]))(cmd_list, pso);
+        reinterpret_cast<FnClBarrier>(static_cast<uintptr_t>(cl_vtbl[26]))(cmd_list, 1U, &barrier);
+        reinterpret_cast<FnClSetHeaps>(static_cast<uintptr_t>(cl_vtbl[28]))(cmd_list, 1U, &srv_heap);
+        reinterpret_cast<FnClSetRootSig>(static_cast<uintptr_t>(cl_vtbl[30]))(cmd_list, root_sig);
+        reinterpret_cast<FnClSetRootTable>(static_cast<uintptr_t>(cl_vtbl[32]))(cmd_list, 0U, gpu_start + 0ULL * inc_sz);
+        reinterpret_cast<FnClSetRootTable>(static_cast<uintptr_t>(cl_vtbl[32]))(cmd_list, 1U, gpu_start + 1ULL * inc_sz);
+        reinterpret_cast<FnClSetVb>(static_cast<uintptr_t>(cl_vtbl[44]))(cmd_list, 0U, 1U, &vb_view);
+        reinterpret_cast<FnClSetIb>(static_cast<uintptr_t>(cl_vtbl[43]))(cmd_list, &ib_view);
+        reinterpret_cast<FnClDrawIdx>(static_cast<uintptr_t>(cl_vtbl[13]))(cmd_list, 3U, 1U, 0U, 0, 0U);
+        assert(reinterpret_cast<FnClClose>(static_cast<uintptr_t>(cl_vtbl[9]))(cmd_list) == 0);
+
+        const auto* q_vtbl = *reinterpret_cast<const uint64_t* const*>(queue);
+        using FnExecCmdLists = void (__attribute__((ms_abi)) *)(void*, uint32_t, void* const*);
+        using FnQueueSignal  = int32_t (__attribute__((ms_abi)) *)(void*, void*, uint64_t);
+        reinterpret_cast<FnExecCmdLists>(static_cast<uintptr_t>(q_vtbl[10]))(queue, 1U, &cmd_list);
+
+        assert(d3d12x_ctx.GetBoundGraphicsRootSignature() == reinterpret_cast<uint64_t>(root_sig));
+        assert(d3d12x_ctx.GetBoundGraphicsDescriptorSlot(0U) != 0U);
+        assert(d3d12x_ctx.GetBoundGraphicsDescriptorSlot(1U) != 0U);
+        assert(d3d12x_ctx.GetBoundVertexBuffer(0U).buffer_location == vb_va);
+        assert(d3d12x_ctx.GetBoundVertexBuffer(0U).stride_in_bytes == 16U);
+        assert(d3d12x_ctx.GetBoundIndexBufferVa() == ib_va);
+        assert(d3d12x_ctx.GetResourceBarrierCount() >= 1ULL);
+        assert(d3d12x_ctx.TryGetCommittedResource(tex_va, rec_check));
+        assert(rec_check.current_state == D3D12_RESOURCE_STATE_GENERIC_READ);
+        assert(d3d12x_ctx.GetValidatedGraphicsDraws() == 1ULL);
+
+        // Multi-threaded Guest CreateThread + WaitForSingleObject/MultipleObjects + CriticalSection + Fence Event sync
+        HANDLE fence_event = scarlett::kernelx::HLE_CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE done_event  = scarlett::kernelx::HLE_CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        assert(fence_event != nullptr && done_event != nullptr);
+
+        const auto* f_vtbl = *reinterpret_cast<const uint64_t* const*>(fence);
+        using FnFenceGetVal   = uint64_t (__attribute__((ms_abi)) *)(void*);
+        using FnFenceSetEvent = int32_t (__attribute__((ms_abi)) *)(void*, uint64_t, void*);
+
+        assert(reinterpret_cast<FnFenceSetEvent>(static_cast<uintptr_t>(f_vtbl[9]))(fence, 77ULL, fence_event) == 0);
+        assert(scarlett::kernelx::HLE_WaitForSingleObject(fence_event, 0U) == WAIT_TIMEOUT);
+        assert(reinterpret_cast<FnFenceGetVal>(static_cast<uintptr_t>(f_vtbl[7]))(fence) == 0ULL);
+
+        struct SyncSharedState {
+            CRITICAL_SECTION cs{};
+            void*            queue       = nullptr;
+            void*            fence       = nullptr;
+            HANDLE           fence_event = nullptr;
+            HANDLE           done_event  = nullptr;
+            uint32_t         counter     = 0U;
+            uint64_t         observed_fence = 0ULL;
+        } sync_state{};
+        scarlett::kernelx::HLE_InitializeCriticalSection(&sync_state.cs);
+        sync_state.queue       = queue;
+        sync_state.fence       = fence;
+        sync_state.fence_event = fence_event;
+        sync_state.done_event  = done_event;
+
+        auto signal_worker = [](LPVOID param) SCARLETT_MS_ABI -> DWORD {
+            auto* st = static_cast<SyncSharedState*>(param);
+            scarlett::kernelx::HLE_EnterCriticalSection(&st->cs);
+            ++st->counter;
+            scarlett::kernelx::HLE_LeaveCriticalSection(&st->cs);
+
+            const auto* qv = *reinterpret_cast<const uint64_t* const*>(st->queue);
+            reinterpret_cast<FnQueueSignal>(static_cast<uintptr_t>(qv[14]))(st->queue, st->fence, 77ULL);
+            return 0U;
+        };
+
+        auto render_wait_worker = [](LPVOID param) SCARLETT_MS_ABI -> DWORD {
+            auto* st = static_cast<SyncSharedState*>(param);
+            const DWORD w = scarlett::kernelx::HLE_WaitForSingleObject(st->fence_event, INFINITE);
+            if (w != WAIT_OBJECT_0) return 1U;
+
+            const auto* fv = *reinterpret_cast<const uint64_t* const*>(st->fence);
+            st->observed_fence = reinterpret_cast<FnFenceGetVal>(static_cast<uintptr_t>(fv[7]))(st->fence);
+
+            scarlett::kernelx::HLE_EnterCriticalSection(&st->cs);
+            ++st->counter;
+            scarlett::kernelx::HLE_LeaveCriticalSection(&st->cs);
+
+            scarlett::kernelx::HLE_SetEvent(st->done_event);
+            return 0U;
+        };
+
+        DWORD tid1 = 0U, tid2 = 0U;
+        HANDLE t1 = scarlett::cpu::HleMsAbi_CreateThread(nullptr, 0U, signal_worker, &sync_state, 0U, &tid1);
+        HANDLE t2 = scarlett::cpu::HleMsAbi_CreateThread(nullptr, 0U, render_wait_worker, &sync_state, CREATE_SUSPENDED, &tid2);
+        assert(t1 != nullptr && t2 != nullptr && tid1 != 0U && tid2 != 0U);
+        assert(scarlett::kernelx::HLE_ResumeThread(t2) == 1U);
+
+        HANDLE wait_handles[3] = {t1, t2, done_event};
+        const DWORD mw = scarlett::kernelx::HLE_WaitForMultipleObjects(3U, wait_handles, TRUE, INFINITE);
+        assert(mw == WAIT_OBJECT_0);
+
+        DWORD rc1 = 99U, rc2 = 99U;
+        assert(scarlett::kernelx::HLE_GetExitCodeThread(t1, &rc1) && rc1 == 0U);
+        assert(scarlett::kernelx::HLE_GetExitCodeThread(t2, &rc2) && rc2 == 0U);
+        assert(sync_state.counter == 2U);
+        assert(sync_state.observed_fence == 77ULL);
+
+        scarlett::kernelx::HLE_CloseHandle(t1);
+        scarlett::kernelx::HLE_CloseHandle(t2);
+        scarlett::kernelx::HLE_CloseHandle(fence_event);
+        scarlett::kernelx::HLE_CloseHandle(done_event);
+        scarlett::kernelx::HLE_DeleteCriticalSection(&sync_state.cs);
+
+        std::fprintf(stdout,
+                     "[TEST] D3D12X Resource/Descriptor/RootSig/IA & Guest Multi-Thread Sync (Draws=%llu, Fence=%llu, Counter=%u) Verified.\n\n",
+                     static_cast<unsigned long long>(d3d12x_ctx.GetValidatedGraphicsDraws()),
+                     static_cast<unsigned long long>(sync_state.observed_fence),
+                     sync_state.counter);
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");

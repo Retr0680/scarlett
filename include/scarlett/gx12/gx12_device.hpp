@@ -80,6 +80,56 @@ private:
     Gx12GraphicsPipelineState  graphics_pso_{};
 };
 
+struct CommittedResourceRecord {
+    uint64_t                 guest_va      = 0;
+    size_t                   size_bytes    = 0;
+    D3D12_RESOURCE_DIMENSION dimension     = D3D12_RESOURCE_DIMENSION_BUFFER;
+    uint32_t                 width         = 0;
+    uint32_t                 height        = 1;
+    DXGI_FORMAT              format        = DXGI_FORMAT_UNKNOWN;
+    D3D12_RESOURCE_STATES    current_state = D3D12_RESOURCE_STATE_COMMON;
+    uint32_t                 bindless_slot = 0;
+};
+
+struct RootSignatureRecord {
+    uint64_t handle_id  = 0;
+    uint64_t blob_hash  = 0;
+    size_t   blob_bytes = 0;
+};
+
+struct DescriptorHeapRecord {
+    uint64_t                   handle_id       = 0;
+    D3D12_DESCRIPTOR_HEAP_TYPE type            = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    uint32_t                   num_descriptors = 0;
+    uint64_t                   cpu_start       = 0;
+    uint64_t                   gpu_start       = 0;
+    uint32_t                   increment_size  = 32;
+};
+
+enum class BoundDescriptorKind : uint8_t {
+    Unknown = 0,
+    CBV     = 1,
+    SRV     = 2,
+    UAV     = 3,
+    Sampler = 4
+};
+
+struct BoundDescriptorView {
+    BoundDescriptorKind kind          = BoundDescriptorKind::Unknown;
+    uint64_t            cpu_ptr       = 0;
+    uint64_t            resource_va   = 0;
+    size_t              size_bytes    = 0;
+    uint32_t            bindless_slot = 0;
+    DXGI_FORMAT         format        = DXGI_FORMAT_UNKNOWN;
+};
+
+struct BoundVertexBufferView {
+    uint64_t buffer_location = 0;
+    uint32_t size_in_bytes   = 0;
+    uint32_t stride_in_bytes = 0;
+    uint32_t bindless_slot   = 0;
+};
+
 using Microsoft::WRL::ComPtr;
 
 // Clean-room layout of D3D12XBOX_CREATE_DEVICE_PARAMETERS (derived from symbol/ABI analysis)
@@ -233,11 +283,67 @@ public:
         return validated_graphics_draws_.load(std::memory_order_acquire);
     }
 
+    void IASetVertexBuffers(
+        uint32_t start_slot,
+        uint32_t num_views,
+        const D3D12_VERTEX_BUFFER_VIEW* views) noexcept;
+
     void IASetIndexBuffer(
         uint64_t guest_gpu_va,
         const void* data,
         size_t byte_size,
         bool is_32bit_index) noexcept;
+
+    // Host resource, root signature, descriptor heap & view tracking
+    void RegisterCommittedResource(const CommittedResourceRecord& record);
+    bool TransitionResourceState(
+        uint64_t guest_va,
+        D3D12_RESOURCE_STATES before_state,
+        D3D12_RESOURCE_STATES after_state);
+    [[nodiscard]] bool TryGetCommittedResource(uint64_t guest_va, CommittedResourceRecord& out) const;
+
+    void RegisterRootSignature(uint64_t handle_id, uint64_t blob_hash, size_t blob_bytes);
+    void SetGraphicsRootSignature(uint64_t handle_id) noexcept;
+    void SetComputeRootSignature(uint64_t handle_id) noexcept;
+
+    void RegisterDescriptorHeap(const DescriptorHeapRecord& heap);
+    uint32_t CreateConstantBufferView(uint64_t dest_cpu_ptr, uint64_t buffer_gpu_va, uint32_t size_bytes);
+    uint32_t CreateShaderResourceView(
+        uint64_t dest_cpu_ptr,
+        uint64_t resource_va,
+        size_t size_bytes,
+        bool is_texture2d,
+        uint32_t width,
+        uint32_t height,
+        DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM);
+    uint32_t CreateUnorderedAccessView(
+        uint64_t dest_cpu_ptr,
+        uint64_t resource_va,
+        size_t size_bytes,
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN);
+
+    void SetDescriptorHeaps(uint64_t srv_heap_id, uint64_t sampler_heap_id) noexcept;
+    void SetGraphicsRootDescriptorTable(
+        uint32_t root_parameter_index,
+        uint64_t base_gpu_desc_ptr,
+        uint32_t resolved_slot = 0) noexcept;
+    void SetComputeRootDescriptorTable(
+        uint32_t root_parameter_index,
+        uint64_t base_gpu_desc_ptr,
+        uint32_t resolved_slot = 0) noexcept;
+
+    [[nodiscard]] bool TryGetDescriptorView(uint64_t cpu_or_gpu_ptr, BoundDescriptorView& out) const;
+    [[nodiscard]] uint64_t GetBoundGraphicsRootSignature() const noexcept { return bound_graphics_root_sig_; }
+    [[nodiscard]] uint64_t GetBoundComputeRootSignature() const noexcept { return bound_compute_root_sig_; }
+    [[nodiscard]] uint32_t GetBoundGraphicsDescriptorSlot(uint32_t root_parameter_index) const noexcept;
+    [[nodiscard]] uint32_t GetBoundComputeDescriptorSlot(uint32_t root_parameter_index) const noexcept;
+    [[nodiscard]] BoundVertexBufferView GetBoundVertexBuffer(uint32_t slot) const noexcept;
+    [[nodiscard]] uint64_t GetBoundIndexBufferVa() const noexcept { return bound_index_va_; }
+    [[nodiscard]] size_t GetBoundIndexBufferBytes() const noexcept { return bound_index_bytes_; }
+    [[nodiscard]] bool IsBoundIndexBuffer32Bit() const noexcept { return bound_index_is_32bit_; }
+    [[nodiscard]] uint64_t GetResourceBarrierCount() const noexcept {
+        return resource_barrier_count_.load(std::memory_order_acquire);
+    }
 
     // Parses and executes an RDNA2 Type-3 PM4 command ring buffer (IT_SET_SH_REG, IT_DRAW_INDEX_2, IT_DRAW_INDEX_AUTO, IT_DISPATCH_DIRECT)
     [[nodiscard]] bool ExecutePm4CommandBuffer(
@@ -288,9 +394,23 @@ private:
     std::vector<uint32_t>            graphics_sgpr_bank_ = std::vector<uint32_t>(128, 0u);
     std::vector<uint32_t>            bound_vs_microcode_;
     std::vector<uint32_t>            bound_ps_microcode_;
+    uint64_t                         bound_index_va_       = 0;
     const void*                      bound_index_data_     = nullptr;
     size_t                           bound_index_bytes_    = 0;
     bool                             bound_index_is_32bit_ = false;
+    std::array<BoundVertexBufferView, 16> bound_vertex_buffers_{};
+    uint64_t                         bound_graphics_root_sig_ = 0;
+    uint64_t                         bound_compute_root_sig_  = 0;
+    uint64_t                         bound_srv_heap_id_       = 0;
+    uint64_t                         bound_sampler_heap_id_   = 0;
+    std::array<uint32_t, 16>         bound_gfx_descriptor_tables_{};
+    std::array<uint32_t, 16>         bound_cmp_descriptor_tables_{};
+    mutable std::mutex               resource_state_mutex_;
+    std::unordered_map<uint64_t, CommittedResourceRecord> committed_resources_;
+    std::unordered_map<uint64_t, RootSignatureRecord>     root_signatures_;
+    std::unordered_map<uint64_t, DescriptorHeapRecord>    descriptor_heaps_;
+    std::unordered_map<uint64_t, BoundDescriptorView>     descriptor_views_;
+    std::atomic<uint64_t>            resource_barrier_count_{0ULL};
     uint64_t                         pm4_vs_pgm_va_        = 0;
     uint64_t                         pm4_ps_pgm_va_        = 0;
     uint64_t                         pm4_cs_pgm_va_        = 0;

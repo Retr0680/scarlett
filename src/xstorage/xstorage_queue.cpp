@@ -1,4 +1,5 @@
 #include "scarlett/xstorage/xstorage_queue.hpp"
+#include "scarlett/kernelx/sync_primitives.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -240,7 +241,9 @@ void XboxDirectStorageQueue::WorkerThreadLoop() {
             }
         } else if (item.kind == ItemKind::SetEvent) {
             if (item.event_handle && item.event_handle != INVALID_HANDLE_VALUE) {
-                SetEvent(item.event_handle);
+                if (!scarlett::kernelx::HLE_SetEvent(item.event_handle)) {
+                    SetEvent(item.event_handle);
+                }
             }
         } else {
             const auto& req = item.request;

@@ -81,6 +81,13 @@ extern "C" __attribute__((ms_abi)) int32_t Hle_CreateDXGIFactory1(const void* ri
 extern "C" __attribute__((ms_abi)) int32_t Hle_CreateDXGIFactory2(uint32_t flags, const void* riid, void** pp_factory);
 extern "C" __attribute__((ms_abi)) int32_t Hle_D3D12CreateDevice(void* p_adapter, const void* p_create_params, const void* riid, void** pp_device);
 extern "C" __attribute__((ms_abi)) int32_t HleMsAbi_D3D12XboxCreateDevice(void* p_adapter, const void* p_create_params, const void* riid, void** pp_device);
+extern "C" __attribute__((ms_abi)) HANDLE HleMsAbi_CreateThread(
+    LPSECURITY_ATTRIBUTES lpThreadAttributes,
+    SIZE_T dwStackSize,
+    LPTHREAD_START_ROUTINE lpStartAddress,
+    LPVOID lpParameter,
+    DWORD dwCreationFlags,
+    LPDWORD lpThreadId);
 class GuestThreadContext {
 public:
     GuestThreadContext(uint64_t thread_arena_base, scarlett::gx12::Gx12Context* gx12_ctx);

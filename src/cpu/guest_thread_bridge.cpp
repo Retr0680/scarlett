@@ -1,16 +1,20 @@
 #include "scarlett/cpu/guest_thread_bridge.hpp"
 #include "scarlett/kernelx/kernelx_mvp.hpp"
+#include "scarlett/kernelx/sync_primitives.hpp"
 #include <algorithm>
 #include <asm/prctl.h>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <thread>
 #include <time.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace scarlett::cpu {
@@ -19,8 +23,10 @@ namespace {
 
 thread_local HleBridgeStats* tl_stats = nullptr;
 thread_local scarlett::gx12::Gx12Context* tl_gx12_ctx = nullptr;
+thread_local uint64_t tl_arena_base       = 0ULL;
 thread_local uint64_t tl_next_guest_alloc = 0x020003000000ULL;
 thread_local uint64_t tl_next_com_arena   = 0x020002800000ULL;
+std::atomic<uint64_t> g_next_child_thread_offset{0x06000000ULL};
 
 #pragma pack(push, 8)
 struct GuestShaderBytecode {
@@ -96,6 +102,23 @@ struct GuestIndexBufferView {
     uint32_t size_in_bytes;
     uint32_t format;
 };
+
+struct GuestVertexBufferView {
+    uint64_t buffer_location;
+    uint32_t size_in_bytes;
+    uint32_t stride_in_bytes;
+};
+
+struct GuestConstantBufferViewDesc {
+    uint64_t buffer_location;
+    uint32_t size_in_bytes;
+    uint32_t pad;
+};
+
+struct GuestUnorderedAccessViewDesc {
+    uint32_t format;
+    uint32_t view_dimension;
+};
 #pragma pack(pop)
 
 struct GuestComHeader {
@@ -108,6 +131,9 @@ struct GuestComHeader {
 struct GuestFenceObject {
     GuestComHeader        header;
     std::atomic<uint64_t> completed_value;
+    std::mutex            waiter_mtx;
+    std::condition_variable waiter_cv;
+    std::vector<std::pair<uint64_t, HANDLE>> waiters;
 };
 
 struct GuestRootSignatureObject {
@@ -159,6 +185,7 @@ struct RecordedCmd {
         SetGraphicsRootTable,
         SetComputeRootTable,
         SetComputeRootConstants,
+        SetVb,
         SetIb,
         CopyResource,
         CopyBufferRegion,
@@ -172,6 +199,7 @@ struct RecordedCmd {
     GuestDescriptorHeapObject* srv_heap = nullptr;
     GuestDescriptorHeapObject* sampler_heap = nullptr;
     GuestIndexBufferView ib{};
+    std::vector<GuestVertexBufferView> vbs{};
     uint64_t src_va = 0;
     uint64_t dst_va = 0;
     uint64_t copy_bytes = 0;
@@ -234,6 +262,29 @@ extern "C" __attribute__((ms_abi)) int32_t Com_NotImplemented(void* self) {
     return 0;
 }
 
+void NotifyFenceWaiters(GuestFenceObject* fence, uint64_t new_value) {
+    if (!fence) return;
+    std::vector<HANDLE> to_signal;
+    {
+        std::scoped_lock lock(fence->waiter_mtx);
+        auto it = fence->waiters.begin();
+        while (it != fence->waiters.end()) {
+            if (it->first <= new_value) {
+                if (it->second) to_signal.push_back(it->second);
+                it = fence->waiters.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    fence->waiter_cv.notify_all();
+    for (HANDLE h : to_signal) {
+        if (!scarlett::kernelx::HLE_SetEvent(h)) {
+            SetEvent(h);
+        }
+    }
+}
+
 // ID3D12Fence vtable methods (Slot 7 = GetCompletedValue, Slot 8 = Signal, Slot 9 = SetEventOnCompletion)
 extern "C" __attribute__((ms_abi)) uint64_t Fence_GetCompletedValue(void* self) {
     auto* fence = static_cast<GuestFenceObject*>(self);
@@ -249,6 +300,7 @@ extern "C" __attribute__((ms_abi)) int32_t Fence_Signal(void* self, uint64_t val
     if (!fence) return static_cast<int32_t>(0x80070057U);
     fence->completed_value.store(value, std::memory_order_release);
     if (tl_stats) tl_stats->last_fence_value = value;
+    NotifyFenceWaiters(fence, value);
     std::fprintf(stdout, "[COM_VTBL] ID3D12Fence::Signal(Fence=0x%012llX, Value=%llu) -> Completed.\n",
                  static_cast<unsigned long long>(reinterpret_cast<uint64_t>(fence)),
                  static_cast<unsigned long long>(value));
@@ -256,16 +308,35 @@ extern "C" __attribute__((ms_abi)) int32_t Fence_Signal(void* self, uint64_t val
 }
 
 extern "C" __attribute__((ms_abi)) int32_t Fence_SetEventOnCompletion(void* self, uint64_t value, void* h_event) {
-    (void)h_event;
     auto* fence = static_cast<GuestFenceObject*>(self);
     if (tl_stats) ++tl_stats->com_fence_set_event_calls;
     if (!fence) return static_cast<int32_t>(0x80070057U);
-    const uint64_t cur = fence->completed_value.load(std::memory_order_acquire);
-    if (cur < value) {
-        fence->completed_value.store(value, std::memory_order_release);
+
+    bool already_done = false;
+    {
+        std::unique_lock lock(fence->waiter_mtx);
+        if (fence->completed_value.load(std::memory_order_acquire) >= value) {
+            already_done = true;
+        } else if (h_event != nullptr) {
+            fence->waiters.emplace_back(value, h_event);
+        } else {
+            fence->waiter_cv.wait(lock, [&] {
+                return fence->completed_value.load(std::memory_order_acquire) >= value;
+            });
+            already_done = true;
+        }
+    }
+
+    if (already_done && h_event != nullptr) {
+        if (!scarlett::kernelx::HLE_SetEvent(h_event)) {
+            SetEvent(h_event);
+        }
     }
     if (tl_stats) tl_stats->last_fence_value = value;
-    std::fprintf(stdout, "[COM_VTBL] ID3D12Fence::SetEventOnCompletion(Fence=0x%012llX, Value=%llu) -> Ready.\n", static_cast<unsigned long long>(reinterpret_cast<uint64_t>(fence)), static_cast<unsigned long long>(value));
+    std::fprintf(stdout, "[COM_VTBL] ID3D12Fence::SetEventOnCompletion(Fence=0x%012llX, Value=%llu, Done=%d) -> Registered.\n",
+                 static_cast<unsigned long long>(reinterpret_cast<uint64_t>(fence)),
+                 static_cast<unsigned long long>(value),
+                 already_done ? 1 : 0);
     return 0;
 }
 
@@ -290,6 +361,13 @@ extern "C" __attribute__((ms_abi)) int32_t Res_Map(void* self, uint32_t subresou
     if (!res || !pp_data) return static_cast<int32_t>(0x80070057U);
     *pp_data = reinterpret_cast<void*>(res->guest_va);
     return 0;
+}
+
+extern "C" __attribute__((ms_abi)) void Res_Unmap(void* self, uint32_t subresource, const void* written_range) {
+    (void)self;
+    (void)subresource;
+    (void)written_range;
+    std::atomic_thread_fence(std::memory_order_release);
 }
 
 extern "C" __attribute__((ms_abi)) uint64_t Res_GetGPUVirtualAddress(void* self) {
@@ -450,6 +528,17 @@ extern "C" __attribute__((ms_abi)) void CmdList_SetComputeRoot32BitConstants(
     cl->commands.push_back(std::move(cmd));
 }
 
+extern "C" __attribute__((ms_abi)) void CmdList_IASetVertexBuffers(
+    void* self, uint32_t start_slot, uint32_t num_views, const GuestVertexBufferView* p_views) {
+    auto* cl = static_cast<GuestCmdListObject*>(self);
+    if (!cl || !p_views || num_views == 0U) return;
+    RecordedCmd cmd{};
+    cmd.kind = RecordedCmd::Kind::SetVb;
+    cmd.a    = start_slot;
+    cmd.vbs.assign(p_views, p_views + num_views);
+    cl->commands.push_back(std::move(cmd));
+}
+
 extern "C" __attribute__((ms_abi)) void CmdList_IASetIndexBuffer(void* self, const GuestIndexBufferView* p_view) {
     auto* cl = static_cast<GuestCmdListObject*>(self);
     if (!cl || !p_view) return;
@@ -574,12 +663,32 @@ extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
         for (const auto& cmd : cl->commands) {
             if (cmd.kind == RecordedCmd::Kind::SetPso && cmd.pso) {
                 if (cmd.pso->is_compute) {
-                    q->gx12->SetComputeShaderMicrocode(cmd.pso->cs_isa);
+                    if (!cmd.pso->cs_isa.empty() && cmd.pso->cs_isa[0] == 0x07230203U) {
+                        (void)q->gx12->BindComputeShaderSpirv(cmd.pso->cs_isa);
+                    } else {
+                        q->gx12->SetComputeShaderMicrocode(cmd.pso->cs_isa);
+                    }
                 } else {
-                    q->gx12->SetGraphicsShaderMicrocode(cmd.pso->vs_isa, cmd.pso->ps_isa);
+                    if (!cmd.pso->vs_isa.empty() && !cmd.pso->ps_isa.empty() &&
+                        cmd.pso->vs_isa[0] == 0x07230203U && cmd.pso->ps_isa[0] == 0x07230203U) {
+                        (void)q->gx12->BindGraphicsShadersSpirv(cmd.pso->vs_isa, cmd.pso->ps_isa);
+                    } else {
+                        q->gx12->SetGraphicsShaderMicrocode(cmd.pso->vs_isa, cmd.pso->ps_isa);
+                    }
                 }
+            } else if (cmd.kind == RecordedCmd::Kind::SetRootSig) {
+                q->gx12->SetGraphicsRootSignature(reinterpret_cast<uint64_t>(cmd.root_sig));
+            } else if (cmd.kind == RecordedCmd::Kind::SetComputeRootSig) {
+                q->gx12->SetComputeRootSignature(reinterpret_cast<uint64_t>(cmd.root_sig));
+            } else if (cmd.kind == RecordedCmd::Kind::SetDescriptorHeaps) {
+                q->gx12->SetDescriptorHeaps(
+                    reinterpret_cast<uint64_t>(cmd.srv_heap),
+                    reinterpret_cast<uint64_t>(cmd.sampler_heap));
             } else if (cmd.kind == RecordedCmd::Kind::ResourceBarrier) {
-                std::atomic_thread_fence(std::memory_order_seq_cst);
+                (void)q->gx12->TransitionResourceState(
+                    cmd.dst_va,
+                    static_cast<D3D12_RESOURCE_STATES>(cmd.b),
+                    static_cast<D3D12_RESOURCE_STATES>(cmd.c));
                 if (tl_stats) {
                     tl_stats->last_barrier_type        = cmd.a;
                     tl_stats->last_barrier_resource_va = cmd.dst_va;
@@ -605,8 +714,12 @@ extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
                 }
             } else if (cmd.kind == RecordedCmd::Kind::SetGraphicsRootTable && cmd.gpu_desc_handle != 0ULL) {
                 const auto* entry = reinterpret_cast<const GuestDescriptorEntry*>(cmd.gpu_desc_handle);
-                const uint32_t slot = (entry->magic == 0x53525631U) ? entry->bindless_slot : 0U;
-                q->gx12->SetGraphicsRoot32BitConstants(cmd.a, 1U, &slot, 0U);
+                uint32_t slot = 0U;
+                if (entry->magic == 0x53525631U || entry->magic == 0x43425631U || entry->magic == 0x55415631U) {
+                    slot = entry->bindless_slot;
+                }
+                q->gx12->SetGraphicsRootDescriptorTable(cmd.a, cmd.gpu_desc_handle, slot);
+                slot = q->gx12->GetBoundGraphicsDescriptorSlot(cmd.a);
                 if (tl_stats) tl_stats->last_sgpr_bound_slot = slot;
                 std::fprintf(stdout, "[COM_VTBL] ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable(RootParam=%u, Desc=0x%012llX) -> SGPR[%u]=#%u\n",
                              cmd.a,
@@ -615,8 +728,12 @@ extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
                              slot);
             } else if (cmd.kind == RecordedCmd::Kind::SetComputeRootTable && cmd.gpu_desc_handle != 0ULL) {
                 const auto* entry = reinterpret_cast<const GuestDescriptorEntry*>(cmd.gpu_desc_handle);
-                const uint32_t slot = (entry->magic == 0x53525631U) ? entry->bindless_slot : 0U;
-                q->gx12->SetComputeRoot32BitConstants(cmd.a, 1U, &slot, 0U);
+                uint32_t slot = 0U;
+                if (entry->magic == 0x53525631U || entry->magic == 0x43425631U || entry->magic == 0x55415631U) {
+                    slot = entry->bindless_slot;
+                }
+                q->gx12->SetComputeRootDescriptorTable(cmd.a, cmd.gpu_desc_handle, slot);
+                slot = q->gx12->GetBoundComputeDescriptorSlot(cmd.a);
                 if (tl_stats) tl_stats->last_compute_sgpr_slot = slot;
                 std::fprintf(stdout, "[COM_VTBL] ID3D12GraphicsCommandList::SetComputeRootDescriptorTable(RootParam=%u, Desc=0x%012llX) -> CS_SGPR[%u]=#%u\n",
                              cmd.a,
@@ -631,6 +748,17 @@ extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
                     cmd.b);
                 std::fprintf(stdout, "[COM_VTBL] ID3D12GraphicsCommandList::SetComputeRoot32BitConstants(RootParam=%u, Words=%zu, Offset=%u)\n",
                              cmd.a, cmd.constants.size(), cmd.b);
+            } else if (cmd.kind == RecordedCmd::Kind::SetVb && !cmd.vbs.empty()) {
+                std::vector<D3D12_VERTEX_BUFFER_VIEW> views;
+                views.reserve(cmd.vbs.size());
+                for (const auto& vb : cmd.vbs) {
+                    views.push_back(D3D12_VERTEX_BUFFER_VIEW{
+                        .BufferLocation = vb.buffer_location,
+                        .SizeInBytes    = vb.size_in_bytes,
+                        .StrideInBytes  = vb.stride_in_bytes
+                    });
+                }
+                q->gx12->IASetVertexBuffers(cmd.a, static_cast<uint32_t>(views.size()), views.data());
             } else if (cmd.kind == RecordedCmd::Kind::SetIb) {
                 q->gx12->IASetIndexBuffer(
                     cmd.ib.buffer_location,
@@ -644,7 +772,7 @@ extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
             } else if (cmd.kind == RecordedCmd::Kind::Dispatch) {
                 std::vector<uint32_t> vgpr_inout(64, 0u);
                 (void)q->gx12->DispatchCompute(cmd.a, cmd.b, cmd.c, vgpr_inout);
-                std::fprintf(stdout, "[COM_VTBL] ID3D12GraphicsCommandList::Dispatch(%u, %u, %u) -> Executed on RTX 3060.\n",
+                std::fprintf(stdout, "[COM_VTBL] ID3D12GraphicsCommandList::Dispatch(%u, %u, %u) -> Executed on Gx12Context.\n",
                              cmd.a, cmd.b, cmd.c);
             }
         }
@@ -664,6 +792,7 @@ extern "C" __attribute__((ms_abi)) int32_t Queue_Signal(void* self, void* p_fenc
     }
     fence->completed_value.store(value, std::memory_order_release);
     if (tl_stats) tl_stats->last_fence_value = value;
+    NotifyFenceWaiters(fence, value);
     std::fprintf(stdout, "[COM_VTBL] ID3D12CommandQueue::Signal(Fence=0x%012llX, Value=%llu) -> Signaled.\n",
                  static_cast<unsigned long long>(reinterpret_cast<uint64_t>(fence)),
                  static_cast<unsigned long long>(value));
@@ -867,6 +996,7 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommandList(
     vtbl[32] = reinterpret_cast<uint64_t>(&CmdList_SetGraphicsRootDescriptorTable);
     vtbl[35] = reinterpret_cast<uint64_t>(&CmdList_SetComputeRoot32BitConstants);
     vtbl[43] = reinterpret_cast<uint64_t>(&CmdList_IASetIndexBuffer);
+    vtbl[44] = reinterpret_cast<uint64_t>(&CmdList_IASetVertexBuffers);
     vtbl[47] = reinterpret_cast<uint64_t>(&CmdList_CopyResource);
     vtbl[48] = reinterpret_cast<uint64_t>(&CmdList_CopyBufferRegion);
 
@@ -912,6 +1042,17 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateDescriptorHeap(
     heap->num_descriptors  = count;
     heap->increment_size   = sizeof(GuestDescriptorEntry);
     heap->table_base_va    = reinterpret_cast<uint64_t>(blk) + 0x400ULL;
+
+    if (dev->gx12) {
+        dev->gx12->RegisterDescriptorHeap(scarlett::gx12::DescriptorHeapRecord{
+            .handle_id       = reinterpret_cast<uint64_t>(heap),
+            .type            = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(p_desc->type),
+            .num_descriptors = count,
+            .cpu_start       = heap->table_base_va,
+            .gpu_start       = heap->table_base_va,
+            .increment_size  = sizeof(GuestDescriptorEntry)
+        });
+    }
 
     *pp_heap = heap;
     std::fprintf(stdout, "[COM_VTBL] ID3D12Device::CreateDescriptorHeap(Type=%u, Count=%u) -> HeapHandle=0x%012llX (Start=0x%012llX)\n",
@@ -960,6 +1101,9 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateRootSignature(
     rs->header.gx12      = dev->gx12;
     rs->blob_bytes       = blob_bytes;
     rs->blob_hash        = h;
+    if (dev->gx12) {
+        dev->gx12->RegisterRootSignature(reinterpret_cast<uint64_t>(rs), h, blob_bytes);
+    }
     *pp_root_sig         = rs;
     std::fprintf(stdout, "[COM_VTBL] ID3D12Device::CreateRootSignature(Blob=%zuB, Hash=0x%016llX) -> RootSigHandle=0x%012llX\n",
                  blob_bytes,
@@ -1004,6 +1148,28 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateFence(
     return 0;
 }
 
+extern "C" __attribute__((ms_abi)) void Dev_CreateConstantBufferView(
+    void* self,
+    const GuestConstantBufferViewDesc* p_desc,
+    uint64_t dest_descriptor_ptr) {
+    auto* dev = static_cast<GuestComHeader*>(self);
+    if (!dev || !dev->gx12 || !p_desc || dest_descriptor_ptr == 0ULL) return;
+
+    const uint32_t bindless_slot = dev->gx12->CreateConstantBufferView(
+        dest_descriptor_ptr, p_desc->buffer_location, p_desc->size_in_bytes);
+
+    auto* entry = reinterpret_cast<GuestDescriptorEntry*>(dest_descriptor_ptr);
+    entry->magic         = 0x43425631U; // 'CBV1'
+    entry->bindless_slot = bindless_slot;
+    entry->resource_va   = p_desc->buffer_location;
+    entry->byte_size     = p_desc->size_in_bytes;
+    std::fprintf(stdout, "[COM_VTBL] ID3D12Device::CreateConstantBufferView(GPU_VA=0x%012llX, Bytes=%u) -> BindlessSlot=#%u @ Desc=0x%012llX\n",
+                 static_cast<unsigned long long>(p_desc->buffer_location),
+                 p_desc->size_in_bytes,
+                 bindless_slot,
+                 static_cast<unsigned long long>(dest_descriptor_ptr));
+}
+
 extern "C" __attribute__((ms_abi)) void Dev_CreateShaderResourceView(
     void* self,
     void* p_resource,
@@ -1015,23 +1181,14 @@ extern "C" __attribute__((ms_abi)) void Dev_CreateShaderResourceView(
     if (!dev || !dev->gx12 || !res || dest_descriptor_ptr == 0ULL) return;
 
     const uint32_t view_dim = p_desc ? p_desc->view_dimension : 1U;
-    uint32_t bindless_slot = 0;
-    if (view_dim == 4U /* TEXTURE2D */) {
-        scarlett::gx12::Rdna2TextureDescriptor t_desc{};
-        t_desc.base_address_256b = static_cast<uint32_t>(res->guest_va >> 8);
-        const uint32_t w = std::max<uint32_t>(1U, res->width);
-        const uint32_t h = std::max<uint32_t>(1U, res->height);
-        t_desc.word2 = ((w - 1U) & 0x3FFFU) | (((h - 1U) & 0x3FFFU) << 14);
-        bindless_slot = dev->gx12->RegisterRdna2Texture(
-            t_desc,
-            reinterpret_cast<const void*>(res->guest_va),
-            static_cast<size_t>(res->size_bytes));
-    } else {
-        bindless_slot = dev->gx12->RegisterRdna2Buffer(
-            res->guest_va,
-            reinterpret_cast<const void*>(res->guest_va),
-            static_cast<size_t>(res->size_bytes));
-    }
+    const uint32_t bindless_slot = dev->gx12->CreateShaderResourceView(
+        dest_descriptor_ptr,
+        res->guest_va,
+        static_cast<size_t>(res->size_bytes),
+        view_dim == 4U,
+        std::max<uint32_t>(1U, res->width),
+        std::max<uint32_t>(1U, res->height),
+        p_desc ? static_cast<DXGI_FORMAT>(p_desc->format) : DXGI_FORMAT_R8G8B8A8_UNORM);
 
     auto* entry = reinterpret_cast<GuestDescriptorEntry*>(dest_descriptor_ptr);
     entry->magic         = 0x53525631U;
@@ -1041,6 +1198,34 @@ extern "C" __attribute__((ms_abi)) void Dev_CreateShaderResourceView(
     if (tl_stats) tl_stats->last_bound_srv_slot = bindless_slot;
     std::fprintf(stdout, "[COM_VTBL] ID3D12Device::CreateShaderResourceView(Dim=%u, GPU_VA=0x%012llX) -> BindlessSlot=#%u @ Desc=0x%012llX\n",
                  view_dim,
+                 static_cast<unsigned long long>(res->guest_va),
+                 bindless_slot,
+                 static_cast<unsigned long long>(dest_descriptor_ptr));
+}
+
+extern "C" __attribute__((ms_abi)) void Dev_CreateUnorderedAccessView(
+    void* self,
+    void* p_resource,
+    void* p_counter_resource,
+    const GuestUnorderedAccessViewDesc* p_desc,
+    uint64_t dest_descriptor_ptr) {
+    (void)p_counter_resource;
+    auto* dev = static_cast<GuestComHeader*>(self);
+    auto* res = static_cast<GuestResourceObject*>(p_resource);
+    if (!dev || !dev->gx12 || !res || dest_descriptor_ptr == 0ULL) return;
+
+    const uint32_t bindless_slot = dev->gx12->CreateUnorderedAccessView(
+        dest_descriptor_ptr,
+        res->guest_va,
+        static_cast<size_t>(res->size_bytes),
+        p_desc ? static_cast<DXGI_FORMAT>(p_desc->format) : DXGI_FORMAT_UNKNOWN);
+
+    auto* entry = reinterpret_cast<GuestDescriptorEntry*>(dest_descriptor_ptr);
+    entry->magic         = 0x55415631U; // 'UAV1'
+    entry->bindless_slot = bindless_slot;
+    entry->resource_va   = res->guest_va;
+    entry->byte_size     = res->size_bytes;
+    std::fprintf(stdout, "[COM_VTBL] ID3D12Device::CreateUnorderedAccessView(GPU_VA=0x%012llX) -> BindlessSlot=#%u @ Desc=0x%012llX\n",
                  static_cast<unsigned long long>(res->guest_va),
                  bindless_slot,
                  static_cast<unsigned long long>(dest_descriptor_ptr));
@@ -1082,6 +1267,7 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommittedResource(
     vtbl[1]  = reinterpret_cast<uint64_t>(&Com_AddRef);
     vtbl[2]  = reinterpret_cast<uint64_t>(&Com_Release);
     vtbl[8]  = reinterpret_cast<uint64_t>(&Res_Map);
+    vtbl[9]  = reinterpret_cast<uint64_t>(&Res_Unmap);
     vtbl[11] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Res_GetGPUVirtualAddress));
 
     res->header.lp_vtbl   = vtbl;
@@ -1093,6 +1279,18 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommittedResource(
     res->dimension        = p_desc->dimension;
     res->width            = static_cast<uint32_t>(p_desc->width);
     res->height           = p_desc->height;
+    if (dev->gx12) {
+        dev->gx12->RegisterCommittedResource(scarlett::gx12::CommittedResourceRecord{
+            .guest_va      = res_va,
+            .size_bytes    = static_cast<size_t>(raw_bytes),
+            .dimension     = static_cast<D3D12_RESOURCE_DIMENSION>(p_desc->dimension),
+            .width         = res->width,
+            .height        = res->height,
+            .format        = static_cast<DXGI_FORMAT>(p_desc->format),
+            .current_state = static_cast<D3D12_RESOURCE_STATES>(initial_state),
+            .bindless_slot = 0U
+        });
+    }
     *ppv_resource         = res;
     std::fprintf(stdout, "[COM_VTBL] ID3D12Device::CreateCommittedResource(Dim=%u, Bytes=%llu) -> ResHandle=0x%012llX (GPU_VA=0x%012llX)\n",
                  p_desc->dimension,
@@ -1171,7 +1369,9 @@ extern "C" __attribute__((ms_abi)) int32_t HleMsAbi_D3D12XboxCreateDevice(void* 
     vtbl[14] = reinterpret_cast<uint64_t>(&Dev_CreateDescriptorHeap);
     vtbl[15] = reinterpret_cast<uint64_t>(&Dev_GetDescriptorHandleIncrementSize);
     vtbl[16] = reinterpret_cast<uint64_t>(&Dev_CreateRootSignature);
+    vtbl[17] = reinterpret_cast<uint64_t>(&Dev_CreateConstantBufferView);
     vtbl[18] = reinterpret_cast<uint64_t>(&Dev_CreateShaderResourceView);
+    vtbl[19] = reinterpret_cast<uint64_t>(&Dev_CreateUnorderedAccessView);
     vtbl[27] = reinterpret_cast<uint64_t>(&Dev_CreateCommittedResource);
     vtbl[36] = reinterpret_cast<uint64_t>(&Dev_CreateFence);
 
@@ -1189,6 +1389,61 @@ extern "C" __attribute__((ms_abi)) int32_t HleMsAbi_D3D12XboxCreateDevice(void* 
     return 0;
 }
 } // namespace
+
+extern "C" __attribute__((ms_abi)) HANDLE HleMsAbi_CreateThread(
+    LPSECURITY_ATTRIBUTES /*lpThreadAttributes*/,
+    SIZE_T /*dwStackSize*/,
+    LPTHREAD_START_ROUTINE lpStartAddress,
+    LPVOID lpParameter,
+    DWORD dwCreationFlags,
+    LPDWORD lpThreadId) {
+    if (!lpStartAddress) return nullptr;
+
+    uint64_t arena_root = tl_arena_base;
+    if (arena_root == 0ULL) {
+        if (auto* vmem = scarlett::kernelx::GetGlobalUnifiedMemoryManager()) {
+            arena_root = reinterpret_cast<uint64_t>(vmem->GetArenaBase());
+        }
+    }
+    const uint64_t child_base = (arena_root != 0ULL)
+                              ? (arena_root + g_next_child_thread_offset.fetch_add(0x400000ULL, std::memory_order_relaxed))
+                              : 0ULL;
+    scarlett::gx12::Gx12Context* gx12 = tl_gx12_ctx;
+    HleBridgeStats* parent_stats = tl_stats;
+    const bool suspended = (dwCreationFlags & CREATE_SUSPENDED) != 0U;
+
+    DWORD tid = 0;
+    HANDLE h = scarlett::kernelx::CreateTrackedThreadHandle(
+        suspended,
+        [lpStartAddress, lpParameter, arena_root, child_base, gx12, parent_stats]() -> DWORD {
+            tl_arena_base = arena_root;
+            tl_gx12_ctx   = gx12;
+            tl_stats      = parent_stats;
+
+            uint64_t prev_gs = 0ULL;
+            std::unique_ptr<GuestThreadContext> child_ctx;
+            if (child_base != 0ULL) {
+                child_ctx = std::make_unique<GuestThreadContext>(child_base, gx12);
+                if (child_ctx->InitializeThreadEnvironment()) {
+                    tl_next_com_arena   = child_base + 0x200000ULL;
+                    tl_next_guest_alloc = child_base + 0x300000ULL;
+                    syscall(SYS_arch_prctl, ARCH_GET_GS, &prev_gs);
+                    syscall(SYS_arch_prctl, ARCH_SET_GS, child_ctx->teb_va());
+                }
+            }
+
+            const DWORD rc = lpStartAddress(lpParameter);
+
+            if (prev_gs != 0ULL) {
+                syscall(SYS_arch_prctl, ARCH_SET_GS, prev_gs);
+            }
+            return rc;
+        },
+        &tid);
+
+    if (lpThreadId) *lpThreadId = tid;
+    return h;
+}
 
 GuestThreadContext::GuestThreadContext(uint64_t thread_arena_base, scarlett::gx12::Gx12Context* gx12_ctx)
     : arena_base_(thread_arena_base), gx12_ctx_(gx12_ctx) {}
@@ -1238,8 +1493,11 @@ bool GuestThreadContext::InitializeThreadEnvironment() {
     teb->tls_array   = arena_base_ + 0x4000ULL;
     teb->peb_address = peb_va_;
 
-    tl_stats    = &stats_;
-    tl_gx12_ctx = gx12_ctx_;
+    tl_stats      = &stats_;
+    tl_gx12_ctx   = gx12_ctx_;
+    if (tl_arena_base == 0ULL && arena_base_ >= 0x020000000000ULL && arena_base_ < 0x030000000000ULL) {
+        tl_arena_base = 0x020000000000ULL;
+    }
     if (tl_next_com_arena == 0ULL) {
         tl_next_com_arena = arena_base_ + 0x800000ULL;
     }

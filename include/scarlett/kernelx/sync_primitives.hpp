@@ -1,7 +1,8 @@
 #pragma once
 #include "scarlett/win32_compat.hpp"
-#include <cstdint>
 #include <atomic>
+#include <cstdint>
+#include <functional>
 
 namespace scarlett::kernelx {
 
@@ -19,5 +20,50 @@ inline void CpuYield() noexcept {
     __asm__ __volatile__("pause" ::: "memory");
 #endif
 }
+
+// Win32 / KernelX Event, Wait, Thread, and CriticalSection HLE primitives
+HANDLE SCARLETT_MS_ABI HLE_CreateEventW(
+    LPSECURITY_ATTRIBUTES lpEventAttributes,
+    BOOL bManualReset,
+    BOOL bInitialState,
+    LPCWSTR lpName) noexcept;
+
+BOOL SCARLETT_MS_ABI HLE_SetEvent(HANDLE hEvent) noexcept;
+BOOL SCARLETT_MS_ABI HLE_ResetEvent(HANDLE hEvent) noexcept;
+
+DWORD SCARLETT_MS_ABI HLE_WaitForSingleObject(
+    HANDLE hHandle,
+    DWORD dwMilliseconds) noexcept;
+
+DWORD SCARLETT_MS_ABI HLE_WaitForSingleObjectEx(
+    HANDLE hHandle,
+    DWORD dwMilliseconds,
+    BOOL bAlertable) noexcept;
+
+DWORD SCARLETT_MS_ABI HLE_WaitForMultipleObjects(
+    DWORD nCount,
+    const HANDLE* lpHandles,
+    BOOL bWaitAll,
+    DWORD dwMilliseconds) noexcept;
+
+BOOL SCARLETT_MS_ABI HLE_CloseHandle(HANDLE hObject) noexcept;
+
+void SCARLETT_MS_ABI HLE_InitializeCriticalSection(LPCRITICAL_SECTION lpCriticalSection) noexcept;
+BOOL SCARLETT_MS_ABI HLE_InitializeCriticalSectionAndSpinCount(
+    LPCRITICAL_SECTION lpCriticalSection,
+    DWORD dwSpinCount) noexcept;
+void SCARLETT_MS_ABI HLE_EnterCriticalSection(LPCRITICAL_SECTION lpCriticalSection) noexcept;
+BOOL SCARLETT_MS_ABI HLE_TryEnterCriticalSection(LPCRITICAL_SECTION lpCriticalSection) noexcept;
+void SCARLETT_MS_ABI HLE_LeaveCriticalSection(LPCRITICAL_SECTION lpCriticalSection) noexcept;
+void SCARLETT_MS_ABI HLE_DeleteCriticalSection(LPCRITICAL_SECTION lpCriticalSection) noexcept;
+
+BOOL SCARLETT_MS_ABI HLE_GetExitCodeThread(HANDLE hThread, LPDWORD lpExitCode) noexcept;
+DWORD SCARLETT_MS_ABI HLE_ResumeThread(HANDLE hThread) noexcept;
+
+// Internal thread-handle registration used by GuestThreadContext / HLE_CreateThread
+HANDLE CreateTrackedThreadHandle(
+    bool suspended,
+    std::function<DWORD()> thread_entry,
+    DWORD* out_tid = nullptr);
 
 }
