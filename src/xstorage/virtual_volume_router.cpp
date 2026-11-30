@@ -29,6 +29,10 @@ void VirtualVolumeRouter::Initialize(const std::filesystem::path& game_package_r
         utf::ToUtf8(t_drive_root_.c_str()).c_str());
 }
 
+bool VirtualVolumeRouter::IsInitialized() noexcept {
+    return !g_drive_root_.empty() && !t_drive_root_.empty();
+}
+
 const char16_t* VirtualVolumeRouter::TranslateGuestPath(const char16_t* guest_path) noexcept {
     if (!guest_path) return nullptr;
 
@@ -39,10 +43,10 @@ const char16_t* VirtualVolumeRouter::TranslateGuestPath(const char16_t* guest_pa
         p += 4;
     }
 
-    if (p[0] != u'\0' && p[1] == u':' && (p[2] == u'\\' || p[2] == u'/')) {
+    if (p[0] != u'\0' && p[1] == u':' && (p[2] == u'\\' || p[2] == u'/' || p[2] == u'\0')) {
         char16_t drive = p[0];
         if (drive >= u'a' && drive <= u'z') drive = static_cast<char16_t>(drive - u'a' + u'A');
-        const char16_t* subpath = p + 3;
+        const char16_t* subpath = (p[2] == u'\0') ? (p + 2) : (p + 3);
 
         const std::u16string* target_root = nullptr;
         if (drive == u'G' || drive == u'D') {
@@ -69,6 +73,48 @@ const char16_t* VirtualVolumeRouter::TranslateGuestPath(const char16_t* guest_pa
     }
 
     return guest_path;
+}
+
+std::string VirtualVolumeRouter::TranslateGuestPathUtf8(std::string_view guest_path) {
+    if (guest_path.empty()) return {};
+
+    std::string_view p = guest_path;
+    if (p.size() >= 4 && p[0] == '\\' && (p[1] == '\\' || p[1] == '?') && p[2] == '?' && p[3] == '\\') {
+        p.remove_prefix(4);
+    }
+
+    if (p.size() >= 2 && p[1] == ':' && (p.size() == 2 || p[2] == '\\' || p[2] == '/')) {
+        char drive = p[0];
+        if (drive >= 'a' && drive <= 'z') drive = static_cast<char>(drive - 'a' + 'A');
+        const std::string_view subpath = (p.size() == 2) ? std::string_view{} : p.substr(3);
+
+        const std::u16string* target_root = nullptr;
+        if (drive == 'G' || drive == 'D') {
+            target_root = &g_drive_root_;
+        } else if (drive == 'T') {
+            target_root = &t_drive_root_;
+        } else if (drive == 'S') {
+            target_root = &s_drive_root_;
+        }
+
+        if (target_root && !target_root->empty()) {
+            std::string out = utf::ToUtf8(target_root->c_str());
+            for (char& c : out) {
+                if (c == '\\') c = '/';
+            }
+            out.reserve(out.size() + subpath.size());
+            for (char c : subpath) {
+                out.push_back((c == '\\') ? '/' : c);
+            }
+            return out;
+        }
+    }
+
+    std::string normalized(guest_path);
+    for (char& c : normalized) {
+        if (c == '\\') c = '/';
+    }
+    return normalized;
 }
 
 HANDLE SCARLETT_MS_ABI VirtualVolumeRouter::HLE_CreateFileW(

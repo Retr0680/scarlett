@@ -496,6 +496,20 @@ protected:
 
 class LinuxDxgiAdapterStub final : public LinuxComStubBase<IDXGIAdapter4> {};
 
+class LinuxD3D12FenceStub final : public LinuxComStubBase<ID3D12Fence> {
+public:
+    explicit LinuxD3D12FenceStub(UINT64 initial_value = 0ULL) noexcept : value_(initial_value) {}
+    UINT64 SCARLETT_MS_ABI GetCompletedValue() override {
+        return value_.load(std::memory_order_acquire);
+    }
+    HRESULT SCARLETT_MS_ABI Signal(UINT64 Value) override {
+        value_.store(Value, std::memory_order_release);
+        return S_OK;
+    }
+private:
+    std::atomic<UINT64> value_{0ULL};
+};
+
 class LinuxDescriptorHeapStub final : public LinuxComStubBase<ID3D12DescriptorHeap> {
 public:
     explicit LinuxDescriptorHeapStub(const D3D12_DESCRIPTOR_HEAP_DESC& desc) noexcept : desc_(desc) {}

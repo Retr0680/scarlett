@@ -1,5 +1,5 @@
-#include "scarlett/xgr/xtaskqueue.hpp"
 #pragma once
+#include "scarlett/xgr/xtaskqueue.hpp"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <cstdint>

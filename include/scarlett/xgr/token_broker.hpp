@@ -18,6 +18,10 @@ HRESULT SCARLETT_MS_ABI HLE_XUserGetTokenAndSignatureUtf16Async(
     const uint8_t* body,
     XAsyncBlock* async) noexcept;
 
+HRESULT SCARLETT_MS_ABI HLE_XUserGetTokenAndSignatureUtf16GetResultSize(
+    XAsyncBlock* async,
+    size_t* bufferSize) noexcept;
+
 HRESULT SCARLETT_MS_ABI HLE_XUserGetTokenAndSignatureUtf16Result(
     XAsyncBlock* async,
     size_t bufferSize,

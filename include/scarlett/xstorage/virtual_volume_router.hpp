@@ -9,6 +9,7 @@ namespace scarlett::xstorage {
 class VirtualVolumeRouter {
 public:
     static void Initialize(const std::filesystem::path& game_package_root);
+    [[nodiscard]] static bool IsInitialized() noexcept;
 
     static const char16_t* TranslateGuestPath(const char16_t* guest_path) noexcept;
     static std::string TranslateGuestPathUtf8(std::string_view guest_path);

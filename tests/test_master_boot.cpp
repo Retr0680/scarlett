@@ -5,12 +5,25 @@
 #include "scarlett/shader_lifter/dxil_spirv_compiler.hpp"
 #include "scarlett/loader/pe_xvc_loader.hpp"
 #include "scarlett/vmem/unified_memory.hpp"
+#include "scarlett/xstorage/virtual_volume_router.hpp"
+#include "scarlett/xstorage/xstorage_queue.hpp"
+#include "scarlett/xgr/xtaskqueue.hpp"
+#include "scarlett/xgr/xuser.hpp"
+#include "scarlett/xgr/token_broker.hpp"
+#include "scarlett/xgr/gamesave.hpp"
+#include "scarlett/xgr/gamesave_transaction.hpp"
 
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <string>
 #include <vector>
+
+#if defined(SCARLETT_HAS_ZLIB)
+#include <zlib.h>
+#endif
 
 namespace {
 
@@ -402,6 +415,364 @@ int main() {
                      cs_blocks.size(), spirv_compiler.IsAvailable() ? 1 : 0,
                      cs_spv.spirv_words.size(), vs_spv.spirv_words.size(), ps_spv.spirv_words.size());
     }
+
+    // 9. Verify VirtualVolumeRouter + DirectStorage-X Async Queue (File/Memory Reads & Fence Completion)
+    const std::filesystem::path storage_test_root =
+        std::filesystem::temp_directory_path() / ("scarlett_test_storage_" + std::to_string(GetCurrentThreadId()));
+    std::filesystem::remove_all(storage_test_root);
+    std::filesystem::create_directories(storage_test_root);
+
+    {
+        scarlett::xstorage::VirtualVolumeRouter::Initialize(storage_test_root);
+        assert(scarlett::xstorage::VirtualVolumeRouter::IsInitialized());
+
+        const std::string translated_g = scarlett::xstorage::VirtualVolumeRouter::TranslateGuestPathUtf8("G:\\assets\\mesh.bin");
+        const std::string translated_d = scarlett::xstorage::VirtualVolumeRouter::TranslateGuestPathUtf8("D:/data/level.pak");
+        const std::string translated_t = scarlett::xstorage::VirtualVolumeRouter::TranslateGuestPathUtf8("\\\\?\\T:\\save\\slot1.dat");
+        assert(translated_g.find("/assets/mesh.bin") != std::string::npos);
+        assert(translated_d.find("/data/level.pak") != std::string::npos);
+        assert(translated_t.find("/_title_scratch/save/slot1.dat") != std::string::npos);
+
+        // Create a guest file on G:\ and write test payload at offset 64
+        HANDLE wr_file = scarlett::xstorage::VirtualVolumeRouter::HLE_CreateFileW(
+            u"G:\\dstorage_asset.bin", GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(wr_file != INVALID_HANDLE_VALUE);
+
+        std::vector<uint8_t> disk_blob(256, 0x11U);
+        const char kFileMagic[] = "SCARLETT_DSTORAGE_FILE_PAYLOAD_OK";
+        std::memcpy(disk_blob.data() + 64, kFileMagic, sizeof(kFileMagic));
+        DWORD bytes_written = 0;
+        assert(WriteFile(wr_file, disk_blob.data(), static_cast<DWORD>(disk_blob.size()), &bytes_written, nullptr));
+        assert(bytes_written == disk_blob.size());
+        CloseHandle(wr_file);
+
+        HANDLE rd_file = scarlett::xstorage::VirtualVolumeRouter::HLE_CreateFileW(
+            u"G:\\dstorage_asset.bin", GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(rd_file != INVALID_HANDLE_VALUE);
+
+        // Map a 64 KB MEM_GRAPHICS destination page in the unified arena
+        const uint64_t ds_dst_va = arena_base + 0x04000000ULL;
+        constexpr size_t kDsRegionSize = scarlett::vmem::UnifiedMemoryManager::kGranularity64K;
+        constexpr uint32_t kDsFlags = scarlett::vmem::PageFlags::kPageReadWrite | scarlett::vmem::PageFlags::kPageGraphics;
+        auto ds_va_res   = vmem.ReserveVirtualRange(reinterpret_cast<void*>(ds_dst_va), kDsRegionSize, kDsRegionSize);
+        assert(ds_va_res.has_value());
+        auto ds_phys_res = vmem.AllocatePhysicalPages(kDsRegionSize, kDsRegionSize, kDsFlags);
+        assert(ds_phys_res.has_value());
+        auto ds_map_res  = vmem.MapVirtualPages(*ds_va_res, kDsRegionSize, *ds_phys_res, 0ULL, kDsFlags);
+        assert(ds_map_res.has_value());
+
+        auto* file_dst_ptr      = reinterpret_cast<uint8_t*>(ds_dst_va);
+        auto* mem_dst_ptr       = reinterpret_cast<uint8_t*>(ds_dst_va + 0x1000ULL);
+        auto* cancelled_dst_ptr = reinterpret_cast<uint8_t*>(ds_dst_va + 0x2000ULL);
+        auto* bcpack_dst_ptr    = reinterpret_cast<uint8_t*>(ds_dst_va + 0x3000ULL);
+        std::memset(cancelled_dst_ptr, 0xAAU, 64);
+
+        const uint8_t mem_src_buf[64] = {
+            0x53, 0x43, 0x41, 0x52, 0x4C, 0x45, 0x54, 0x54,
+            0x5F, 0x4D, 0x45, 0x4D, 0x5F, 0x4F, 0x4B, 0x00
+        };
+
+        // Split BC1 planes: 2 blocks (each 4B endpoints + 4B selectors = 8B)
+        const uint8_t bcpack_src[16] = {
+            0x01, 0x02, 0x03, 0x04, // block 0 endpoints
+            0x05, 0x06, 0x07, 0x08, // block 1 endpoints
+            0xA1, 0xA2, 0xA3, 0xA4, // block 0 selectors
+            0xB1, 0xB2, 0xB3, 0xB4  // block 1 selectors
+        };
+
+        scarlett::xstorage::XboxDirectStorageQueue ds_queue(64);
+        detail::LinuxD3D12FenceStub ds_fence(0ULL);
+
+        scarlett::xstorage::DStorageRequestXbox req_file{};
+        req_file.options_flags     = static_cast<uint32_t>(scarlett::xstorage::XboxCompressionFormat::None);
+        req_file.file_handle       = rd_file;
+        req_file.file_offset       = 64ULL;
+        req_file.compressed_size   = sizeof(kFileMagic);
+        req_file.uncompressed_size = sizeof(kFileMagic);
+        req_file.destination_va    = file_dst_ptr;
+        req_file.cancellation_tag  = 0x1001ULL;
+        ds_queue.EnqueueRequest(&req_file);
+
+        scarlett::xstorage::DStorageRequestXbox req_mem{};
+        req_mem.options_flags     = 0x100U | static_cast<uint32_t>(scarlett::xstorage::XboxCompressionFormat::None);
+        req_mem.file_handle       = INVALID_HANDLE_VALUE;
+        req_mem.memory_source     = mem_src_buf;
+        req_mem.compressed_size   = 16U;
+        req_mem.uncompressed_size = 16U;
+        req_mem.destination_va    = mem_dst_ptr;
+        req_mem.cancellation_tag  = 0x1002ULL;
+        ds_queue.EnqueueRequest(&req_mem);
+
+        scarlett::xstorage::DStorageRequestXbox req_bcpack{};
+        req_bcpack.options_flags     = 0x100U | static_cast<uint32_t>(scarlett::xstorage::XboxCompressionFormat::BCPack_BC1);
+        req_bcpack.file_handle       = INVALID_HANDLE_VALUE;
+        req_bcpack.memory_source     = bcpack_src;
+        req_bcpack.compressed_size   = sizeof(bcpack_src);
+        req_bcpack.uncompressed_size = sizeof(bcpack_src);
+        req_bcpack.destination_va    = bcpack_dst_ptr;
+        req_bcpack.cancellation_tag  = 0x1003ULL;
+        ds_queue.EnqueueRequest(&req_bcpack);
+
+        scarlett::xstorage::DStorageRequestXbox req_cancel{};
+        req_cancel.options_flags     = 0x100U;
+        req_cancel.file_handle       = INVALID_HANDLE_VALUE;
+        req_cancel.memory_source     = mem_src_buf;
+        req_cancel.compressed_size   = 16U;
+        req_cancel.uncompressed_size = 16U;
+        req_cancel.destination_va    = cancelled_dst_ptr;
+        req_cancel.cancellation_tag  = 0xDEAD0001ULL;
+        ds_queue.EnqueueRequest(&req_cancel);
+        ds_queue.CancelRequestsWithTag(0xFFFF0000ULL, 0xDEAD0000ULL);
+
+#if defined(SCARLETT_HAS_ZLIB)
+        auto* zlib_dst_ptr = reinterpret_cast<uint8_t*>(ds_dst_va + 0x4000ULL);
+        const char kZlibPlain[] = "SCARLETT_ZLIB_DIRECTSTORAGE_PAYLOAD_VERIFIED";
+        Bytef zcomp[128]{};
+        uLongf zcomp_len = sizeof(zcomp);
+        assert(::compress2(zcomp, &zcomp_len,
+                           reinterpret_cast<const Bytef*>(kZlibPlain),
+                           static_cast<uLong>(sizeof(kZlibPlain)),
+                           Z_BEST_SPEED) == Z_OK);
+        scarlett::xstorage::DStorageRequestXbox req_zlib{};
+        req_zlib.options_flags     = 0x100U | static_cast<uint32_t>(scarlett::xstorage::XboxCompressionFormat::Zlib);
+        req_zlib.file_handle       = INVALID_HANDLE_VALUE;
+        req_zlib.memory_source     = zcomp;
+        req_zlib.compressed_size   = static_cast<uint32_t>(zcomp_len);
+        req_zlib.uncompressed_size = sizeof(kZlibPlain);
+        req_zlib.destination_va    = zlib_dst_ptr;
+        req_zlib.cancellation_tag  = 0x1004ULL;
+        ds_queue.EnqueueRequest(&req_zlib);
+#endif
+
+        ds_queue.EnqueueSignal(&ds_fence, 42ULL);
+        ds_queue.Submit();
+        ds_queue.WaitForIdle();
+
+        assert(ds_fence.GetCompletedValue() == 42ULL);
+        assert(ds_queue.GetErrorCount() == 0U);
+        assert(ds_queue.GetCancelledRequestCount() == 1ULL);
+        assert(std::memcmp(file_dst_ptr, kFileMagic, sizeof(kFileMagic)) == 0);
+        assert(std::memcmp(mem_dst_ptr, mem_src_buf, 16) == 0);
+        assert(cancelled_dst_ptr[0] == 0xAAU);
+        assert(bcpack_dst_ptr[0] == 0x01 && bcpack_dst_ptr[4] == 0xA1);
+        assert(bcpack_dst_ptr[8] == 0x05 && bcpack_dst_ptr[12] == 0xB1);
+#if defined(SCARLETT_HAS_ZLIB)
+        assert(std::memcmp(zlib_dst_ptr, kZlibPlain, sizeof(kZlibPlain)) == 0);
+#endif
+
+        // Verify error tracking on invalid handle request (must not crash)
+        scarlett::xstorage::DStorageRequestXbox req_bad{};
+        req_bad.options_flags     = 0U;
+        req_bad.file_handle       = INVALID_HANDLE_VALUE;
+        req_bad.compressed_size   = 16U;
+        req_bad.uncompressed_size = 16U;
+        req_bad.destination_va    = file_dst_ptr;
+        req_bad.cancellation_tag  = 0xBAD0ULL;
+        ds_queue.EnqueueRequest(&req_bad);
+        ds_queue.EnqueueSignal(&ds_fence, 43ULL);
+        ds_queue.Submit();
+        ds_queue.WaitForIdle();
+        assert(ds_fence.GetCompletedValue() == 43ULL);
+        assert(ds_queue.GetErrorCount() == 1U);
+        const auto err_rec = ds_queue.RetrieveErrorRecord();
+        assert(err_rec.hr == E_HANDLE && err_rec.cancellation_tag == 0xBAD0ULL);
+
+        CloseHandle(rd_file);
+        std::fprintf(stdout, "[TEST] xstorage DirectStorage-X (Completed=%llu, Cancelled=%llu, Fence=%llu) Verified.\n\n",
+                     static_cast<unsigned long long>(ds_queue.GetCompletedRequestCount()),
+                     static_cast<unsigned long long>(ds_queue.GetCancelledRequestCount()),
+                     static_cast<unsigned long long>(ds_fence.GetCompletedValue()));
+    }
+
+    // 10. Verify XGR: XUser, GDK Auth Token Brokerage, & XGameSave Container Persistence
+    {
+        scarlett::xgr::XTaskQueueHandle queue = nullptr;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XTaskQueueCreate(
+            scarlett::xgr::XTaskQueueDispatchMode::Manual,
+            scarlett::xgr::XTaskQueueDispatchMode::Manual,
+            &queue)));
+        assert(queue != nullptr);
+
+        // 10a. XUser lifecycle
+        scarlett::xgr::XAsyncBlock user_async{};
+        user_async.queue = queue;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XUserAddAsync(0U, &user_async)));
+        assert(SUCCEEDED(scarlett::xgr::HLE_XAsyncGetStatus(&user_async, true)));
+
+        uint64_t user_handle = 0ULL;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XUserAddResult(&user_async, &user_handle)));
+        assert(user_handle != 0ULL);
+
+        uint64_t xuid = 0ULL;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XUserGetId(user_handle, &xuid)));
+        assert(xuid != 0ULL);
+
+        scarlett::xgr::XUserState ustate = scarlett::xgr::XUserState::SignedOut;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XUserGetState(user_handle, &ustate)));
+        assert(ustate == scarlett::xgr::XUserState::SignedIn);
+
+        char gamertag[64]{};
+        size_t gamertag_used = 0;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XUserGetGamertag(
+            user_handle, scarlett::xgr::XUserGamertagComponent::Classic, sizeof(gamertag), gamertag, &gamertag_used)));
+        assert(gamertag_used > 1 && std::strlen(gamertag) > 0);
+
+        bool has_priv = false;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XUserCheckPrivilege(user_handle, 0U, 254U, &has_priv, nullptr)));
+        assert(has_priv);
+
+        uint64_t dup_handle = 0ULL;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XUserDuplicateHandle(user_handle, &dup_handle)));
+        assert(dup_handle == user_handle);
+
+        // 10b. GDK Token Brokerage (request-bound JWT + signature)
+        auto fetch_token = [&](const char16_t* url, const uint8_t* body, size_t body_sz) {
+            scarlett::xgr::XAsyncBlock tok_async{};
+            tok_async.queue = queue;
+            assert(SUCCEEDED(scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Async(
+                user_handle, url, u"POST", u"Content-Type: application/json", body_sz, body, &tok_async)));
+            assert(SUCCEEDED(scarlett::xgr::HLE_XAsyncGetStatus(&tok_async, true)));
+
+            size_t tok_sz = 0;
+            assert(SUCCEEDED(scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16GetResultSize(&tok_async, &tok_sz)));
+            assert(tok_sz > sizeof(scarlett::xgr::XboxTokenAndSignature));
+
+            std::vector<uint8_t> buf(tok_sz, 0);
+            scarlett::xgr::XboxTokenAndSignature* tok_ptr = nullptr;
+            size_t used = 0;
+            assert(SUCCEEDED(scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Result(
+                &tok_async, buf.size(), buf.data(), &tok_ptr, &used)));
+            assert(tok_ptr != nullptr && used == tok_sz);
+            return std::pair<std::string, std::string>{
+                scarlett::utf::ToUtf8(tok_ptr->token),
+                scarlett::utf::ToUtf8(tok_ptr->signature)
+            };
+        };
+
+        const uint8_t body_a[] = "{\"op\":\"sync\"}";
+        const uint8_t body_b[] = "{\"op\":\"commit\"}";
+        auto [tok_a, sig_a] = fetch_token(u"https://title.xboxlive.com/profile", body_a, sizeof(body_a) - 1);
+        auto [tok_b, sig_b] = fetch_token(u"https://title.xboxlive.com/profile", body_b, sizeof(body_b) - 1);
+        assert(tok_a.starts_with("XBL3.0 x=scarlett;"));
+        assert(!sig_a.empty() && !sig_b.empty());
+        assert(tok_a != tok_b && sig_a != sig_b);
+
+        // 10c. XGameSave Provider, Container Create/Update/Delete/Enumerate/Read/Quota
+        scarlett::xgr::XAsyncBlock save_init_async{};
+        save_init_async.queue = queue;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveInitializeProviderAsync(
+            reinterpret_cast<const char*>(static_cast<uintptr_t>(user_handle)),
+            "00000000-0000-0000-0000-0000SCARLETT",
+            0,
+            &save_init_async)));
+        assert(SUCCEEDED(scarlett::xgr::HLE_XAsyncGetStatus(&save_init_async, true)));
+
+        scarlett::xgr::XboxGameSaveProviderHandle save_provider = nullptr;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveInitializeProviderResult(&save_init_async, &save_provider)));
+        assert(save_provider != nullptr);
+
+        scarlett::xgr::XboxGameSaveContainerHandle container = nullptr;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveCreateContainer(save_provider, "SaveSlot0", &container)));
+        assert(container != nullptr);
+
+        // Write blobs atomically
+        scarlett::xgr::XboxGameSaveUpdateHandle upd1 = nullptr;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveCreateUpdate(save_provider, "SaveSlot0", &upd1)));
+        const uint8_t profile_bytes[]  = {'S', 'C', 'A', 'R', 1, 2, 3, 4};
+        const uint8_t settings_bytes[] = {'{', '"', 'v', '"', ':', '1', '}'};
+        const uint8_t temp_bytes[]     = {0xDE, 0xAD, 0xBE, 0xEF};
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveSubmitBlobWrite(upd1, "profile.bin", profile_bytes, sizeof(profile_bytes))));
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveSubmitBlobWrite(upd1, "temp.bin", temp_bytes, sizeof(temp_bytes))));
+        scarlett::xgr::XAsyncBlock upd1_async{};
+        upd1_async.queue = queue;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveSubmitUpdateAsync(upd1, &upd1_async)));
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveSubmitUpdateResult(&upd1_async)));
+        scarlett::xgr::HLE_XGameSaveCloseUpdate(upd1);
+
+        // Second transaction: write settings.json and delete temp.bin
+        scarlett::xgr::XboxGameSaveUpdateHandle upd2 = nullptr;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveCreateUpdate(save_provider, "SaveSlot0", &upd2)));
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveSubmitBlobWrite(upd2, "settings.json", settings_bytes, sizeof(settings_bytes))));
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveSubmitBlobDelete(upd2, "temp.bin")));
+        scarlett::xgr::XAsyncBlock upd2_async{};
+        upd2_async.queue = queue;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveSubmitUpdateAsync(upd2, &upd2_async)));
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveSubmitUpdateResult(&upd2_async)));
+        scarlett::xgr::HLE_XGameSaveCloseUpdate(upd2);
+
+        // Enumerate containers and blobs
+        struct EnumStats { uint32_t count = 0; uint64_t bytes = 0; uint32_t blobs = 0; } cstats;
+        auto container_cb = [](const scarlett::xgr::XboxGameSaveContainerInfo* info, void* ctx) SCARLETT_MS_ABI -> bool {
+            auto* st = static_cast<EnumStats*>(ctx);
+            if (std::string(info->name) == "SaveSlot0") {
+                ++st->count;
+                st->blobs = info->blob_count;
+                st->bytes = info->total_size;
+            }
+            return true;
+        };
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveEnumerateContainerInfo(save_provider, &cstats, container_cb)));
+        assert(cstats.count == 1U && cstats.blobs == 2U && cstats.bytes == sizeof(profile_bytes) + sizeof(settings_bytes));
+
+        std::vector<std::string> found_blobs;
+        auto blob_cb = [](const scarlett::xgr::XboxGameSaveBlobInfo* info, void* ctx) SCARLETT_MS_ABI -> bool {
+            static_cast<std::vector<std::string>*>(ctx)->push_back(info->name);
+            return true;
+        };
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveEnumerateBlobInfo(container, &found_blobs, blob_cb)));
+        assert(found_blobs.size() == 2U);
+
+        // Read blobs back and verify byte-for-byte persistence
+        const char* read_names[2] = {"profile.bin", "settings.json"};
+        scarlett::xgr::XAsyncBlock read_async{};
+        read_async.queue = queue;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveReadBlobDataAsync(container, read_names, 2, &read_async)));
+        assert(SUCCEEDED(scarlett::xgr::HLE_XAsyncGetStatus(&read_async, true)));
+
+        size_t read_buf_sz = 0;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveReadBlobDataGetResultSize(&read_async, &read_buf_sz)));
+        assert(read_buf_sz > 0);
+        std::vector<uint8_t> read_buf(read_buf_sz, 0);
+        uint32_t read_count = 0;
+        auto* blob_out = reinterpret_cast<scarlett::xgr::XboxGameSaveBlobData*>(read_buf.data());
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveReadBlobDataResult(
+            &read_async, read_buf.size(), blob_out, &read_count)));
+        assert(read_count == 2U);
+        assert(std::string(blob_out[0].info.name) == "profile.bin" && blob_out[0].info.size == sizeof(profile_bytes));
+        assert(std::memcmp(blob_out[0].data, profile_bytes, sizeof(profile_bytes)) == 0);
+        assert(std::string(blob_out[1].info.name) == "settings.json" && blob_out[1].info.size == sizeof(settings_bytes));
+        assert(std::memcmp(blob_out[1].data, settings_bytes, sizeof(settings_bytes)) == 0);
+
+        // Quota check
+        scarlett::xgr::XAsyncBlock quota_async{};
+        quota_async.queue = queue;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveGetRemainingQuotaAsync(save_provider, &quota_async)));
+        assert(SUCCEEDED(scarlett::xgr::HLE_XAsyncGetStatus(&quota_async, true)));
+        int64_t remaining_quota = 0;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveGetRemainingQuotaResult(&quota_async, &remaining_quota)));
+        assert(remaining_quota == (256LL * 1024LL * 1024LL) - static_cast<int64_t>(sizeof(profile_bytes) + sizeof(settings_bytes)));
+
+        // Delete container & verify removal
+        scarlett::xgr::XAsyncBlock del_async{};
+        del_async.queue = queue;
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveDeleteContainerAsync(save_provider, "SaveSlot0", &del_async)));
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveDeleteContainerResult(&del_async)));
+
+        EnumStats cstats_after{};
+        assert(SUCCEEDED(scarlett::xgr::HLE_XGameSaveEnumerateContainerInfo(save_provider, &cstats_after, container_cb)));
+        assert(cstats_after.count == 0U);
+
+        scarlett::xgr::HLE_XGameSaveCloseContainer(container);
+        scarlett::xgr::HLE_XGameSaveCloseProvider(save_provider);
+        scarlett::xgr::HLE_XUserCloseHandle(dup_handle);
+        scarlett::xgr::HLE_XUserCloseHandle(user_handle);
+        scarlett::xgr::HLE_XTaskQueueCloseHandle(queue);
+
+        std::fprintf(stdout, "[TEST] XGR (XUser=%s, XUID=0x%016llX, TokenBroker=OK, GameSavePersistence=OK) Verified.\n\n",
+                     gamertag, static_cast<unsigned long long>(xuid));
+    }
+
+    std::filesystem::remove_all(storage_test_root);
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;

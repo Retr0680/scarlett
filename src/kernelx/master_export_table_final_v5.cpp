@@ -3,6 +3,7 @@
 #include "scarlett/kernelx/registry_spoof.hpp"
 #include "scarlett/xstorage/virtual_volume_router.hpp"
 #include "scarlett/xgr/xtaskqueue.hpp"
+#include "scarlett/xgr/xuser.hpp"
 #include "scarlett/xgr/gameinput_hle.hpp"
 #include "scarlett/xgr/security.hpp"
 #include "scarlett/xgr/gamesave.hpp"
@@ -55,13 +56,33 @@ static const ExportEntry kMasterExports[] = {
     {"xgameruntime.dll", "XAsyncGetResult",                      reinterpret_cast<void*>(&scarlett::xgr::HLE_XAsyncGetResult)},
     {"xgameruntime.dll", "XUserAddAsync",                        reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserAddAsync)},
     {"xgameruntime.dll", "XUserAddResult",                       reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserAddResult)},
-    {"xgameruntime.dll", "XUserGetTokenAndSignatureUtf16Async",  reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Async)},
-    {"xgameruntime.dll", "XUserGetTokenAndSignatureUtf16Result", reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Result)},
+    {"xgameruntime.dll", "XUserCloseHandle",                     reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserCloseHandle)},
+    {"xgameruntime.dll", "XUserDuplicateHandle",                 reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserDuplicateHandle)},
+    {"xgameruntime.dll", "XUserGetId",                           reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserGetId)},
+    {"xgameruntime.dll", "XUserGetState",                        reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserGetState)},
+    {"xgameruntime.dll", "XUserGetGamertag",                     reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserGetGamertag)},
+    {"xgameruntime.dll", "XUserCheckPrivilege",                  reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserCheckPrivilege)},
+    {"xgameruntime.dll", "XUserGetTokenAndSignatureUtf16Async",         reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Async)},
+    {"xgameruntime.dll", "XUserGetTokenAndSignatureUtf16GetResultSize", reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16GetResultSize)},
+    {"xgameruntime.dll", "XUserGetTokenAndSignatureUtf16Result",        reinterpret_cast<void*>(&scarlett::xgr::HLE_XUserGetTokenAndSignatureUtf16Result)},
     {"xgameruntime.dll", "XStoreQueryGameLicenseAsync",          reinterpret_cast<void*>(&scarlett::xgr::HLE_XStoreQueryGameLicenseAsync)},
     {"xgameruntime.dll", "XStoreQueryGameLicenseResult",         reinterpret_cast<void*>(&scarlett::xgr::HLE_XStoreQueryGameLicenseResult)},
     {"xgameruntime.dll", "XGameSaveInitializeProviderAsync",     reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveInitializeProviderAsync)},
     {"xgameruntime.dll", "XGameSaveInitializeProviderResult",    reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveInitializeProviderResult)},
     {"xgameruntime.dll", "XGameSaveCloseProvider",               reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveCloseProvider)},
+    {"xgameruntime.dll", "XGameSaveGetRemainingQuotaAsync",      reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveGetRemainingQuotaAsync)},
+    {"xgameruntime.dll", "XGameSaveGetRemainingQuotaResult",     reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveGetRemainingQuotaResult)},
+    {"xgameruntime.dll", "XGameSaveCreateContainer",             reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveCreateContainer)},
+    {"xgameruntime.dll", "XGameSaveCloseContainer",              reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveCloseContainer)},
+    {"xgameruntime.dll", "XGameSaveDeleteContainerAsync",        reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveDeleteContainerAsync)},
+    {"xgameruntime.dll", "XGameSaveDeleteContainerResult",       reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveDeleteContainerResult)},
+    {"xgameruntime.dll", "XGameSaveReadBlobDataAsync",           reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveReadBlobDataAsync)},
+    {"xgameruntime.dll", "XGameSaveReadBlobDataGetResultSize",   reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveReadBlobDataGetResultSize)},
+    {"xgameruntime.dll", "XGameSaveReadBlobDataResult",          reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveReadBlobDataResult)},
+    {"xgameruntime.dll", "XGameSaveEnumerateContainerInfo",      reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveEnumerateContainerInfo)},
+    {"xgameruntime.dll", "XGameSaveEnumerateContainerInfoByName",reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveEnumerateContainerInfoByName)},
+    {"xgameruntime.dll", "XGameSaveEnumerateBlobInfo",           reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveEnumerateBlobInfo)},
+    {"xgameruntime.dll", "XGameSaveEnumerateBlobInfoByName",     reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveEnumerateBlobInfoByName)},
     {"xgameruntime.dll", "XGameSaveCreateUpdate",                reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveCreateUpdate)},
     {"xgameruntime.dll", "XGameSaveSubmitBlobWrite",             reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveSubmitBlobWrite)},
     {"xgameruntime.dll", "XGameSaveSubmitBlobDelete",            reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameSaveSubmitBlobDelete)},

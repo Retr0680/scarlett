@@ -61,6 +61,7 @@ endif()
 # -----------------------------------------------------------------------------
 find_package(Vulkan REQUIRED)
 find_package(SDL3 REQUIRED)
+find_package(ZLIB QUIET)
 add_library(scarlett_runtime STATIC
     src/loader/pe_mapper.cpp
     src/pal/linux/unified_memory_linux.cpp
@@ -76,6 +77,7 @@ add_library(scarlett_runtime STATIC
     src/kernelx/plm_lifecycle.cpp
     src/kernelx/master_export_table_final_v5.cpp
     src/xgr/xtaskqueue.cpp
+    src/xgr/xuser.cpp
     src/xgr/gameinput_hle.cpp
     src/xgr/security.cpp
     src/xgr/gamesave.cpp
@@ -109,6 +111,10 @@ target_include_directories(scarlett_runtime PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/vma"  # <--- Added line
 )
 target_link_libraries(scarlett_runtime PUBLIC pthread dl Vulkan::Vulkan SDL3::SDL3)
+if(ZLIB_FOUND)
+    target_link_libraries(scarlett_runtime PUBLIC ZLIB::ZLIB)
+    target_compile_definitions(scarlett_runtime PUBLIC SCARLETT_HAS_ZLIB=1)
+endif()
 
 # -----------------------------------------------------------------------------
 # Executables

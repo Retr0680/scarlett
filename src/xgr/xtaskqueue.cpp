@@ -32,6 +32,11 @@ HRESULT SCARLETT_MS_ABI HLE_XTaskQueueCreate(
 void SCARLETT_MS_ABI HLE_XTaskQueueCloseHandle(XTaskQueueHandle queue) {
     if (!queue || queue == &g_default_process_queue) return;
     if (queue->ref_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        {
+            std::scoped_lock lock(queue->mtx);
+            queue->terminated = true;
+        }
+        queue->cv.notify_all();
         delete queue;
     }
 }
@@ -93,6 +98,11 @@ void CompleteAsyncBlock(
     XAsyncBlock* async, HRESULT result, const void* payload, uint32_t payload_size) {
     if (!async) return;
 
+    if (async->internal_payload) {
+        HeapFree(GetProcessHeap(), 0, async->internal_payload);
+        async->internal_payload = nullptr;
+    }
+
     async->internal_status    = result;
     async->internal_result_sz = payload_size;
     if (payload && payload_size > 0) {
@@ -148,19 +158,6 @@ HRESULT SCARLETT_MS_ABI HLE_XAsyncGetResult(
         asyncBlock->internal_payload = nullptr;
     }
     return S_OK;
-}
-
-HRESULT SCARLETT_MS_ABI HLE_XUserAddAsync(uint32_t /*options*/, XAsyncBlock* async) {
-    if (!async) return E_INVALIDARG;
-    std::atomic_ref<uintptr_t>(async->internal_state).store(0, std::memory_order_relaxed);
-
-    const uint64_t synthetic_user_handle = 0x0000000100000001ULL;
-    CompleteAsyncBlock(async, S_OK, &synthetic_user_handle, sizeof(synthetic_user_handle));
-    return S_OK;
-}
-
-HRESULT SCARLETT_MS_ABI HLE_XUserAddResult(XAsyncBlock* async, uint64_t* newUserHandle) {
-    return HLE_XAsyncGetResult(async, nullptr, sizeof(uint64_t), newUserHandle, nullptr);
 }
 
 }
