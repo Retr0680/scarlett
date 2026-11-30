@@ -1431,6 +1431,313 @@ int main() {
         std::fprintf(stdout, "\n");
     }
 
+    // ---------------------------------------------------------
+    // 14. D3D12X Texture2D SRV + Sampler + Custom RTV/DSV & Depth Test Pipeline
+    // ---------------------------------------------------------
+    {
+        scarlett::shader_lifter::DxilSpirvCompiler dxc14;
+        if (dxc14.IsAvailable()) {
+            const std::string vs14_hlsl = R"(
+                struct VSIn {
+                    float4 pos : POSITION;
+                    float2 uv  : TEXCOORD0;
+                };
+                struct VSOut {
+                    float4 pos : SV_Position;
+                    float2 uv  : TEXCOORD0;
+                };
+                VSOut main(VSIn i) {
+                    VSOut o;
+                    o.pos = i.pos;
+                    o.uv  = i.uv;
+                    return o;
+                }
+            )";
+            const std::string ps14_hlsl = R"(
+                Texture2D<float4> tex0 : register(t0);
+                SamplerState samp0 : register(s0);
+                struct PSIn {
+                    float4 pos : SV_Position;
+                    float2 uv  : TEXCOORD0;
+                };
+                float4 main(PSIn i) : SV_Target0 {
+                    return tex0.Sample(samp0, i.uv);
+                }
+            )";
+            const auto vs14_dxil = dxc14.CompileHlslToDxil(vs14_hlsl, L"main", L"vs_6_0");
+            const auto ps14_dxil = dxc14.CompileHlslToDxil(ps14_hlsl, L"main", L"ps_6_0");
+            assert(vs14_dxil.success && ps14_dxil.success);
+
+            auto run_stage14_pipeline = [&](bool enable_vulkan_offscreen) {
+                scarlett::gx12::Gx12Context ctx14;
+                assert(SUCCEEDED(ctx14.Initialize(arena_base, &dev_params)));
+
+                scarlett::gx12::ScarlettDisplayEngine display14;
+                if (enable_vulkan_offscreen) {
+                    assert(SUCCEEDED(display14.InitializeOffscreenVulkan(256U, 256U)));
+                    ctx14.AttachDisplayEngine(&display14);
+                }
+
+                scarlett::cpu::GuestThreadContext thread14(arena_base + 0x03400000ULL, &ctx14);
+                assert(thread14.InitializeThreadEnvironment());
+
+                void* dev = nullptr;
+                assert(scarlett::cpu::HleMsAbi_D3D12XboxCreateDevice(nullptr, nullptr, nullptr, &dev) == 0);
+                const auto* dev_vtbl = *reinterpret_cast<const uint64_t* const*>(dev);
+
+                using FnCreateQueue   = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+                using FnCreateAlloc   = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, void**);
+                using FnCreateGfxPso  = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+                using FnCreateCmdList = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, void*, void*, const void*, void**);
+                using FnCreateHeap    = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+                using FnGetIncSize    = uint32_t (__attribute__((ms_abi)) *)(void*, uint32_t);
+                using FnCreateRootSig = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, size_t, const void*, void**);
+                using FnCreateSrv     = void (__attribute__((ms_abi)) *)(void*, void*, const void*, uint64_t);
+                using FnCreateRtv     = void (__attribute__((ms_abi)) *)(void*, void*, const void*, uint64_t);
+                using FnCreateDsv     = void (__attribute__((ms_abi)) *)(void*, void*, const void*, uint64_t);
+                using FnCreateSampler = void (__attribute__((ms_abi)) *)(void*, const void*, uint64_t);
+                using FnCreateRes     = int32_t (__attribute__((ms_abi)) *)(void*, const void*, uint32_t, const void*, uint32_t, const void*, const void*, void**);
+                using FnResMap        = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, const void*, void**);
+                using FnResUnmap      = void (__attribute__((ms_abi)) *)(void*, uint32_t, const void*);
+                using FnResVa         = uint64_t (__attribute__((ms_abi)) *)(void*);
+                using FnHeapStart     = uint64_t* (__attribute__((ms_abi)) *)(void*, uint64_t*);
+
+                void* queue = nullptr; void* alloc = nullptr; void* root_sig = nullptr;
+                void* srv_heap = nullptr; void* samp_heap = nullptr; void* rtv_heap = nullptr; void* dsv_heap = nullptr;
+                assert(reinterpret_cast<FnCreateQueue>(static_cast<uintptr_t>(dev_vtbl[8]))(dev, nullptr, nullptr, &queue) == 0);
+                assert(reinterpret_cast<FnCreateAlloc>(static_cast<uintptr_t>(dev_vtbl[9]))(dev, 0U, nullptr, &alloc) == 0);
+                const uint8_t root_blob[16] = {14, 15, 16, 17};
+                assert(reinterpret_cast<FnCreateRootSig>(static_cast<uintptr_t>(dev_vtbl[16]))(dev, 0U, root_blob, sizeof(root_blob), nullptr, &root_sig) == 0);
+
+                struct { uint32_t type, num_desc, flags, node_mask; } srv_hd{0U, 4U, 1U, 0U};
+                struct { uint32_t type, num_desc, flags, node_mask; } samp_hd{1U, 2U, 1U, 0U};
+                struct { uint32_t type, num_desc, flags, node_mask; } rtv_hd{2U, 2U, 0U, 0U};
+                struct { uint32_t type, num_desc, flags, node_mask; } dsv_hd{3U, 2U, 0U, 0U};
+                assert(reinterpret_cast<FnCreateHeap>(static_cast<uintptr_t>(dev_vtbl[14]))(dev, &srv_hd, nullptr, &srv_heap) == 0);
+                assert(reinterpret_cast<FnCreateHeap>(static_cast<uintptr_t>(dev_vtbl[14]))(dev, &samp_hd, nullptr, &samp_heap) == 0);
+                assert(reinterpret_cast<FnCreateHeap>(static_cast<uintptr_t>(dev_vtbl[14]))(dev, &rtv_hd, nullptr, &rtv_heap) == 0);
+                assert(reinterpret_cast<FnCreateHeap>(static_cast<uintptr_t>(dev_vtbl[14]))(dev, &dsv_hd, nullptr, &dsv_heap) == 0);
+                const uint32_t inc_sz = reinterpret_cast<FnGetIncSize>(static_cast<uintptr_t>(dev_vtbl[15]))(dev, 0U);
+
+                auto get_heap_starts = [](void* h, uint64_t& cpu_s, uint64_t& gpu_s) {
+                    const auto* hv = *reinterpret_cast<const uint64_t* const*>(h);
+                    reinterpret_cast<FnHeapStart>(static_cast<uintptr_t>(hv[9]))(h, &cpu_s);
+                    reinterpret_cast<FnHeapStart>(static_cast<uintptr_t>(hv[10]))(h, &gpu_s);
+                };
+                uint64_t srv_cpu = 0, srv_gpu = 0, samp_cpu = 0, samp_gpu = 0, rtv_cpu = 0, rtv_gpu = 0, dsv_cpu = 0, dsv_gpu = 0;
+                get_heap_starts(srv_heap, srv_cpu, srv_gpu);
+                get_heap_starts(samp_heap, samp_cpu, samp_gpu);
+                get_heap_starts(rtv_heap, rtv_cpu, rtv_gpu);
+                get_heap_starts(dsv_heap, dsv_cpu, dsv_gpu);
+
+                struct {
+                    void* rs;
+                    struct { const void* code; size_t len; } vs, ps, ds, hs, gs;
+                } gfx_desc{
+                    root_sig,
+                    {vs14_dxil.container_bytes.data(), vs14_dxil.container_bytes.size()},
+                    {ps14_dxil.container_bytes.data(), ps14_dxil.container_bytes.size()},
+                    {}, {}, {}
+                };
+                void* gfx_pso = nullptr;
+                assert(reinterpret_cast<FnCreateGfxPso>(static_cast<uintptr_t>(dev_vtbl[10]))(dev, &gfx_desc, nullptr, &gfx_pso) == 0);
+
+                // Resources: VB, IB, Texture2D SRV #0 (magenta), Texture2D SRV #1 (lime), Custom RTV (256x256 BGRA8), Custom DSV (256x256 D32F)
+                struct {
+                    uint32_t dimension; uint64_t alignment; uint64_t width; uint32_t height;
+                    uint16_t depth; uint16_t mips; uint32_t format;
+                } vb_desc{1U, 0ULL, 512ULL, 1U, 1U, 1U, 0U},
+                  ib_desc{1U, 0ULL, 256ULL, 1U, 1U, 1U, 0U},
+                  tex_desc{3U, 0ULL, 4ULL, 4U, 1U, 1U, static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM)},
+                  rtv_desc{3U, 0ULL, 256ULL, 256U, 1U, 1U, static_cast<uint32_t>(DXGI_FORMAT_B8G8R8A8_UNORM)},
+                  dsv_desc{3U, 0ULL, 256ULL, 256U, 1U, 1U, static_cast<uint32_t>(DXGI_FORMAT_D32_FLOAT)};
+
+                void *vb_res = nullptr, *ib_res = nullptr, *tex0_res = nullptr, *tex1_res = nullptr, *rtv_res = nullptr, *dsv_res = nullptr;
+                assert(reinterpret_cast<FnCreateRes>(static_cast<uintptr_t>(dev_vtbl[27]))(dev, nullptr, 0U, &vb_desc, 0U, nullptr, nullptr, &vb_res) == 0);
+                assert(reinterpret_cast<FnCreateRes>(static_cast<uintptr_t>(dev_vtbl[27]))(dev, nullptr, 0U, &ib_desc, 0U, nullptr, nullptr, &ib_res) == 0);
+                assert(reinterpret_cast<FnCreateRes>(static_cast<uintptr_t>(dev_vtbl[27]))(dev, nullptr, 0U, &tex_desc, 0U, nullptr, nullptr, &tex0_res) == 0);
+                assert(reinterpret_cast<FnCreateRes>(static_cast<uintptr_t>(dev_vtbl[27]))(dev, nullptr, 0U, &tex_desc, 0U, nullptr, nullptr, &tex1_res) == 0);
+                assert(reinterpret_cast<FnCreateRes>(static_cast<uintptr_t>(dev_vtbl[27]))(dev, nullptr, 0U, &rtv_desc, 0U, nullptr, nullptr, &rtv_res) == 0);
+                assert(reinterpret_cast<FnCreateRes>(static_cast<uintptr_t>(dev_vtbl[27]))(dev, nullptr, 0U, &dsv_desc, 0U, nullptr, nullptr, &dsv_res) == 0);
+
+                auto write_res = [&](void* res, const void* src, size_t len) -> uint64_t {
+                    const auto* rv = *reinterpret_cast<const uint64_t* const*>(res);
+                    void* ptr = nullptr;
+                    assert(reinterpret_cast<FnResMap>(static_cast<uintptr_t>(rv[8]))(res, 0U, nullptr, &ptr) == 0);
+                    if (src && len > 0) std::memcpy(ptr, src, len);
+                    reinterpret_cast<FnResUnmap>(static_cast<uintptr_t>(rv[9]))(res, 0U, nullptr);
+                    return reinterpret_cast<FnResVa>(static_cast<uintptr_t>(rv[11]))(res);
+                };
+
+                struct TexVertex { float pos[4]; float uv[2]; };
+                // 3 quads (4 verts each = 12 verts):
+                // Quad 0: center [-0.5, 0.5] x [-0.5, 0.5] at z=0.2 (passes depth 0.5)
+                // Quad 1: full screen [-1.0, 1.0] x [-1.0, 1.0] at z=0.8 (rejected by depth 0.5 & 0.2)
+                // Quad 2: top-left corner [-0.95, -0.60] x [-0.95, -0.60] at z=0.35 (passes depth 0.5)
+                const TexVertex verts[12] = {
+                    // Quad 0 (indices 0..3)
+                    {{-0.5f, -0.5f, 0.20f, 1.0f}, {0.1f, 0.1f}},
+                    {{ 0.5f, -0.5f, 0.20f, 1.0f}, {0.9f, 0.1f}},
+                    {{ 0.5f,  0.5f, 0.20f, 1.0f}, {0.9f, 0.9f}},
+                    {{-0.5f,  0.5f, 0.20f, 1.0f}, {0.1f, 0.9f}},
+                    // Quad 1 (indices 4..7)
+                    {{-1.0f, -1.0f, 0.80f, 1.0f}, {0.1f, 0.1f}},
+                    {{ 1.0f, -1.0f, 0.80f, 1.0f}, {0.9f, 0.1f}},
+                    {{ 1.0f,  1.0f, 0.80f, 1.0f}, {0.9f, 0.9f}},
+                    {{-1.0f,  1.0f, 0.80f, 1.0f}, {0.1f, 0.9f}},
+                    // Quad 2 (indices 8..11) -> top-left around pixel (25, 25)
+                    {{-0.95f, -0.95f, 0.35f, 1.0f}, {0.1f, 0.1f}},
+                    {{-0.60f, -0.95f, 0.35f, 1.0f}, {0.9f, 0.1f}},
+                    {{-0.60f, -0.60f, 0.35f, 1.0f}, {0.9f, 0.9f}},
+                    {{-0.95f, -0.60f, 0.35f, 1.0f}, {0.1f, 0.9f}},
+                };
+                const uint16_t indices[18] = {
+                    0U, 1U, 2U, 0U, 2U, 3U,
+                    4U, 5U, 6U, 4U, 6U, 7U,
+                    8U, 9U, 10U, 8U, 10U, 11U
+                };
+
+                uint8_t tex0_pixels[4 * 4 * 4]{};
+                uint8_t tex1_pixels[4 * 4 * 4]{};
+                for (size_t i = 0; i < 16; ++i) {
+                    tex0_pixels[i * 4 + 0] = 220U; tex0_pixels[i * 4 + 1] = 40U;
+                    tex0_pixels[i * 4 + 2] = 180U; tex0_pixels[i * 4 + 3] = 255U;
+                    tex1_pixels[i * 4 + 0] = 32U;  tex1_pixels[i * 4 + 1] = 240U;
+                    tex1_pixels[i * 4 + 2] = 64U;  tex1_pixels[i * 4 + 3] = 255U;
+                }
+
+                const uint64_t vb_va   = write_res(vb_res, verts, sizeof(verts));
+                const uint64_t ib_va   = write_res(ib_res, indices, sizeof(indices));
+                (void)write_res(tex0_res, tex0_pixels, sizeof(tex0_pixels));
+                (void)write_res(tex1_res, tex1_pixels, sizeof(tex1_pixels));
+                const uint64_t rtv_va  = write_res(rtv_res, nullptr, 0U);
+                const uint64_t dsv_va  = write_res(dsv_res, nullptr, 0U);
+
+                struct { uint32_t fmt, view_dim; } srv_d{static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM), 4U /* TEXTURE2D */};
+                reinterpret_cast<FnCreateSrv>(static_cast<uintptr_t>(dev_vtbl[18]))(dev, tex0_res, &srv_d, srv_cpu + 0ULL * inc_sz);
+                reinterpret_cast<FnCreateSrv>(static_cast<uintptr_t>(dev_vtbl[18]))(dev, tex1_res, &srv_d, srv_cpu + 1ULL * inc_sz);
+
+                D3D12_SAMPLER_DESC samp_d{};
+                samp_d.Filter   = 1U; // LINEAR
+                samp_d.AddressU = 3U; // CLAMP
+                samp_d.AddressV = 3U;
+                samp_d.AddressW = 3U;
+                samp_d.MaxLOD   = 1.0f;
+                reinterpret_cast<FnCreateSampler>(static_cast<uintptr_t>(dev_vtbl[22]))(dev, &samp_d, samp_cpu);
+
+                D3D12_RENDER_TARGET_VIEW_DESC rtv_d{};
+                rtv_d.Format        = DXGI_FORMAT_B8G8R8A8_UNORM;
+                rtv_d.ViewDimension = 4U; // TEXTURE2D
+                reinterpret_cast<FnCreateRtv>(static_cast<uintptr_t>(dev_vtbl[20]))(dev, rtv_res, &rtv_d, rtv_cpu);
+
+                D3D12_DEPTH_STENCIL_VIEW_DESC dsv_d{};
+                dsv_d.Format        = DXGI_FORMAT_D32_FLOAT;
+                dsv_d.ViewDimension = 3U; // TEXTURE2D
+                reinterpret_cast<FnCreateDsv>(static_cast<uintptr_t>(dev_vtbl[21]))(dev, dsv_res, &dsv_d, dsv_cpu);
+
+                void* cmd_list = nullptr;
+                assert(reinterpret_cast<FnCreateCmdList>(static_cast<uintptr_t>(dev_vtbl[12]))(
+                    dev, 0U, 0U, alloc, gfx_pso, nullptr, &cmd_list) == 0);
+                const auto* cl_vtbl = *reinterpret_cast<const uint64_t* const*>(cmd_list);
+
+                using FnClClose         = int32_t (__attribute__((ms_abi)) *)(void*);
+                using FnClSetPso        = void (__attribute__((ms_abi)) *)(void*, void*);
+                using FnClSetHeaps      = void (__attribute__((ms_abi)) *)(void*, uint32_t, void* const*);
+                using FnClSetGfxRootSig = void (__attribute__((ms_abi)) *)(void*, void*);
+                using FnClSetGfxTable   = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint64_t);
+                using FnClSetIb         = void (__attribute__((ms_abi)) *)(void*, const void*);
+                using FnClSetVb         = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, const void*);
+                using FnClOmSetRt       = void (__attribute__((ms_abi)) *)(void*, uint32_t, const uint64_t*, uint32_t, const uint64_t*);
+                using FnClClearDsv      = void (__attribute__((ms_abi)) *)(void*, uint64_t, uint32_t, float, uint8_t, uint32_t, const void*);
+                using FnClClearRtv      = void (__attribute__((ms_abi)) *)(void*, uint64_t, const float*, uint32_t, const void*);
+                using FnClDrawIdx       = void (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+
+                struct { uint64_t va; uint32_t sz, stride; } vb_view{vb_va, sizeof(verts), sizeof(TexVertex)};
+                struct { uint64_t va; uint32_t sz, fmt; } ib_view{ib_va, sizeof(indices), 57U};
+
+                void* heaps[2] = {srv_heap, samp_heap};
+                const float clear_bg[4] = {20.0f / 255.0f, 50.0f / 255.0f, 200.0f / 255.0f, 1.0f};
+
+                reinterpret_cast<FnClSetPso>(static_cast<uintptr_t>(cl_vtbl[25]))(cmd_list, gfx_pso);
+                reinterpret_cast<FnClSetHeaps>(static_cast<uintptr_t>(cl_vtbl[28]))(cmd_list, 2U, heaps);
+                reinterpret_cast<FnClSetGfxRootSig>(static_cast<uintptr_t>(cl_vtbl[30]))(cmd_list, root_sig);
+                reinterpret_cast<FnClOmSetRt>(static_cast<uintptr_t>(cl_vtbl[46]))(cmd_list, 1U, &rtv_cpu, 1U, &dsv_cpu);
+                reinterpret_cast<FnClClearRtv>(static_cast<uintptr_t>(cl_vtbl[48]))(cmd_list, rtv_cpu, clear_bg, 0U, nullptr);
+                reinterpret_cast<FnClClearDsv>(static_cast<uintptr_t>(cl_vtbl[47]))(cmd_list, dsv_cpu, 1U, 0.5f, 0U, 0U, nullptr);
+                reinterpret_cast<FnClSetVb>(static_cast<uintptr_t>(cl_vtbl[44]))(cmd_list, 0U, 1U, &vb_view);
+                reinterpret_cast<FnClSetIb>(static_cast<uintptr_t>(cl_vtbl[43]))(cmd_list, &ib_view);
+
+                // Bind SRV #0 (magenta) & Sampler #0, draw Quad 0 at z=0.2 (passes depth <= 0.5)
+                reinterpret_cast<FnClSetGfxTable>(static_cast<uintptr_t>(cl_vtbl[32]))(cmd_list, 0U, srv_gpu + 0ULL * inc_sz);
+                reinterpret_cast<FnClSetGfxTable>(static_cast<uintptr_t>(cl_vtbl[32]))(cmd_list, 1U, samp_gpu);
+                reinterpret_cast<FnClDrawIdx>(static_cast<uintptr_t>(cl_vtbl[13]))(cmd_list, 6U, 1U, 0U, 0, 0U);
+
+                // Bind SRV #1 (lime), draw Quad 1 at z=0.8 (must be rejected everywhere: 0.8 > 0.5 and 0.8 > 0.2)
+                reinterpret_cast<FnClSetGfxTable>(static_cast<uintptr_t>(cl_vtbl[32]))(cmd_list, 0U, srv_gpu + 1ULL * inc_sz);
+                reinterpret_cast<FnClDrawIdx>(static_cast<uintptr_t>(cl_vtbl[13]))(cmd_list, 6U, 1U, 6U, 0, 0U);
+
+                // Draw Quad 2 with SRV #1 (lime) at z=0.35 in top-left corner (passes depth <= 0.5)
+                reinterpret_cast<FnClDrawIdx>(static_cast<uintptr_t>(cl_vtbl[13]))(cmd_list, 6U, 1U, 12U, 0, 0U);
+                assert(reinterpret_cast<FnClClose>(static_cast<uintptr_t>(cl_vtbl[9]))(cmd_list) == 0);
+
+                const auto* q_vtbl = *reinterpret_cast<const uint64_t* const*>(queue);
+                using FnExecCmdLists = void (__attribute__((ms_abi)) *)(void*, uint32_t, void* const*);
+                reinterpret_cast<FnExecCmdLists>(static_cast<uintptr_t>(q_vtbl[10]))(queue, 1U, &cmd_list);
+
+                void* swap_chain = scarlett::cpu::CreateGuestSwapChain(&ctx14, 3U);
+                assert(swap_chain != nullptr);
+                const auto* sc_vtbl = *reinterpret_cast<const uint64_t* const*>(swap_chain);
+                using FnSwapPresent = int32_t (__attribute__((ms_abi)) *)(void*, uint32_t, uint32_t);
+                assert(reinterpret_cast<FnSwapPresent>(static_cast<uintptr_t>(sc_vtbl[8]))(swap_chain, 1U, 0U) == 0);
+
+                assert(ctx14.GetValidatedGraphicsDraws() == 3ULL);
+                assert(ctx14.GetBoundRtvVa() == rtv_va);
+                assert(ctx14.GetBoundDsvVa() == dsv_va);
+                assert(ctx14.GetClearRtvCount() == 1ULL);
+                assert(ctx14.GetClearDsvCount() == 1ULL);
+                assert(ctx14.GetPresentCount() == 1ULL);
+
+                uint8_t center_px[4]{}, corner_tl[4]{}, corner_br[4]{};
+                const bool vulkan_active = (enable_vulkan_offscreen && display14.Device() != VK_NULL_HANDLE);
+                if (vulkan_active) {
+                    assert(display14.GetRegisteredTextureCount() >= 4U); // 2 SRVs + RTV + DSV
+                    assert(display14.GetRegisteredSamplerCount() >= 1U);
+                    assert(display14.GetSubmittedDrawCount() == 3ULL);
+                    assert(display14.GetPresentSubmittedCount() == 1ULL);
+
+                    assert(display14.ReadbackRenderTargetPixel(rtv_va, 128U, 128U, center_px));
+                    assert(display14.ReadbackRenderTargetPixel(rtv_va, 25U, 25U, corner_tl));
+                    assert(display14.ReadbackRenderTargetPixel(rtv_va, 240U, 240U, corner_br));
+
+                    // Center = SRV #0 magenta (220, 40, 180, 255), NOT occluded by z=0.8 Quad 1
+                    assert(center_px[0] >= 200U && center_px[1] <= 60U && center_px[2] >= 160U && center_px[3] == 255U);
+                    // Top-left = SRV #1 lime (32, 240, 64, 255)
+                    assert(corner_tl[0] <= 50U && corner_tl[1] >= 220U && corner_tl[2] <= 80U && corner_tl[3] == 255U);
+                    // Bottom-right = ClearRenderTargetView background (20, 50, 200, 255)
+                    assert(corner_br[0] <= 35U && corner_br[1] >= 35U && corner_br[1] <= 65U && corner_br[2] >= 180U && corner_br[3] == 255U);
+                } else {
+                    assert(display14.Device() == VK_NULL_HANDLE);
+                }
+
+                std::fprintf(stdout,
+                             "[TEST] Stage 14 %s Texture/RTV/DSV (Draws=%llu, ClearRTV=%llu, ClearDSV=%llu, Center=(%u,%u,%u,%u), TL=(%u,%u,%u,%u), BR=(%u,%u,%u,%u)) Verified.\n",
+                             vulkan_active ? "Vulkan-Active" : "Headless",
+                             static_cast<unsigned long long>(ctx14.GetValidatedGraphicsDraws()),
+                             static_cast<unsigned long long>(ctx14.GetClearRtvCount()),
+                             static_cast<unsigned long long>(ctx14.GetClearDsvCount()),
+                             center_px[0], center_px[1], center_px[2], center_px[3],
+                             corner_tl[0], corner_tl[1], corner_tl[2], corner_tl[3],
+                             corner_br[0], corner_br[1], corner_br[2], corner_br[3]);
+            };
+
+            run_stage14_pipeline(true);
+            run_stage14_pipeline(false);
+        } else {
+            std::fprintf(stdout, "[TEST] Stage 14 skipped DXIL tests (libdxcompiler unavailable).\n");
+        }
+        std::fprintf(stdout, "\n");
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }

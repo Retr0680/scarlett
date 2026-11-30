@@ -171,7 +171,8 @@ static void SCARLETT_MS_ABI Dev_CreateShaderResourceView(
             (void)impl->gx12_ctx->CreateShaderResourceView(
                 static_cast<uint64_t>(DestDescriptor.ptr), gpu_va, sz, is_tex2d,
                 rec.width ? rec.width : 1U, rec.height ? rec.height : 1U,
-                pDesc ? pDesc->Format : DXGI_FORMAT_R8G8B8A8_UNORM);
+                pDesc ? pDesc->Format : DXGI_FORMAT_R8G8B8A8_UNORM,
+                rec.mip_levels ? rec.mip_levels : 1U);
         }
     } else {
         impl->desc_mat->MaterializeRawConsoleDescriptorInPlace(guest_slot);
@@ -191,6 +192,49 @@ static void SCARLETT_MS_ABI Dev_CreateUnorderedAccessView(
     (void)impl->gx12_ctx->CreateUnorderedAccessView(
         static_cast<uint64_t>(DestDescriptor.ptr), gpu_va, sz,
         pDesc ? pDesc->Format : DXGI_FORMAT_UNKNOWN);
+}
+
+static void SCARLETT_MS_ABI Dev_CreateRenderTargetView(
+    XboxDeviceImpl* impl,
+    ID3D12Resource* pResource,
+    const D3D12_RENDER_TARGET_VIEW_DESC* pDesc,
+    D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
+    if (!impl || !impl->gx12_ctx || !pResource || DestDescriptor.ptr == 0) return;
+    const uint64_t gpu_va = pResource->GetGPUVirtualAddress();
+    CommittedResourceRecord rec{};
+    (void)impl->gx12_ctx->TryGetCommittedResource(gpu_va, rec);
+    (void)impl->gx12_ctx->CreateRenderTargetView(
+        static_cast<uint64_t>(DestDescriptor.ptr),
+        gpu_va,
+        rec.width ? rec.width : 256U,
+        rec.height ? rec.height : 256U,
+        (pDesc && pDesc->Format != DXGI_FORMAT_UNKNOWN) ? pDesc->Format : rec.format);
+}
+
+static void SCARLETT_MS_ABI Dev_CreateDepthStencilView(
+    XboxDeviceImpl* impl,
+    ID3D12Resource* pResource,
+    const D3D12_DEPTH_STENCIL_VIEW_DESC* pDesc,
+    D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
+    if (!impl || !impl->gx12_ctx || !pResource || DestDescriptor.ptr == 0) return;
+    const uint64_t gpu_va = pResource->GetGPUVirtualAddress();
+    CommittedResourceRecord rec{};
+    (void)impl->gx12_ctx->TryGetCommittedResource(gpu_va, rec);
+    (void)impl->gx12_ctx->CreateDepthStencilView(
+        static_cast<uint64_t>(DestDescriptor.ptr),
+        gpu_va,
+        rec.width ? rec.width : 256U,
+        rec.height ? rec.height : 256U,
+        (pDesc && pDesc->Format != DXGI_FORMAT_UNKNOWN) ? pDesc->Format : DXGI_FORMAT_D32_FLOAT);
+}
+
+static void SCARLETT_MS_ABI Dev_CreateSampler(
+    XboxDeviceImpl* impl,
+    const D3D12_SAMPLER_DESC* pDesc,
+    D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor) {
+    if (!impl || !impl->gx12_ctx || DestDescriptor.ptr == 0) return;
+    const D3D12_SAMPLER_DESC desc = pDesc ? *pDesc : D3D12_SAMPLER_DESC{};
+    (void)impl->gx12_ctx->CreateSampler(static_cast<uint64_t>(DestDescriptor.ptr), desc);
 }
 
 static HRESULT SCARLETT_MS_ABI Dev_CreateCommittedResource(
@@ -219,6 +263,7 @@ static HRESULT SCARLETT_MS_ABI Dev_CreateCommittedResource(
             .dimension     = pDesc->Dimension,
             .width         = static_cast<uint32_t>(pDesc->Width),
             .height        = pDesc->Height,
+            .mip_levels    = pDesc->MipLevels ? pDesc->MipLevels : static_cast<uint16_t>(1U),
             .format        = pDesc->Format,
             .current_state = InitialResourceState,
             .bindless_slot = 0U
@@ -349,7 +394,9 @@ static const ID3D12DeviceXboxVtbl kDeviceVtbl = {
     &Dev_CreateConstantBufferView,        // 17
     &Dev_CreateShaderResourceView,        // 18
     &Dev_CreateUnorderedAccessView,       // 19
-    nullptr, nullptr, nullptr,            // 20..22 RTV, DSV, Sampler
+    &Dev_CreateRenderTargetView,          // 20
+    &Dev_CreateDepthStencilView,          // 21
+    &Dev_CreateSampler,                   // 22
     nullptr, nullptr, nullptr, nullptr,   // 23..26 CopyDescriptors*, GetAllocInfo, GetCustomHeapProps
     &Dev_CreateCommittedResource,         // 27
     nullptr, nullptr,                     // 28..29 CreateHeap, CreatePlacedResource

@@ -239,9 +239,11 @@ bool Gx12Context::DispatchCompute(
             GuestBufferBinding uav0 = bound_cmp_uav0_;
             GuestBufferBinding cbv0 = bound_cmp_cbv0_;
             GuestBufferBinding srv0 = bound_cmp_srv0_;
+            GuestTextureBinding srv_tex = bound_cmp_srv_tex_;
             if (uav0.guest_va != 0ULL && !uav0.host_data) uav0.host_data = reinterpret_cast<const void*>(uav0.guest_va);
             if (cbv0.guest_va != 0ULL && !cbv0.host_data) cbv0.host_data = reinterpret_cast<const void*>(cbv0.guest_va);
             if (srv0.guest_va != 0ULL && !srv0.host_data) srv0.host_data = reinterpret_cast<const void*>(srv0.guest_va);
+            if (srv_tex.guest_va != 0ULL && !srv_tex.pixel_data) srv_tex.pixel_data = reinterpret_cast<const void*>(srv_tex.guest_va);
             return display_engine_->ExecuteGuestComputeDispatchSpirv(
                 bound_compute_pso_.cs.spirv_words,
                 bound_compute_pso_.cs.entry_point.c_str(),
@@ -253,7 +255,9 @@ bool Gx12Context::DispatchCompute(
                 out_cache_hit,
                 uav0,
                 cbv0,
-                srv0);
+                srv0,
+                srv_tex,
+                bound_cmp_sampler_);
         }
         if (!bound_compute_microcode_.empty()) {
             return display_engine_->ExecuteGuestComputeDispatch(
@@ -446,6 +450,10 @@ bool Gx12Context::DrawIndexedInstanced(
             if (cbv0.guest_va != 0ULL && !cbv0.host_data) {
                 cbv0.host_data = reinterpret_cast<const void*>(cbv0.guest_va);
             }
+            GuestTextureBinding srv_tex = bound_gfx_srv_tex_;
+            if (srv_tex.guest_va != 0ULL && !srv_tex.pixel_data) {
+                srv_tex.pixel_data = reinterpret_cast<const void*>(srv_tex.guest_va);
+            }
             return display_engine_->ExecuteGuestGraphicsDrawIndexedSpirv(
                 bound_graphics_pso_.vs.spirv_words,
                 bound_graphics_pso_.vs.entry_point.c_str(),
@@ -462,7 +470,11 @@ bool Gx12Context::DrawIndexedInstanced(
                 graphics_sgpr_bank_,
                 out_cache_hit,
                 vbs,
-                cbv0);
+                cbv0,
+                srv_tex,
+                bound_gfx_sampler_,
+                GetBoundRtvVa(0U),
+                GetBoundDsvVa());
         }
         if (!bound_vs_microcode_.empty() && !bound_ps_microcode_.empty()) {
             return display_engine_->ExecuteGuestGraphicsDrawIndexed(
@@ -583,15 +595,24 @@ uint32_t Gx12Context::CreateShaderResourceView(
     bool is_texture2d,
     uint32_t width,
     uint32_t height,
-    DXGI_FORMAT format) {
+    DXGI_FORMAT format,
+    uint32_t mip_levels) {
     uint32_t slot = 0;
+    const uint32_t w = (width > 0U) ? width : 1U;
+    const uint32_t h = (height > 0U) ? height : 1U;
+    const uint32_t mips = (mip_levels > 0U) ? mip_levels : 1U;
     if (is_texture2d) {
         Rdna2TextureDescriptor t_desc{};
         t_desc.base_address_256b = static_cast<uint32_t>(resource_va >> 8);
-        const uint32_t w = (width > 0U) ? width : 1U;
-        const uint32_t h = (height > 0U) ? height : 1U;
         t_desc.word2 = ((w - 1U) & 0x3FFFU) | (((h - 1U) & 0x3FFFU) << 14);
         slot = RegisterRdna2Texture(t_desc, reinterpret_cast<const void*>(resource_va), size_bytes);
+        if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE &&
+            resource_va != 0ULL && size_bytes > 0U) {
+            (void)display_engine_->RegisterGuestTexture2D(
+                resource_va, w, h, mips, format,
+                reinterpret_cast<const void*>(resource_va), size_bytes,
+                false, false);
+        }
     } else {
         slot = RegisterRdna2Buffer(resource_va, reinterpret_cast<const void*>(resource_va), size_bytes);
     }
@@ -603,7 +624,12 @@ uint32_t Gx12Context::CreateShaderResourceView(
             .resource_va   = resource_va,
             .size_bytes    = size_bytes,
             .bindless_slot = slot,
-            .format        = format
+            .width         = w,
+            .height        = h,
+            .mip_levels    = static_cast<uint16_t>(mips),
+            .is_texture2d  = is_texture2d,
+            .format        = format,
+            .sampler_desc  = {}
         };
     }
     return slot;
@@ -636,6 +662,165 @@ uint32_t Gx12Context::CreateUnorderedAccessView(
     return slot;
 }
 
+uint32_t Gx12Context::CreateRenderTargetView(
+    uint64_t dest_cpu_ptr,
+    uint64_t resource_va,
+    uint32_t width,
+    uint32_t height,
+    DXGI_FORMAT format) {
+    const uint32_t slot = next_bindless_idx_.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t w = (width > 0U) ? width : 256U;
+    const uint32_t h = (height > 0U) ? height : 256U;
+    if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE && resource_va != 0ULL) {
+        (void)display_engine_->RegisterGuestTexture2D(
+            resource_va, w, h, 1U, format, nullptr, 0U, true, false);
+    }
+    if (dest_cpu_ptr != 0ULL) {
+        std::scoped_lock lock(resource_state_mutex_);
+        descriptor_views_[dest_cpu_ptr] = BoundDescriptorView{
+            .kind          = BoundDescriptorKind::RTV,
+            .cpu_ptr       = dest_cpu_ptr,
+            .resource_va   = resource_va,
+            .size_bytes    = static_cast<size_t>(w) * h * 4U,
+            .bindless_slot = slot,
+            .width         = w,
+            .height        = h,
+            .mip_levels    = 1U,
+            .is_texture2d  = true,
+            .format        = format,
+            .sampler_desc  = {}
+        };
+    }
+    std::fprintf(stdout, "[GX12_RTV] Created RenderTargetView (ResVA=0x%012llX, %ux%u, Fmt=%u) -> Slot #%u.\n",
+                 static_cast<unsigned long long>(resource_va), w, h, static_cast<unsigned int>(format), slot);
+    return slot;
+}
+
+uint32_t Gx12Context::CreateDepthStencilView(
+    uint64_t dest_cpu_ptr,
+    uint64_t resource_va,
+    uint32_t width,
+    uint32_t height,
+    DXGI_FORMAT format) {
+    const uint32_t slot = next_bindless_idx_.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t w = (width > 0U) ? width : 256U;
+    const uint32_t h = (height > 0U) ? height : 256U;
+    if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE && resource_va != 0ULL) {
+        (void)display_engine_->RegisterGuestTexture2D(
+            resource_va, w, h, 1U, format, nullptr, 0U, false, true);
+    }
+    if (dest_cpu_ptr != 0ULL) {
+        std::scoped_lock lock(resource_state_mutex_);
+        descriptor_views_[dest_cpu_ptr] = BoundDescriptorView{
+            .kind          = BoundDescriptorKind::DSV,
+            .cpu_ptr       = dest_cpu_ptr,
+            .resource_va   = resource_va,
+            .size_bytes    = static_cast<size_t>(w) * h * 4U,
+            .bindless_slot = slot,
+            .width         = w,
+            .height        = h,
+            .mip_levels    = 1U,
+            .is_texture2d  = true,
+            .format        = format,
+            .sampler_desc  = {}
+        };
+    }
+    std::fprintf(stdout, "[GX12_DSV] Created DepthStencilView (ResVA=0x%012llX, %ux%u, Fmt=%u) -> Slot #%u.\n",
+                 static_cast<unsigned long long>(resource_va), w, h, static_cast<unsigned int>(format), slot);
+    return slot;
+}
+
+uint32_t Gx12Context::CreateSampler(
+    uint64_t dest_cpu_ptr,
+    const D3D12_SAMPLER_DESC& desc) {
+    const uint32_t slot = next_bindless_idx_.fetch_add(1, std::memory_order_relaxed);
+    if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE && dest_cpu_ptr != 0ULL) {
+        (void)display_engine_->RegisterGuestSampler(dest_cpu_ptr, desc);
+    }
+    if (dest_cpu_ptr != 0ULL) {
+        std::scoped_lock lock(resource_state_mutex_);
+        descriptor_views_[dest_cpu_ptr] = BoundDescriptorView{
+            .kind          = BoundDescriptorKind::Sampler,
+            .cpu_ptr       = dest_cpu_ptr,
+            .resource_va   = dest_cpu_ptr,
+            .size_bytes    = 0U,
+            .bindless_slot = slot,
+            .width         = 0U,
+            .height        = 0U,
+            .mip_levels    = 0U,
+            .is_texture2d  = false,
+            .format        = DXGI_FORMAT_UNKNOWN,
+            .sampler_desc  = desc
+        };
+    }
+    std::fprintf(stdout, "[GX12_SAMPLER] Created Sampler (Filter=%u, AddrU=%u, AddrV=%u) -> Slot #%u.\n",
+                 desc.Filter, desc.AddressU, desc.AddressV, slot);
+    return slot;
+}
+
+void Gx12Context::OMSetRenderTargets(
+    uint32_t num_rtvs,
+    const uint64_t* rtv_cpu_ptrs,
+    uint64_t dsv_cpu_ptr) noexcept {
+    bound_rtv_vas_.fill(0ULL);
+    bound_rtv_count_ = 0U;
+    if (rtv_cpu_ptrs && num_rtvs > 0U) {
+        const uint32_t cnt = std::min<uint32_t>(num_rtvs, static_cast<uint32_t>(bound_rtv_vas_.size()));
+        for (uint32_t i = 0; i < cnt; ++i) {
+            BoundDescriptorView view{};
+            if (rtv_cpu_ptrs[i] != 0ULL && TryGetDescriptorView(rtv_cpu_ptrs[i], view) &&
+                view.kind == BoundDescriptorKind::RTV) {
+                bound_rtv_vas_[i] = view.resource_va;
+            }
+        }
+        bound_rtv_count_ = cnt;
+    }
+    bound_dsv_va_ = 0ULL;
+    if (dsv_cpu_ptr != 0ULL) {
+        BoundDescriptorView view{};
+        if (TryGetDescriptorView(dsv_cpu_ptr, view) && view.kind == BoundDescriptorKind::DSV) {
+            bound_dsv_va_ = view.resource_va;
+        }
+    }
+    std::fprintf(stdout, "[GX12_OM] OMSetRenderTargets(NumRTVs=%u, RTV0_VA=0x%012llX, DSV_VA=0x%012llX).\n",
+                 bound_rtv_count_,
+                 static_cast<unsigned long long>(bound_rtv_vas_[0]),
+                 static_cast<unsigned long long>(bound_dsv_va_));
+}
+
+void Gx12Context::ClearRenderTargetView(uint64_t rtv_cpu_ptr, const float color_rgba[4]) noexcept {
+    clear_rtv_count_.fetch_add(1ULL, std::memory_order_relaxed);
+    uint64_t rtv_va = bound_rtv_vas_[0];
+    BoundDescriptorView view{};
+    if (rtv_cpu_ptr != 0ULL && TryGetDescriptorView(rtv_cpu_ptr, view) &&
+        view.kind == BoundDescriptorKind::RTV) {
+        rtv_va = view.resource_va;
+    }
+    const float fallback[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const float* col = color_rgba ? color_rgba : fallback;
+    if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
+        (void)display_engine_->ClearRenderTarget(rtv_va, col);
+    }
+}
+
+void Gx12Context::ClearDepthStencilView(
+    uint64_t dsv_cpu_ptr,
+    uint32_t clear_flags,
+    float depth,
+    uint8_t stencil) noexcept {
+    (void)clear_flags;
+    clear_dsv_count_.fetch_add(1ULL, std::memory_order_relaxed);
+    uint64_t dsv_va = bound_dsv_va_;
+    BoundDescriptorView view{};
+    if (dsv_cpu_ptr != 0ULL && TryGetDescriptorView(dsv_cpu_ptr, view) &&
+        view.kind == BoundDescriptorKind::DSV) {
+        dsv_va = view.resource_va;
+    }
+    if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
+        (void)display_engine_->ClearDepthTarget(dsv_va, depth, stencil);
+    }
+}
+
 void Gx12Context::SetDescriptorHeaps(uint64_t srv_heap_id, uint64_t sampler_heap_id) noexcept {
     bound_srv_heap_id_     = srv_heap_id;
     bound_sampler_heap_id_ = sampler_heap_id;
@@ -657,6 +842,23 @@ void Gx12Context::SetGraphicsRootDescriptorTable(
                 .host_data = reinterpret_cast<const void*>(view.resource_va),
                 .byte_size = view.size_bytes,
                 .stride    = 0U
+            };
+        } else if (view.kind == BoundDescriptorKind::SRV && view.is_texture2d && view.resource_va != 0ULL) {
+            bound_gfx_srv_tex_ = GuestTextureBinding{
+                .guest_va      = view.resource_va,
+                .pixel_data    = reinterpret_cast<const void*>(view.resource_va),
+                .byte_size     = view.size_bytes,
+                .width         = view.width,
+                .height        = view.height,
+                .mip_levels    = view.mip_levels,
+                .format        = view.format,
+                .bindless_slot = slot
+            };
+        } else if (view.kind == BoundDescriptorKind::Sampler) {
+            bound_gfx_sampler_ = GuestSamplerBinding{
+                .sampler_key   = view.cpu_ptr,
+                .bindless_slot = slot,
+                .desc          = view.sampler_desc
             };
         }
     }
@@ -692,12 +894,29 @@ void Gx12Context::SetComputeRootDescriptorTable(
                 .byte_size = view.size_bytes,
                 .stride    = 0U
             };
+        } else if (view.kind == BoundDescriptorKind::SRV && view.is_texture2d && view.resource_va != 0ULL) {
+            bound_cmp_srv_tex_ = GuestTextureBinding{
+                .guest_va      = view.resource_va,
+                .pixel_data    = reinterpret_cast<const void*>(view.resource_va),
+                .byte_size     = view.size_bytes,
+                .width         = view.width,
+                .height        = view.height,
+                .mip_levels    = view.mip_levels,
+                .format        = view.format,
+                .bindless_slot = slot
+            };
         } else if (view.kind == BoundDescriptorKind::SRV && view.resource_va != 0ULL) {
             bound_cmp_srv0_ = GuestBufferBinding{
                 .guest_va  = view.resource_va,
                 .host_data = reinterpret_cast<const void*>(view.resource_va),
                 .byte_size = view.size_bytes,
                 .stride    = 0U
+            };
+        } else if (view.kind == BoundDescriptorKind::Sampler) {
+            bound_cmp_sampler_ = GuestSamplerBinding{
+                .sampler_key   = view.cpu_ptr,
+                .bindless_slot = slot,
+                .desc          = view.sampler_desc
             };
         }
     }
@@ -1135,6 +1354,10 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                         if (cbv0.guest_va != 0ULL && !cbv0.host_data) {
                             cbv0.host_data = reinterpret_cast<const void*>(cbv0.guest_va);
                         }
+                        GuestTextureBinding srv_tex = bound_gfx_srv_tex_;
+                        if (srv_tex.guest_va != 0ULL && !srv_tex.pixel_data) {
+                            srv_tex.pixel_data = reinterpret_cast<const void*>(srv_tex.guest_va);
+                        }
                         if (!display_engine_->ExecuteGuestGraphicsDrawIndexedSpirv(
                                 bound_graphics_pso_.vs.spirv_words,
                                 bound_graphics_pso_.vs.entry_point.c_str(),
@@ -1147,7 +1370,11 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                                 graphics_sgpr_bank_,
                                 nullptr,
                                 vbs,
-                                cbv0)) {
+                                cbv0,
+                                srv_tex,
+                                bound_gfx_sampler_,
+                                GetBoundRtvVa(0U),
+                                GetBoundDsvVa())) {
                             return false;
                         }
                     } else if (!DrawIndexedInstanced(index_count, 1, 0, 0, 0)) {
@@ -1189,9 +1416,11 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                         GuestBufferBinding uav0 = bound_cmp_uav0_;
                         GuestBufferBinding cbv0 = bound_cmp_cbv0_;
                         GuestBufferBinding srv0 = bound_cmp_srv0_;
+                        GuestTextureBinding srv_tex = bound_cmp_srv_tex_;
                         if (uav0.guest_va != 0ULL && !uav0.host_data) uav0.host_data = reinterpret_cast<const void*>(uav0.guest_va);
                         if (cbv0.guest_va != 0ULL && !cbv0.host_data) cbv0.host_data = reinterpret_cast<const void*>(cbv0.guest_va);
                         if (srv0.guest_va != 0ULL && !srv0.host_data) srv0.host_data = reinterpret_cast<const void*>(srv0.guest_va);
+                        if (srv_tex.guest_va != 0ULL && !srv_tex.pixel_data) srv_tex.pixel_data = reinterpret_cast<const void*>(srv_tex.guest_va);
                         if (!display_engine_->ExecuteGuestComputeDispatchSpirv(
                                 bound_compute_pso_.cs.spirv_words,
                                 bound_compute_pso_.cs.entry_point.c_str(),
@@ -1201,7 +1430,9 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                                 nullptr,
                                 uav0,
                                 cbv0,
-                                srv0)) {
+                                srv0,
+                                srv_tex,
+                                bound_cmp_sampler_)) {
                             return false;
                         }
                     } else if (!DispatchCompute(dim_x, dim_y, dim_z, pm4_cs_vgprs)) {

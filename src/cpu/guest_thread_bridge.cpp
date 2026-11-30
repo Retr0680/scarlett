@@ -159,6 +159,8 @@ struct GuestResourceObject {
     uint32_t       dimension;
     uint32_t       width;
     uint32_t       height;
+    uint16_t       mip_levels;
+    uint32_t       format;
 };
 
 struct GuestDescriptorHeapObject {
@@ -192,6 +194,9 @@ struct RecordedCmd {
         CopyResource,
         CopyBufferRegion,
         ResourceBarrier,
+        OMSetRenderTargets,
+        ClearRenderTargetView,
+        ClearDepthStencilView,
         DrawInstanced,
         DrawIndexedInstanced,
         Dispatch
@@ -202,6 +207,11 @@ struct RecordedCmd {
     GuestDescriptorHeapObject* sampler_heap = nullptr;
     GuestIndexBufferView ib{};
     std::vector<GuestVertexBufferView> vbs{};
+    std::vector<uint64_t> rtv_handles{};
+    uint64_t dsv_handle = 0;
+    float clear_color[4]{0.0f, 0.0f, 0.0f, 1.0f};
+    float clear_depth = 1.0f;
+    uint8_t clear_stencil = 0U;
     uint64_t src_va = 0;
     uint64_t dst_va = 0;
     uint64_t copy_bytes = 0;
@@ -586,6 +596,66 @@ extern "C" __attribute__((ms_abi)) void CmdList_CopyBufferRegion(
     });
 }
 
+extern "C" __attribute__((ms_abi)) void CmdList_OMSetRenderTargets(
+    void* self,
+    uint32_t num_rt_descriptors,
+    const uint64_t* p_rt_descriptors,
+    uint32_t rts_single_handle,
+    const uint64_t* p_ds_descriptor) {
+    (void)rts_single_handle;
+    auto* cl = static_cast<GuestCmdListObject*>(self);
+    if (!cl) return;
+    RecordedCmd cmd{};
+    cmd.kind = RecordedCmd::Kind::OMSetRenderTargets;
+    if (p_rt_descriptors && num_rt_descriptors > 0U) {
+        for (uint32_t i = 0; i < num_rt_descriptors && i < 8U; ++i) {
+            cmd.rtv_handles.push_back(p_rt_descriptors[i]);
+        }
+    }
+    cmd.dsv_handle = p_ds_descriptor ? *p_ds_descriptor : 0ULL;
+    cl->commands.push_back(std::move(cmd));
+}
+
+extern "C" __attribute__((ms_abi)) void CmdList_ClearDepthStencilView(
+    void* self,
+    uint64_t dsv_handle,
+    uint32_t clear_flags,
+    float depth,
+    uint8_t stencil,
+    uint32_t num_rects,
+    const void* p_rects) {
+    (void)num_rects;
+    (void)p_rects;
+    auto* cl = static_cast<GuestCmdListObject*>(self);
+    if (!cl) return;
+    RecordedCmd cmd{};
+    cmd.kind          = RecordedCmd::Kind::ClearDepthStencilView;
+    cmd.dsv_handle    = dsv_handle;
+    cmd.a             = clear_flags;
+    cmd.clear_depth   = depth;
+    cmd.clear_stencil = stencil;
+    cl->commands.push_back(std::move(cmd));
+}
+
+extern "C" __attribute__((ms_abi)) void CmdList_ClearRenderTargetView(
+    void* self,
+    uint64_t rtv_handle,
+    const float color_rgba[4],
+    uint32_t num_rects,
+    const void* p_rects) {
+    (void)num_rects;
+    (void)p_rects;
+    auto* cl = static_cast<GuestCmdListObject*>(self);
+    if (!cl) return;
+    RecordedCmd cmd{};
+    cmd.kind = RecordedCmd::Kind::ClearRenderTargetView;
+    cmd.rtv_handles.push_back(rtv_handle);
+    if (color_rgba) {
+        std::memcpy(cmd.clear_color, color_rgba, sizeof(cmd.clear_color));
+    }
+    cl->commands.push_back(std::move(cmd));
+}
+
 extern "C" __attribute__((ms_abi)) int32_t CmdList_Close(void* self) {
     auto* cl = static_cast<GuestCmdListObject*>(self);
     if (tl_stats) ++tl_stats->com_close_cmdlist_calls;
@@ -720,10 +790,21 @@ extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
                                  static_cast<unsigned long long>(cmd.dst_va),
                                  static_cast<unsigned long long>(cmd.copy_bytes));
                 }
+            } else if (cmd.kind == RecordedCmd::Kind::OMSetRenderTargets) {
+                q->gx12->OMSetRenderTargets(
+                    static_cast<uint32_t>(cmd.rtv_handles.size()),
+                    cmd.rtv_handles.empty() ? nullptr : cmd.rtv_handles.data(),
+                    cmd.dsv_handle);
+            } else if (cmd.kind == RecordedCmd::Kind::ClearRenderTargetView) {
+                const uint64_t rtv_h = cmd.rtv_handles.empty() ? 0ULL : cmd.rtv_handles[0];
+                q->gx12->ClearRenderTargetView(rtv_h, cmd.clear_color);
+            } else if (cmd.kind == RecordedCmd::Kind::ClearDepthStencilView) {
+                q->gx12->ClearDepthStencilView(cmd.dsv_handle, cmd.a, cmd.clear_depth, cmd.clear_stencil);
             } else if (cmd.kind == RecordedCmd::Kind::SetGraphicsRootTable && cmd.gpu_desc_handle != 0ULL) {
                 const auto* entry = reinterpret_cast<const GuestDescriptorEntry*>(cmd.gpu_desc_handle);
                 uint32_t slot = 0U;
-                if (entry->magic == 0x53525631U || entry->magic == 0x43425631U || entry->magic == 0x55415631U) {
+                if (entry->magic == 0x53525631U || entry->magic == 0x43425631U ||
+                    entry->magic == 0x55415631U || entry->magic == 0x534D5031U) {
                     slot = entry->bindless_slot;
                 }
                 q->gx12->SetGraphicsRootDescriptorTable(cmd.a, cmd.gpu_desc_handle, slot);
@@ -737,7 +818,8 @@ extern "C" __attribute__((ms_abi)) void Queue_ExecuteCommandLists(
             } else if (cmd.kind == RecordedCmd::Kind::SetComputeRootTable && cmd.gpu_desc_handle != 0ULL) {
                 const auto* entry = reinterpret_cast<const GuestDescriptorEntry*>(cmd.gpu_desc_handle);
                 uint32_t slot = 0U;
-                if (entry->magic == 0x53525631U || entry->magic == 0x43425631U || entry->magic == 0x55415631U) {
+                if (entry->magic == 0x53525631U || entry->magic == 0x43425631U ||
+                    entry->magic == 0x55415631U || entry->magic == 0x534D5031U) {
                     slot = entry->bindless_slot;
                 }
                 q->gx12->SetComputeRootDescriptorTable(cmd.a, cmd.gpu_desc_handle, slot);
@@ -1040,6 +1122,8 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommandList(
     vtbl[12] = reinterpret_cast<uint64_t>(&CmdList_DrawInstanced);
     vtbl[13] = reinterpret_cast<uint64_t>(&CmdList_DrawIndexedInstanced);
     vtbl[14] = reinterpret_cast<uint64_t>(&CmdList_Dispatch);
+    vtbl[15] = reinterpret_cast<uint64_t>(&CmdList_CopyBufferRegion);
+    vtbl[17] = reinterpret_cast<uint64_t>(&CmdList_CopyResource);
     vtbl[25] = reinterpret_cast<uint64_t>(&CmdList_SetPipelineState);
     vtbl[26] = reinterpret_cast<uint64_t>(&CmdList_ResourceBarrier);
     vtbl[28] = reinterpret_cast<uint64_t>(&CmdList_SetDescriptorHeaps);
@@ -1050,8 +1134,9 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommandList(
     vtbl[35] = reinterpret_cast<uint64_t>(&CmdList_SetComputeRoot32BitConstants);
     vtbl[43] = reinterpret_cast<uint64_t>(&CmdList_IASetIndexBuffer);
     vtbl[44] = reinterpret_cast<uint64_t>(&CmdList_IASetVertexBuffers);
-    vtbl[47] = reinterpret_cast<uint64_t>(&CmdList_CopyResource);
-    vtbl[48] = reinterpret_cast<uint64_t>(&CmdList_CopyBufferRegion);
+    vtbl[46] = reinterpret_cast<uint64_t>(&CmdList_OMSetRenderTargets);
+    vtbl[47] = reinterpret_cast<uint64_t>(&CmdList_ClearDepthStencilView);
+    vtbl[48] = reinterpret_cast<uint64_t>(&CmdList_ClearRenderTargetView);
 
     cl->header.lp_vtbl   = vtbl;
     cl->header.ref_count = 1U;
@@ -1234,6 +1319,9 @@ extern "C" __attribute__((ms_abi)) void Dev_CreateShaderResourceView(
     if (!dev || !dev->gx12 || !res || dest_descriptor_ptr == 0ULL) return;
 
     const uint32_t view_dim = p_desc ? p_desc->view_dimension : 1U;
+    const DXGI_FORMAT srv_fmt = (p_desc && p_desc->format != 0U)
+                              ? static_cast<DXGI_FORMAT>(p_desc->format)
+                              : (res->format != 0U ? static_cast<DXGI_FORMAT>(res->format) : DXGI_FORMAT_R8G8B8A8_UNORM);
     const uint32_t bindless_slot = dev->gx12->CreateShaderResourceView(
         dest_descriptor_ptr,
         res->guest_va,
@@ -1241,7 +1329,8 @@ extern "C" __attribute__((ms_abi)) void Dev_CreateShaderResourceView(
         view_dim == 4U,
         std::max<uint32_t>(1U, res->width),
         std::max<uint32_t>(1U, res->height),
-        p_desc ? static_cast<DXGI_FORMAT>(p_desc->format) : DXGI_FORMAT_R8G8B8A8_UNORM);
+        srv_fmt,
+        std::max<uint32_t>(1U, res->mip_levels));
 
     auto* entry = reinterpret_cast<GuestDescriptorEntry*>(dest_descriptor_ptr);
     entry->magic         = 0x53525631U;
@@ -1282,6 +1371,75 @@ extern "C" __attribute__((ms_abi)) void Dev_CreateUnorderedAccessView(
                  static_cast<unsigned long long>(res->guest_va),
                  bindless_slot,
                  static_cast<unsigned long long>(dest_descriptor_ptr));
+}
+
+extern "C" __attribute__((ms_abi)) void Dev_CreateRenderTargetView(
+    void* self,
+    void* p_resource,
+    const D3D12_RENDER_TARGET_VIEW_DESC* p_desc,
+    uint64_t dest_descriptor_ptr) {
+    auto* dev = static_cast<GuestComHeader*>(self);
+    auto* res = static_cast<GuestResourceObject*>(p_resource);
+    if (!dev || !dev->gx12 || !res || dest_descriptor_ptr == 0ULL) return;
+
+    const DXGI_FORMAT fmt = (p_desc && p_desc->Format != DXGI_FORMAT_UNKNOWN)
+                          ? p_desc->Format
+                          : (res->format != 0U ? static_cast<DXGI_FORMAT>(res->format) : DXGI_FORMAT_B8G8R8A8_UNORM);
+    const uint32_t bindless_slot = dev->gx12->CreateRenderTargetView(
+        dest_descriptor_ptr,
+        res->guest_va,
+        std::max<uint32_t>(1U, res->width),
+        std::max<uint32_t>(1U, res->height),
+        fmt);
+
+    auto* entry = reinterpret_cast<GuestDescriptorEntry*>(dest_descriptor_ptr);
+    entry->magic         = 0x52545631U; // 'RTV1'
+    entry->bindless_slot = bindless_slot;
+    entry->resource_va   = res->guest_va;
+    entry->byte_size     = res->size_bytes;
+}
+
+extern "C" __attribute__((ms_abi)) void Dev_CreateDepthStencilView(
+    void* self,
+    void* p_resource,
+    const D3D12_DEPTH_STENCIL_VIEW_DESC* p_desc,
+    uint64_t dest_descriptor_ptr) {
+    auto* dev = static_cast<GuestComHeader*>(self);
+    auto* res = static_cast<GuestResourceObject*>(p_resource);
+    if (!dev || !dev->gx12 || !res || dest_descriptor_ptr == 0ULL) return;
+
+    const DXGI_FORMAT fmt = (p_desc && p_desc->Format != DXGI_FORMAT_UNKNOWN)
+                          ? p_desc->Format
+                          : (res->format != 0U ? static_cast<DXGI_FORMAT>(res->format) : DXGI_FORMAT_D32_FLOAT);
+    const uint32_t bindless_slot = dev->gx12->CreateDepthStencilView(
+        dest_descriptor_ptr,
+        res->guest_va,
+        std::max<uint32_t>(1U, res->width),
+        std::max<uint32_t>(1U, res->height),
+        fmt);
+
+    auto* entry = reinterpret_cast<GuestDescriptorEntry*>(dest_descriptor_ptr);
+    entry->magic         = 0x44535631U; // 'DSV1'
+    entry->bindless_slot = bindless_slot;
+    entry->resource_va   = res->guest_va;
+    entry->byte_size     = res->size_bytes;
+}
+
+extern "C" __attribute__((ms_abi)) void Dev_CreateSampler(
+    void* self,
+    const D3D12_SAMPLER_DESC* p_desc,
+    uint64_t dest_descriptor_ptr) {
+    auto* dev = static_cast<GuestComHeader*>(self);
+    if (!dev || !dev->gx12 || dest_descriptor_ptr == 0ULL) return;
+
+    const D3D12_SAMPLER_DESC desc = p_desc ? *p_desc : D3D12_SAMPLER_DESC{};
+    const uint32_t bindless_slot = dev->gx12->CreateSampler(dest_descriptor_ptr, desc);
+
+    auto* entry = reinterpret_cast<GuestDescriptorEntry*>(dest_descriptor_ptr);
+    entry->magic         = 0x534D5031U; // 'SMP1'
+    entry->bindless_slot = bindless_slot;
+    entry->resource_va   = dest_descriptor_ptr;
+    entry->byte_size     = 0U;
 }
 
 extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommittedResource(
@@ -1332,6 +1490,8 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommittedResource(
     res->dimension        = p_desc->dimension;
     res->width            = static_cast<uint32_t>(p_desc->width);
     res->height           = p_desc->height;
+    res->mip_levels       = p_desc->mip_levels ? p_desc->mip_levels : static_cast<uint16_t>(1U);
+    res->format           = p_desc->format;
     if (dev->gx12) {
         dev->gx12->RegisterCommittedResource(scarlett::gx12::CommittedResourceRecord{
             .guest_va      = res_va,
@@ -1339,6 +1499,7 @@ extern "C" __attribute__((ms_abi)) int32_t Dev_CreateCommittedResource(
             .dimension     = static_cast<D3D12_RESOURCE_DIMENSION>(p_desc->dimension),
             .width         = res->width,
             .height        = res->height,
+            .mip_levels    = res->mip_levels,
             .format        = static_cast<DXGI_FORMAT>(p_desc->format),
             .current_state = static_cast<D3D12_RESOURCE_STATES>(initial_state),
             .bindless_slot = 0U
@@ -1425,6 +1586,9 @@ extern "C" __attribute__((ms_abi)) int32_t HleMsAbi_D3D12XboxCreateDevice(void* 
     vtbl[17] = reinterpret_cast<uint64_t>(&Dev_CreateConstantBufferView);
     vtbl[18] = reinterpret_cast<uint64_t>(&Dev_CreateShaderResourceView);
     vtbl[19] = reinterpret_cast<uint64_t>(&Dev_CreateUnorderedAccessView);
+    vtbl[20] = reinterpret_cast<uint64_t>(&Dev_CreateRenderTargetView);
+    vtbl[21] = reinterpret_cast<uint64_t>(&Dev_CreateDepthStencilView);
+    vtbl[22] = reinterpret_cast<uint64_t>(&Dev_CreateSampler);
     vtbl[27] = reinterpret_cast<uint64_t>(&Dev_CreateCommittedResource);
     vtbl[36] = reinterpret_cast<uint64_t>(&Dev_CreateFence);
 

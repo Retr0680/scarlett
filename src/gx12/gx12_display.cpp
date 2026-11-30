@@ -29,6 +29,34 @@ void ScarlettDisplayEngine::ShutdownVulkanBackend() {
     if (vk_device_ != VK_NULL_HANDLE) {
         vkDeviceWaitIdle(vk_device_);
     }
+    for (auto& [va, gtex] : guest_textures_) {
+        (void)va;
+        if (gtex.view != VK_NULL_HANDLE) vkDestroyImageView(vk_device_, gtex.view, nullptr);
+        if (gtex.image != VK_NULL_HANDLE) vkDestroyImage(vk_device_, gtex.image, nullptr);
+        if (gtex.memory != VK_NULL_HANDLE) vkFreeMemory(vk_device_, gtex.memory, nullptr);
+    }
+    guest_textures_.clear();
+    for (auto& [key, gsamp] : guest_samplers_) {
+        (void)key;
+        if (gsamp.sampler != VK_NULL_HANDLE) vkDestroySampler(vk_device_, gsamp.sampler, nullptr);
+    }
+    guest_samplers_.clear();
+    if (vk_dummy_sampler_ != VK_NULL_HANDLE) {
+        vkDestroySampler(vk_device_, vk_dummy_sampler_, nullptr);
+        vk_dummy_sampler_ = VK_NULL_HANDLE;
+    }
+    if (vk_dummy_image_view_ != VK_NULL_HANDLE) {
+        vkDestroyImageView(vk_device_, vk_dummy_image_view_, nullptr);
+        vk_dummy_image_view_ = VK_NULL_HANDLE;
+    }
+    if (vk_dummy_image_ != VK_NULL_HANDLE) {
+        vkDestroyImage(vk_device_, vk_dummy_image_, nullptr);
+        vk_dummy_image_ = VK_NULL_HANDLE;
+    }
+    if (vk_dummy_image_mem_ != VK_NULL_HANDLE) {
+        vkFreeMemory(vk_device_, vk_dummy_image_mem_, nullptr);
+        vk_dummy_image_mem_ = VK_NULL_HANDLE;
+    }
     for (auto& [va, gbuf] : guest_vmem_buffers_) {
         (void)va;
         if (gbuf.mapped_ptr && gbuf.memory != VK_NULL_HANDLE) {
@@ -59,7 +87,12 @@ void ScarlettDisplayEngine::ShutdownVulkanBackend() {
         vkFreeMemory(vk_device_, vk_offscreen_memory_, nullptr);
         vk_offscreen_memory_ = VK_NULL_HANDLE;
     }
-    offscreen_has_draw_ = false;
+    offscreen_layout_       = VK_IMAGE_LAYOUT_UNDEFINED;
+    offscreen_initialized_  = false;
+    offscreen_has_draw_     = false;
+    last_drawn_color_image_ = VK_NULL_HANDLE;
+    depth_layout_           = VK_IMAGE_LAYOUT_UNDEFINED;
+    depth_initialized_      = false;
     for (auto& [slot, buf] : bindless_buffers_) {
         if (buf.buffer != VK_NULL_HANDLE) vkDestroyBuffer(vk_device_, buf.buffer, nullptr);
         if (buf.memory != VK_NULL_HANDLE) vkFreeMemory(vk_device_, buf.memory, nullptr);
@@ -349,7 +382,7 @@ bool ScarlettDisplayEngine::InitVulkanBackend(uint32_t width, uint32_t height) {
         return false;
     }
 
-    (void)EnsureDummyBuffer();
+    (void)EnsureDummyResources();
     (void)EnsureOffscreenTargets(vk_swapchain_extent_.width, vk_swapchain_extent_.height);
 
     std::fprintf(stdout,
@@ -370,39 +403,112 @@ uint32_t ScarlettDisplayEngine::FindMemoryType(uint32_t type_bits, VkMemoryPrope
     return UINT32_MAX;
 }
 
-bool ScarlettDisplayEngine::EnsureDummyBuffer() {
+bool ScarlettDisplayEngine::EnsureDummyResources() {
     if (vk_device_ == VK_NULL_HANDLE) return false;
-    if (vk_dummy_buffer_ != VK_NULL_HANDLE) return true;
 
-    VkBufferCreateInfo bi{};
-    bi.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bi.size        = 256;
-    bi.usage       = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vkCreateBuffer(vk_device_, &bi, nullptr, &vk_dummy_buffer_) != VK_SUCCESS) return false;
+    if (vk_dummy_buffer_ == VK_NULL_HANDLE) {
+        VkBufferCreateInfo bi{};
+        bi.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size        = 256;
+        bi.usage       = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(vk_device_, &bi, nullptr, &vk_dummy_buffer_) != VK_SUCCESS) return false;
 
-    VkMemoryRequirements mr{};
-    vkGetBufferMemoryRequirements(vk_device_, vk_dummy_buffer_, &mr);
-    const uint32_t mem_idx = FindMemoryType(
-        mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (mem_idx == UINT32_MAX) {
-        vkDestroyBuffer(vk_device_, vk_dummy_buffer_, nullptr);
-        vk_dummy_buffer_ = VK_NULL_HANDLE;
-        return false;
+        VkMemoryRequirements mr{};
+        vkGetBufferMemoryRequirements(vk_device_, vk_dummy_buffer_, &mr);
+        const uint32_t mem_idx = FindMemoryType(
+            mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (mem_idx == UINT32_MAX) return false;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mem_idx};
+        if (vkAllocateMemory(vk_device_, &ai, nullptr, &vk_dummy_memory_) != VK_SUCCESS) return false;
+        vkBindBufferMemory(vk_device_, vk_dummy_buffer_, vk_dummy_memory_, 0);
+        void* mapped = nullptr;
+        if (vkMapMemory(vk_device_, vk_dummy_memory_, 0, 256, 0, &mapped) == VK_SUCCESS && mapped) {
+            std::memset(mapped, 0, 256);
+            vkUnmapMemory(vk_device_, vk_dummy_memory_);
+        }
     }
-    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mem_idx};
-    if (vkAllocateMemory(vk_device_, &ai, nullptr, &vk_dummy_memory_) != VK_SUCCESS) {
-        vkDestroyBuffer(vk_device_, vk_dummy_buffer_, nullptr);
-        vk_dummy_buffer_ = VK_NULL_HANDLE;
-        return false;
+
+    if (vk_dummy_sampler_ == VK_NULL_HANDLE) {
+        VkSamplerCreateInfo samp_ci{};
+        samp_ci.sType        = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        samp_ci.magFilter    = VK_FILTER_NEAREST;
+        samp_ci.minFilter    = VK_FILTER_NEAREST;
+        samp_ci.mipmapMode   = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        samp_ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        samp_ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        samp_ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        if (vkCreateSampler(vk_device_, &samp_ci, nullptr, &vk_dummy_sampler_) != VK_SUCCESS) return false;
     }
-    vkBindBufferMemory(vk_device_, vk_dummy_buffer_, vk_dummy_memory_, 0);
-    void* mapped = nullptr;
-    if (vkMapMemory(vk_device_, vk_dummy_memory_, 0, 256, 0, &mapped) == VK_SUCCESS && mapped) {
-        std::memset(mapped, 0, 256);
-        vkUnmapMemory(vk_device_, vk_dummy_memory_);
+
+    if (vk_dummy_image_ == VK_NULL_HANDLE && vk_cmd_pool_ != VK_NULL_HANDLE && vk_graphics_queue_ != VK_NULL_HANDLE) {
+        VkImageCreateInfo img_ci{};
+        img_ci.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        img_ci.imageType     = VK_IMAGE_TYPE_2D;
+        img_ci.format        = VK_FORMAT_R8G8B8A8_UNORM;
+        img_ci.extent        = {1, 1, 1};
+        img_ci.mipLevels     = 1;
+        img_ci.arrayLayers   = 1;
+        img_ci.samples       = VK_SAMPLE_COUNT_1_BIT;
+        img_ci.tiling        = VK_IMAGE_TILING_OPTIMAL;
+        img_ci.usage         = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        img_ci.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+        img_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(vk_device_, &img_ci, nullptr, &vk_dummy_image_) != VK_SUCCESS) return false;
+        VkMemoryRequirements mr{};
+        vkGetImageMemoryRequirements(vk_device_, vk_dummy_image_, &mr);
+        const uint32_t mem_idx = FindMemoryType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mem_idx == UINT32_MAX) return false;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mem_idx};
+        if (vkAllocateMemory(vk_device_, &ai, nullptr, &vk_dummy_image_mem_) != VK_SUCCESS) return false;
+        vkBindImageMemory(vk_device_, vk_dummy_image_, vk_dummy_image_mem_, 0);
+
+        VkImageViewCreateInfo iv_ci{
+            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0,
+            vk_dummy_image_, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+            {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+        };
+        if (vkCreateImageView(vk_device_, &iv_ci, nullptr, &vk_dummy_image_view_) != VK_SUCCESS) return false;
+
+        // Transition dummy 1x1 image to SHADER_READ_ONLY_OPTIMAL with white pixel
+        VkCommandBufferAllocateInfo cb_ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, vk_cmd_pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        vkAllocateCommandBuffers(vk_device_, &cb_ai, &cmd);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        vkBeginCommandBuffer(cmd, &bi);
+
+        VkImageMemoryBarrier to_dst{
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, vk_dummy_image_, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+        };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+
+        VkClearColorValue white{};
+        white.float32[0] = 1.0f; white.float32[1] = 1.0f; white.float32[2] = 1.0f; white.float32[3] = 1.0f;
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, vk_dummy_image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &white, 1, &range);
+
+        VkImageMemoryBarrier to_srv{
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, vk_dummy_image_, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+        };
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &to_srv);
+        vkEndCommandBuffer(cmd);
+
+        VkFenceCreateInfo f_ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+        VkFence fence = VK_NULL_HANDLE;
+        vkCreateFence(vk_device_, &f_ci, nullptr, &fence);
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+        vkQueueSubmit(vk_graphics_queue_, 1, &submit, fence);
+        vkWaitForFences(vk_device_, 1, &fence, VK_TRUE, UINT64_MAX);
+        vkDestroyFence(vk_device_, fence, nullptr);
+        vkFreeCommandBuffers(vk_device_, vk_cmd_pool_, 1, &cmd);
     }
+
     return true;
 }
 
@@ -448,8 +554,8 @@ bool ScarlettDisplayEngine::EnsureOffscreenTargets(uint32_t width, uint32_t heig
             VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D,
             VK_FORMAT_D32_SFLOAT, {width, height, 1}, 1, 1,
             VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE,
-            0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED
         };
         if (vkCreateImage(vk_device_, &di, nullptr, &vk_depth_image_) != VK_SUCCESS) return false;
         VkMemoryRequirements dmr{};
@@ -594,7 +700,7 @@ HRESULT ScarlettDisplayEngine::InitializeOffscreenVulkan(uint32_t width, uint32_
 
     VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT};
     if (vkCreateFence(vk_device_, &fence_info, nullptr, &vk_in_flight_fence_) != VK_SUCCESS ||
-        !EnsureDummyBuffer() ||
+        !EnsureDummyResources() ||
         !EnsureOffscreenTargets(width, height)) {
         ShutdownVulkanBackend();
         return S_OK;
@@ -692,7 +798,12 @@ HRESULT ScarlettDisplayEngine::PresentX(
     present_submitted_count_.fetch_add(1ULL, std::memory_order_relaxed);
 
     if (vk_swapchain_ == VK_NULL_HANDLE || vk_device_ == VK_NULL_HANDLE) {
-        offscreen_has_draw_ = false;
+        offscreen_layout_       = VK_IMAGE_LAYOUT_UNDEFINED;
+    offscreen_initialized_  = false;
+    offscreen_has_draw_     = false;
+    last_drawn_color_image_ = VK_NULL_HANDLE;
+    depth_layout_           = VK_IMAGE_LAYOUT_UNDEFINED;
+    depth_initialized_      = false;
         return S_OK;
     }
 
@@ -730,7 +841,7 @@ HRESULT ScarlettDisplayEngine::PresentX(
         VK_PIPELINE_STAGE_TRANSFER_BIT,
         0, 0, nullptr, 0, nullptr, 1, &to_dst);
 
-    if (offscreen_has_draw_ && vk_offscreen_image_ != VK_NULL_HANDLE) {
+    if (offscreen_has_draw_ && last_drawn_color_image_ != VK_NULL_HANDLE) {
         VkImageMemoryBarrier off_to_src{};
         off_to_src.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         off_to_src.srcAccessMask       = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -739,7 +850,7 @@ HRESULT ScarlettDisplayEngine::PresentX(
         off_to_src.newLayout           = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         off_to_src.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         off_to_src.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        off_to_src.image               = vk_offscreen_image_;
+        off_to_src.image               = last_drawn_color_image_;
         off_to_src.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         vkCmdPipelineBarrier(
             cmd,
@@ -749,14 +860,14 @@ HRESULT ScarlettDisplayEngine::PresentX(
 
         VkImageBlit blit{};
         blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-        blit.srcOffsets[1]  = { static_cast<int32_t>(vk_swapchain_extent_.width),
-                                static_cast<int32_t>(vk_swapchain_extent_.height), 1 };
+        blit.srcOffsets[1]  = { static_cast<int32_t>(last_drawn_color_extent_.width),
+                                static_cast<int32_t>(last_drawn_color_extent_.height), 1 };
         blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         blit.dstOffsets[1]  = { static_cast<int32_t>(vk_swapchain_extent_.width),
                                 static_cast<int32_t>(vk_swapchain_extent_.height), 1 };
         vkCmdBlitImage(
             cmd,
-            vk_offscreen_image_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            last_drawn_color_image_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             vk_swapchain_images_[image_index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             1, &blit, VK_FILTER_NEAREST);
 
@@ -768,7 +879,7 @@ HRESULT ScarlettDisplayEngine::PresentX(
         off_to_att.newLayout           = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         off_to_att.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         off_to_att.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        off_to_att.image               = vk_offscreen_image_;
+        off_to_att.image               = last_drawn_color_image_;
         off_to_att.subresourceRange    = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         vkCmdPipelineBarrier(
             cmd,
@@ -2098,13 +2209,436 @@ bool ScarlettDisplayEngine::ReadbackGuestVmemBuffer(
     return true;
 }
 
-bool ScarlettDisplayEngine::ReadbackOffscreenColorPixel(
+namespace {
+
+VkFormat DxgiFormatToVkFormat(DXGI_FORMAT fmt, bool is_depth) noexcept {
+    switch (fmt) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:      return VK_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return VK_FORMAT_R8G8B8A8_SRGB;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:      return VK_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:  return VK_FORMAT_R32G32B32A32_SFLOAT;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:  return VK_FORMAT_R16G16B16A16_SFLOAT;
+        case DXGI_FORMAT_D32_FLOAT:           return VK_FORMAT_D32_SFLOAT;
+        case DXGI_FORMAT_R32_FLOAT:           return is_depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R32_SFLOAT;
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:   return VK_FORMAT_D24_UNORM_S8_UINT;
+        default:                              return is_depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+    }
+}
+
+VkSamplerAddressMode DxgiAddressModeToVk(uint32_t mode) noexcept {
+    switch (mode) {
+        case 1:  return VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        case 2:  return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+        case 3:  return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        case 4:  return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    }
+}
+
+} // namespace
+
+GuestVulkanTexture2D* ScarlettDisplayEngine::FindOrCreateGuestTextureInternal(
+    uint64_t guest_va,
+    uint32_t width,
+    uint32_t height,
+    uint32_t mip_levels,
+    DXGI_FORMAT format,
+    const void* pixel_data,
+    size_t byte_size,
+    bool is_render_target,
+    bool is_depth_stencil) {
+    if (vk_device_ == VK_NULL_HANDLE || vk_physical_device_ == VK_NULL_HANDLE ||
+        vk_graphics_queue_ == VK_NULL_HANDLE || vk_cmd_pool_ == VK_NULL_HANDLE ||
+        guest_va == 0ULL || width == 0U || height == 0U) {
+        return nullptr;
+    }
+
+    const VkFormat vk_fmt = DxgiFormatToVkFormat(format, is_depth_stencil);
+    const uint32_t mips   = (mip_levels > 0U) ? mip_levels : 1U;
+    const VkImageAspectFlags aspect = is_depth_stencil ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+
+    auto it = guest_textures_.find(guest_va);
+    if (it != guest_textures_.end()) {
+        const bool same_shape = (it->second.width == width && it->second.height == height &&
+                                 it->second.format == vk_fmt && it->second.aspect == aspect);
+        if (!same_shape) {
+            vkDeviceWaitIdle(vk_device_);
+            if (it->second.view != VK_NULL_HANDLE) vkDestroyImageView(vk_device_, it->second.view, nullptr);
+            if (it->second.image != VK_NULL_HANDLE) vkDestroyImage(vk_device_, it->second.image, nullptr);
+            if (it->second.memory != VK_NULL_HANDLE) vkFreeMemory(vk_device_, it->second.memory, nullptr);
+            guest_textures_.erase(it);
+            it = guest_textures_.end();
+        }
+    }
+
+    if (it == guest_textures_.end()) {
+        VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (is_render_target) {
+            usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        } else if (is_depth_stencil) {
+            usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        }
+
+        VkImageCreateInfo img_ci{};
+        img_ci.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        img_ci.imageType     = VK_IMAGE_TYPE_2D;
+        img_ci.format        = vk_fmt;
+        img_ci.extent        = {width, height, 1};
+        img_ci.mipLevels     = mips;
+        img_ci.arrayLayers   = 1;
+        img_ci.samples       = VK_SAMPLE_COUNT_1_BIT;
+        img_ci.tiling        = VK_IMAGE_TILING_OPTIMAL;
+        img_ci.usage         = usage;
+        img_ci.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
+        img_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        VkImage tex_image = VK_NULL_HANDLE;
+        if (vkCreateImage(vk_device_, &img_ci, nullptr, &tex_image) != VK_SUCCESS) return nullptr;
+
+        VkMemoryRequirements mr{};
+        vkGetImageMemoryRequirements(vk_device_, tex_image, &mr);
+        const uint32_t mem_idx = FindMemoryType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mem_idx == UINT32_MAX) {
+            vkDestroyImage(vk_device_, tex_image, nullptr);
+            return nullptr;
+        }
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mem_idx};
+        VkDeviceMemory tex_mem = VK_NULL_HANDLE;
+        if (vkAllocateMemory(vk_device_, &ai, nullptr, &tex_mem) != VK_SUCCESS) {
+            vkDestroyImage(vk_device_, tex_image, nullptr);
+            return nullptr;
+        }
+        vkBindImageMemory(vk_device_, tex_image, tex_mem, 0);
+
+        VkImageViewCreateInfo iv_ci{};
+        iv_ci.sType            = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        iv_ci.image            = tex_image;
+        iv_ci.viewType         = VK_IMAGE_VIEW_TYPE_2D;
+        iv_ci.format           = vk_fmt;
+        iv_ci.subresourceRange = {aspect, 0, mips, 0, 1};
+        VkImageView tex_view = VK_NULL_HANDLE;
+        if (vkCreateImageView(vk_device_, &iv_ci, nullptr, &tex_view) != VK_SUCCESS) {
+            vkDestroyImage(vk_device_, tex_image, nullptr);
+            vkFreeMemory(vk_device_, tex_mem, nullptr);
+            return nullptr;
+        }
+
+        it = guest_textures_.emplace(
+            guest_va,
+            GuestVulkanTexture2D{
+                .image       = tex_image,
+                .memory      = tex_mem,
+                .view        = tex_view,
+                .width       = width,
+                .height      = height,
+                .mip_levels  = mips,
+                .format      = vk_fmt,
+                .aspect      = aspect,
+                .layout      = VK_IMAGE_LAYOUT_UNDEFINED,
+                .initialized = false
+            }).first;
+    }
+
+    if (!is_render_target && !is_depth_stencil && pixel_data && byte_size >= 4U) {
+        VkBufferCreateInfo stage_bi{
+            VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, byte_size,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr
+        };
+        VkBuffer stage_buf = VK_NULL_HANDLE;
+        if (vkCreateBuffer(vk_device_, &stage_bi, nullptr, &stage_buf) != VK_SUCCESS) return nullptr;
+        VkMemoryRequirements stage_mr{};
+        vkGetBufferMemoryRequirements(vk_device_, stage_buf, &stage_mr);
+        const uint32_t stage_mem_idx = FindMemoryType(
+            stage_mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (stage_mem_idx == UINT32_MAX) {
+            vkDestroyBuffer(vk_device_, stage_buf, nullptr);
+            return nullptr;
+        }
+        VkMemoryAllocateInfo stage_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, stage_mr.size, stage_mem_idx};
+        VkDeviceMemory stage_mem = VK_NULL_HANDLE;
+        if (vkAllocateMemory(vk_device_, &stage_ai, nullptr, &stage_mem) != VK_SUCCESS) {
+            vkDestroyBuffer(vk_device_, stage_buf, nullptr);
+            return nullptr;
+        }
+        vkBindBufferMemory(vk_device_, stage_buf, stage_mem, 0);
+
+        void* mapped = nullptr;
+        vkMapMemory(vk_device_, stage_mem, 0, byte_size, 0, &mapped);
+        std::memcpy(mapped, pixel_data, byte_size);
+        vkUnmapMemory(vk_device_, stage_mem);
+
+        VkCommandBufferAllocateInfo cb_ai{
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, vk_cmd_pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1
+        };
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        vkAllocateCommandBuffers(vk_device_, &cb_ai, &cmd);
+        VkCommandBufferBeginInfo bi{
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr
+        };
+        vkBeginCommandBuffer(cmd, &bi);
+
+        VkImageMemoryBarrier to_dst{
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+            0, VK_ACCESS_TRANSFER_WRITE_BIT,
+            it->second.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            it->second.image, {aspect, 0, 1, 0, 1}
+        };
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &to_dst);
+
+        VkBufferImageCopy region{0, 0, 0, {aspect, 0, 0, 1}, {0, 0, 0}, {width, height, 1}};
+        vkCmdCopyBufferToImage(cmd, stage_buf, it->second.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+        VkImageMemoryBarrier to_srv{
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            it->second.image, {aspect, 0, 1, 0, 1}
+        };
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &to_srv);
+        vkEndCommandBuffer(cmd);
+
+        VkFenceCreateInfo fence_ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+        VkFence fence = VK_NULL_HANDLE;
+        vkCreateFence(vk_device_, &fence_ci, nullptr, &fence);
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+        vkQueueSubmit(vk_graphics_queue_, 1, &submit, fence);
+        vkWaitForFences(vk_device_, 1, &fence, VK_TRUE, UINT64_MAX);
+        vkDestroyFence(vk_device_, fence, nullptr);
+        vkFreeCommandBuffers(vk_device_, vk_cmd_pool_, 1, &cmd);
+        vkDestroyBuffer(vk_device_, stage_buf, nullptr);
+        vkFreeMemory(vk_device_, stage_mem, nullptr);
+
+        it->second.layout      = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        it->second.initialized = true;
+    }
+
+    return &it->second;
+}
+
+bool ScarlettDisplayEngine::RegisterGuestTexture2D(
+    uint64_t guest_va,
+    uint32_t width,
+    uint32_t height,
+    uint32_t mip_levels,
+    DXGI_FORMAT format,
+    const void* pixel_data,
+    size_t byte_size,
+    bool is_render_target,
+    bool is_depth_stencil) {
+    return FindOrCreateGuestTextureInternal(
+        guest_va, width, height, mip_levels, format, pixel_data, byte_size,
+        is_render_target, is_depth_stencil) != nullptr;
+}
+
+bool ScarlettDisplayEngine::RegisterGuestSampler(
+    uint64_t sampler_key,
+    const D3D12_SAMPLER_DESC& desc) {
+    if (vk_device_ == VK_NULL_HANDLE || sampler_key == 0ULL) return false;
+    if (auto existing = guest_samplers_.find(sampler_key); existing != guest_samplers_.end()) {
+        vkDeviceWaitIdle(vk_device_);
+        if (existing->second.sampler != VK_NULL_HANDLE) {
+            vkDestroySampler(vk_device_, existing->second.sampler, nullptr);
+        }
+        guest_samplers_.erase(existing);
+    }
+
+    const bool is_linear = (desc.Filter >= 0x10U);
+    VkSamplerCreateInfo sci{};
+    sci.sType        = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sci.magFilter    = is_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    sci.minFilter    = is_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    sci.mipmapMode   = is_linear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.addressModeU = DxgiAddressModeToVk(desc.AddressU);
+    sci.addressModeV = DxgiAddressModeToVk(desc.AddressV);
+    sci.addressModeW = DxgiAddressModeToVk(desc.AddressW);
+    sci.mipLodBias   = desc.MipLODBias;
+    sci.minLod       = desc.MinLOD;
+    sci.maxLod       = desc.MaxLOD;
+
+    VkSampler samp = VK_NULL_HANDLE;
+    if (vkCreateSampler(vk_device_, &sci, nullptr, &samp) != VK_SUCCESS) return false;
+    guest_samplers_.emplace(sampler_key, GuestVulkanSampler{samp, desc.Filter, desc.AddressU, desc.AddressV});
+    return true;
+}
+
+bool ScarlettDisplayEngine::ClearRenderTarget(uint64_t rtv_va, const float color_rgba[4]) {
+    if (vk_device_ == VK_NULL_HANDLE || vk_cmd_pool_ == VK_NULL_HANDLE ||
+        vk_graphics_queue_ == VK_NULL_HANDLE || !color_rgba) {
+        return false;
+    }
+    if (!EnsureOffscreenTargets(vk_swapchain_extent_.width, vk_swapchain_extent_.height)) {
+        return false;
+    }
+
+    VkImage target_img = vk_offscreen_image_;
+    VkImageLayout* target_layout = &offscreen_layout_;
+    bool* target_init = &offscreen_initialized_;
+    if (rtv_va != 0ULL) {
+        if (auto it = guest_textures_.find(rtv_va); it != guest_textures_.end()) {
+            target_img    = it->second.image;
+            target_layout = &it->second.layout;
+            target_init   = &it->second.initialized;
+        }
+    }
+    if (target_img == VK_NULL_HANDLE) return false;
+
+    VkCommandBufferAllocateInfo cb_ai{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, vk_cmd_pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1
+    };
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    vkAllocateCommandBuffers(vk_device_, &cb_ai, &cmd);
+    VkCommandBufferBeginInfo bi{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr
+    };
+    vkBeginCommandBuffer(cmd, &bi);
+
+    VkImageMemoryBarrier to_dst{
+        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+        0, VK_ACCESS_TRANSFER_WRITE_BIT,
+        *target_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        target_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+    };
+    vkCmdPipelineBarrier(
+        cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 0, nullptr, 0, nullptr, 1, &to_dst);
+
+    VkClearColorValue cv{};
+    std::memcpy(cv.float32, color_rgba, sizeof(cv.float32));
+    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(cmd, target_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &range);
+
+    VkImageMemoryBarrier to_att{
+        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        target_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+    };
+    vkCmdPipelineBarrier(
+        cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        0, 0, nullptr, 0, nullptr, 1, &to_att);
+    vkEndCommandBuffer(cmd);
+
+    VkFenceCreateInfo fence_ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+    VkFence fence = VK_NULL_HANDLE;
+    vkCreateFence(vk_device_, &fence_ci, nullptr, &fence);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+    const bool ok = (vkQueueSubmit(vk_graphics_queue_, 1, &submit, fence) == VK_SUCCESS);
+    if (ok) {
+        vkWaitForFences(vk_device_, 1, &fence, VK_TRUE, UINT64_MAX);
+        *target_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        *target_init   = true;
+    }
+    vkDestroyFence(vk_device_, fence, nullptr);
+    vkFreeCommandBuffers(vk_device_, vk_cmd_pool_, 1, &cmd);
+    return ok;
+}
+
+bool ScarlettDisplayEngine::ClearDepthTarget(uint64_t dsv_va, float depth, uint8_t stencil) {
+    if (vk_device_ == VK_NULL_HANDLE || vk_cmd_pool_ == VK_NULL_HANDLE ||
+        vk_graphics_queue_ == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (!EnsureOffscreenTargets(vk_swapchain_extent_.width, vk_swapchain_extent_.height)) {
+        return false;
+    }
+
+    VkImage target_img = vk_depth_image_;
+    VkImageLayout* target_layout = &depth_layout_;
+    bool* target_init = &depth_initialized_;
+    if (dsv_va != 0ULL) {
+        if (auto it = guest_textures_.find(dsv_va); it != guest_textures_.end()) {
+            target_img    = it->second.image;
+            target_layout = &it->second.layout;
+            target_init   = &it->second.initialized;
+        }
+    }
+    if (target_img == VK_NULL_HANDLE) return false;
+
+    VkCommandBufferAllocateInfo cb_ai{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, vk_cmd_pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1
+    };
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    vkAllocateCommandBuffers(vk_device_, &cb_ai, &cmd);
+    VkCommandBufferBeginInfo bi{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr
+    };
+    vkBeginCommandBuffer(cmd, &bi);
+
+    VkImageMemoryBarrier to_dst{
+        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+        0, VK_ACCESS_TRANSFER_WRITE_BIT,
+        *target_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        target_img, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}
+    };
+    vkCmdPipelineBarrier(
+        cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 0, nullptr, 0, nullptr, 1, &to_dst);
+
+    VkClearDepthStencilValue dsv_clear{depth, static_cast<uint32_t>(stencil)};
+    VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    vkCmdClearDepthStencilImage(cmd, target_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dsv_clear, 1, &range);
+
+    VkImageMemoryBarrier to_att{
+        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        target_img, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}
+    };
+    vkCmdPipelineBarrier(
+        cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+        0, 0, nullptr, 0, nullptr, 1, &to_att);
+    vkEndCommandBuffer(cmd);
+
+    VkFenceCreateInfo fence_ci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+    VkFence fence = VK_NULL_HANDLE;
+    vkCreateFence(vk_device_, &fence_ci, nullptr, &fence);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+    const bool ok = (vkQueueSubmit(vk_graphics_queue_, 1, &submit, fence) == VK_SUCCESS);
+    if (ok) {
+        vkWaitForFences(vk_device_, 1, &fence, VK_TRUE, UINT64_MAX);
+        *target_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        *target_init   = true;
+    }
+    vkDestroyFence(vk_device_, fence, nullptr);
+    vkFreeCommandBuffers(vk_device_, vk_cmd_pool_, 1, &cmd);
+    return ok;
+}
+
+bool ScarlettDisplayEngine::ReadbackRenderTargetPixel(
+    uint64_t rtv_va,
     uint32_t x,
     uint32_t y,
     uint8_t out_rgba[4]) const {
-    if (vk_device_ == VK_NULL_HANDLE || vk_offscreen_image_ == VK_NULL_HANDLE ||
+    VkImage img = vk_offscreen_image_;
+    VkFormat fmt = vk_swapchain_format_;
+    uint32_t w = vk_swapchain_extent_.width;
+    uint32_t h = vk_swapchain_extent_.height;
+    if (rtv_va != 0ULL) {
+        if (auto it = guest_textures_.find(rtv_va); it != guest_textures_.end()) {
+            img = it->second.image;
+            fmt = it->second.format;
+            w   = it->second.width;
+            h   = it->second.height;
+        }
+    }
+
+    if (vk_device_ == VK_NULL_HANDLE || img == VK_NULL_HANDLE ||
         vk_graphics_queue_ == VK_NULL_HANDLE || vk_cmd_pool_ == VK_NULL_HANDLE ||
-        !out_rgba || x >= vk_swapchain_extent_.width || y >= vk_swapchain_extent_.height) {
+        !out_rgba || x >= w || y >= h) {
         return false;
     }
 
@@ -2146,7 +2680,7 @@ bool ScarlettDisplayEngine::ReadbackOffscreenColorPixel(
         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-        vk_offscreen_image_, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+        img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
     };
     vkCmdPipelineBarrier(
         cmd,
@@ -2158,14 +2692,14 @@ bool ScarlettDisplayEngine::ReadbackOffscreenColorPixel(
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageOffset      = {static_cast<int32_t>(x), static_cast<int32_t>(y), 0};
     region.imageExtent      = {1, 1, 1};
-    vkCmdCopyImageToBuffer(cmd, vk_offscreen_image_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read_buf, 1, &region);
+    vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read_buf, 1, &region);
 
     VkImageMemoryBarrier to_att{
         VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
         VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-        vk_offscreen_image_, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+        img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
     };
     vkCmdPipelineBarrier(
         cmd,
@@ -2186,8 +2720,7 @@ bool ScarlettDisplayEngine::ReadbackOffscreenColorPixel(
     void* mapped = nullptr;
     if (vkMapMemory(vk_device_, read_mem, 0, 4, 0, &mapped) == VK_SUCCESS && mapped) {
         const auto* px = static_cast<const uint8_t*>(mapped);
-        if (vk_swapchain_format_ == VK_FORMAT_B8G8R8A8_UNORM ||
-            vk_swapchain_format_ == VK_FORMAT_B8G8R8A8_SRGB) {
+        if (fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB) {
             out_rgba[0] = px[2];
             out_rgba[1] = px[1];
             out_rgba[2] = px[0];
@@ -2203,19 +2736,28 @@ bool ScarlettDisplayEngine::ReadbackOffscreenColorPixel(
     return true;
 }
 
+bool ScarlettDisplayEngine::ReadbackOffscreenColorPixel(
+    uint32_t x,
+    uint32_t y,
+    uint8_t out_rgba[4]) const {
+    return ReadbackRenderTargetPixel(0ULL, x, y, out_rgba);
+}
+
 bool ScarlettDisplayEngine::EnsureBindlessComputeLayout() {
     if (vk_device_ == VK_NULL_HANDLE) return false;
     if (vk_bindless_pipe_layout_ != VK_NULL_HANDLE) return true;
-    (void)EnsureDummyBuffer();
+    (void)EnsureDummyResources();
 
-    VkDescriptorSetLayoutBinding set0_bindings[4]{
+    VkDescriptorSetLayoutBinding set0_bindings[6]{
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {5, VK_DESCRIPTOR_TYPE_SAMPLER,        1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
     };
     VkDescriptorSetLayoutCreateInfo dsl0_ci{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, set0_bindings
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 6, set0_bindings
     };
     if (vkCreateDescriptorSetLayout(vk_device_, &dsl0_ci, nullptr, &vk_bindless_dsl_[0]) != VK_SUCCESS) return false;
 
@@ -2255,17 +2797,19 @@ bool ScarlettDisplayEngine::EnsureBindlessComputeLayout() {
 bool ScarlettDisplayEngine::EnsureBindlessGraphicsLayout() {
     if (vk_device_ == VK_NULL_HANDLE) return false;
     if (vk_gfx_bindless_pipe_layout_ != VK_NULL_HANDLE) return true;
-    (void)EnsureDummyBuffer();
+    (void)EnsureDummyResources();
 
     const VkShaderStageFlags gfx_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-    VkDescriptorSetLayoutBinding set0_bindings[4]{
+    VkDescriptorSetLayoutBinding set0_bindings[6]{
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, gfx_stages, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, gfx_stages, nullptr},
         {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, gfx_stages, nullptr},
-        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, gfx_stages, nullptr}
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, gfx_stages, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1, gfx_stages, nullptr},
+        {5, VK_DESCRIPTOR_TYPE_SAMPLER,        1, gfx_stages, nullptr}
     };
     VkDescriptorSetLayoutCreateInfo dsl0_ci{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, set0_bindings
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 6, set0_bindings
     };
     if (vkCreateDescriptorSetLayout(vk_device_, &dsl0_ci, nullptr, &vk_gfx_bindless_dsl_[0]) != VK_SUCCESS) return false;
 
@@ -2313,7 +2857,9 @@ bool ScarlettDisplayEngine::ExecuteGuestComputeDispatchSpirv(
     bool* out_cache_hit,
     GuestBufferBinding uav0,
     GuestBufferBinding cbv0,
-    GuestBufferBinding srv0) {
+    GuestBufferBinding srv0,
+    GuestTextureBinding srv_tex,
+    GuestSamplerBinding srv_sampler) {
     if (vk_device_ == VK_NULL_HANDLE || vk_cmd_pool_ == VK_NULL_HANDLE ||
         vk_graphics_queue_ == VK_NULL_HANDLE || cs_spirv_words.empty() || !entry_point ||
         group_x == 0 || group_y == 0 || group_z == 0) {
@@ -2376,23 +2922,26 @@ bool ScarlettDisplayEngine::ExecuteGuestComputeDispatchSpirv(
                               : nullptr;
     VkBuffer srv_buf = srv_vk ? srv_vk->buffer : vk_dummy_buffer_;
 
-    VkSamplerCreateInfo samp_ci{};
-    samp_ci.sType        = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    samp_ci.magFilter    = VK_FILTER_NEAREST;
-    samp_ci.minFilter    = VK_FILTER_NEAREST;
-    samp_ci.mipmapMode   = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    samp_ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samp_ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samp_ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    VkSampler tex_sampler = VK_NULL_HANDLE;
-    vkCreateSampler(vk_device_, &samp_ci, nullptr, &tex_sampler);
+    GuestVulkanTexture2D* tex_vk = (srv_tex.guest_va != 0ULL && srv_tex.width > 0U && srv_tex.height > 0U)
+                                 ? FindOrCreateGuestTextureInternal(
+                                       srv_tex.guest_va, srv_tex.width, srv_tex.height, srv_tex.mip_levels,
+                                       srv_tex.format, srv_tex.pixel_data, srv_tex.byte_size, false, false)
+                                 : nullptr;
+    VkImageView srv_tex_view = (tex_vk && tex_vk->view != VK_NULL_HANDLE) ? tex_vk->view : vk_dummy_image_view_;
+
+    VkSampler active_sampler = vk_dummy_sampler_;
+    if (srv_sampler.sampler_key != 0ULL) {
+        if (auto sit = guest_samplers_.find(srv_sampler.sampler_key); sit != guest_samplers_.end()) {
+            active_sampler = sit->second.sampler;
+        }
+    }
 
     constexpr uint32_t kMaxBindlessSlots = 16;
     VkDescriptorPoolSize pool_sizes[4] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 + kMaxBindlessSlots},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessSlots},
-        {VK_DESCRIPTOR_TYPE_SAMPLER, kMaxBindlessSlots}
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 + kMaxBindlessSlots},
+        {VK_DESCRIPTOR_TYPE_SAMPLER, 1 + kMaxBindlessSlots}
     };
     VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 3, 4, pool_sizes};
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
@@ -2417,7 +2966,8 @@ bool ScarlettDisplayEngine::ExecuteGuestComputeDispatchSpirv(
         {cbv_buf,         0, VK_WHOLE_SIZE},
         {srv_buf,         0, VK_WHOLE_SIZE}
     };
-    VkDescriptorImageInfo samp_info{tex_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkDescriptorImageInfo set0_tex_info{VK_NULL_HANDLE, srv_tex_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo samp_info{active_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
 
     std::vector<VkDescriptorImageInfo> img_infos;
     std::vector<VkDescriptorBufferInfo> vbuf_infos;
@@ -2426,6 +2976,8 @@ bool ScarlettDisplayEngine::ExecuteGuestComputeDispatchSpirv(
     writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, desc_sets[0], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &b_infos[1], nullptr});
     writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, desc_sets[0], 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &b_infos[2], nullptr});
     writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, desc_sets[0], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &b_infos[3], nullptr});
+    writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, desc_sets[0], 4, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &set0_tex_info, nullptr, nullptr});
+    writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, desc_sets[0], 5, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &samp_info, nullptr, nullptr});
     writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, desc_sets[2], 0, 1, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &samp_info, nullptr, nullptr});
 
     img_infos.reserve(bindless_textures_.size());
@@ -2479,7 +3031,6 @@ bool ScarlettDisplayEngine::ExecuteGuestComputeDispatchSpirv(
         vkWaitForFences(vk_device_, 1, &fence, VK_TRUE, UINT64_MAX);
         submitted_dispatch_count_.fetch_add(1ULL, std::memory_order_relaxed);
 
-        // Readback GPU UAV output into guest VMEM and/or VGPR output
         if (uav0.guest_va != 0ULL && uav0.byte_size > 0U && uav_vk && uav_vk->mapped_ptr) {
             void* guest_dst = const_cast<void*>(uav0.host_data ? uav0.host_data : reinterpret_cast<const void*>(uav0.guest_va));
             std::memcpy(guest_dst, uav_vk->mapped_ptr, uav0.byte_size);
@@ -2491,7 +3042,6 @@ bool ScarlettDisplayEngine::ExecuteGuestComputeDispatchSpirv(
     vkDestroyFence(vk_device_, fence, nullptr);
     vkFreeCommandBuffers(vk_device_, vk_cmd_pool_, 1, &cmd);
     vkDestroyDescriptorPool(vk_device_, desc_pool, nullptr);
-    vkDestroySampler(vk_device_, tex_sampler, nullptr);
     return submitted;
 }
 
@@ -2513,7 +3063,7 @@ std::vector<SpirvVertexAttrInfo> ExtractSpirvVertexInputs(std::span<const uint32
     std::unordered_map<uint32_t, TypeNode> types;
     std::unordered_map<uint32_t, uint32_t> locations;
     std::unordered_map<uint32_t, bool>     is_builtin;
-    std::vector<std::pair<uint32_t, uint32_t>> input_vars; // var_id, ptr_type_id
+    std::vector<std::pair<uint32_t, uint32_t>> input_vars;
 
     size_t idx = 5U;
     while (idx < spv.size()) {
@@ -2522,22 +3072,22 @@ std::vector<SpirvVertexAttrInfo> ExtractSpirvVertexInputs(std::span<const uint32
         const uint16_t op   = static_cast<uint16_t>(inst & 0xFFFFU);
         if (wc == 0U || idx + wc > spv.size()) break;
 
-        if (op == 21 && wc >= 4) { // OpTypeInt
+        if (op == 21 && wc >= 4) {
             types[spv[idx + 1]] = TypeNode{op, spv[idx + 2], 1, spv[idx + 3]};
-        } else if (op == 22 && wc >= 3) { // OpTypeFloat
+        } else if (op == 22 && wc >= 3) {
             types[spv[idx + 1]] = TypeNode{op, spv[idx + 2], 1, 0};
-        } else if (op == 23 && wc >= 4) { // OpTypeVector
+        } else if (op == 23 && wc >= 4) {
             types[spv[idx + 1]] = TypeNode{op, spv[idx + 2], spv[idx + 3], 0};
-        } else if (op == 32 && wc >= 4) { // OpTypePointer
+        } else if (op == 32 && wc >= 4) {
             types[spv[idx + 1]] = TypeNode{op, spv[idx + 3], 1, spv[idx + 2]};
-        } else if (op == 59 && wc >= 4) { // OpVariable
-            if (spv[idx + 3] == 1U) { // StorageClass::Input
+        } else if (op == 59 && wc >= 4) {
+            if (spv[idx + 3] == 1U) {
                 input_vars.emplace_back(spv[idx + 2], spv[idx + 1]);
             }
-        } else if (op == 71 && wc >= 3) { // OpDecorate
-            if (spv[idx + 2] == 30U && wc >= 4) { // Location
+        } else if (op == 71 && wc >= 3) {
+            if (spv[idx + 2] == 30U && wc >= 4) {
                 locations[spv[idx + 1]] = spv[idx + 3];
-            } else if (spv[idx + 2] == 11U) { // BuiltIn
+            } else if (spv[idx + 2] == 11U) {
                 is_builtin[spv[idx + 1]] = true;
             }
         }
@@ -2614,7 +3164,11 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexedSpirv(
     const std::vector<uint32_t>& sgpr_state,
     bool* out_cache_hit,
     std::span<const GuestBufferBinding> vertex_buffers,
-    GuestBufferBinding cbv0) {
+    GuestBufferBinding cbv0,
+    GuestTextureBinding srv_tex,
+    GuestSamplerBinding srv_sampler,
+    uint64_t rtv_va,
+    uint64_t dsv_va) {
     if (vk_device_ == VK_NULL_HANDLE || vk_cmd_pool_ == VK_NULL_HANDLE ||
         vk_graphics_queue_ == VK_NULL_HANDLE ||
         vs_spirv_words.empty() || ps_spirv_words.empty() || !vs_entry || !ps_entry ||
@@ -2625,6 +3179,39 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexedSpirv(
     if (!EnsureBindlessGraphicsLayout() ||
         !EnsureOffscreenTargets(vk_swapchain_extent_.width, vk_swapchain_extent_.height)) {
         return false;
+    }
+
+    // Resolve active color & depth targets (custom RTV/DSV if bound, else offscreen targets)
+    VkImage target_color_img = vk_offscreen_image_;
+    VkImageView target_color_view = vk_offscreen_view_;
+    VkFormat target_color_fmt = vk_swapchain_format_;
+    VkExtent2D target_extent = vk_swapchain_extent_;
+    VkImageLayout* target_color_layout = &offscreen_layout_;
+    bool* target_color_init = &offscreen_initialized_;
+    if (rtv_va != 0ULL) {
+        if (auto rtv_it = guest_textures_.find(rtv_va); rtv_it != guest_textures_.end()) {
+            target_color_img    = rtv_it->second.image;
+            target_color_view   = rtv_it->second.view;
+            target_color_fmt    = rtv_it->second.format;
+            target_extent       = {rtv_it->second.width, rtv_it->second.height};
+            target_color_layout = &rtv_it->second.layout;
+            target_color_init   = &rtv_it->second.initialized;
+        }
+    }
+
+    VkImage target_depth_img = vk_depth_image_;
+    VkImageView target_depth_view = vk_depth_view_;
+    VkFormat target_depth_fmt = VK_FORMAT_D32_SFLOAT;
+    VkImageLayout* target_depth_layout = &depth_layout_;
+    bool* target_depth_init = &depth_initialized_;
+    if (dsv_va != 0ULL) {
+        if (auto dsv_it = guest_textures_.find(dsv_va); dsv_it != guest_textures_.end()) {
+            target_depth_img    = dsv_it->second.image;
+            target_depth_view   = dsv_it->second.view;
+            target_depth_fmt    = dsv_it->second.format;
+            target_depth_layout = &dsv_it->second.layout;
+            target_depth_init   = &dsv_it->second.initialized;
+        }
     }
 
     const auto spv_attrs = ExtractSpirvVertexInputs(vs_spirv_words);
@@ -2653,6 +3240,7 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexedSpirv(
     };
     uint64_t combined_hash = fnv1a_words(vs_spirv_words) ^ (fnv1a_words(ps_spirv_words) * 0x9E3779B97F4A7C15ULL);
     combined_hash ^= (static_cast<uint64_t>(vk_attrs.size()) << 32) ^ static_cast<uint64_t>(vb0_stride);
+    combined_hash ^= (static_cast<uint64_t>(target_color_fmt) << 16) ^ static_cast<uint64_t>(target_depth_fmt);
 
     auto it = graphics_pipeline_cache_.find(combined_hash);
     const bool cache_hit = (it != graphics_pipeline_cache_.end());
@@ -2682,8 +3270,8 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexedSpirv(
             vk_attrs.empty() ? nullptr : vk_attrs.data()
         };
         VkPipelineInputAssemblyStateCreateInfo ia_ci{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
-        VkViewport viewport{0.0f, 0.0f, static_cast<float>(vk_swapchain_extent_.width), static_cast<float>(vk_swapchain_extent_.height), 0.0f, 1.0f};
-        VkRect2D scissor{{0, 0}, vk_swapchain_extent_};
+        VkViewport viewport{0.0f, 0.0f, static_cast<float>(target_extent.width), static_cast<float>(target_extent.height), 0.0f, 1.0f};
+        VkRect2D scissor{{0, 0}, target_extent};
         VkPipelineViewportStateCreateInfo vp_ci{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &viewport, 1, &scissor};
 
         VkPipelineRasterizationStateCreateInfo rs_ci{};
@@ -2704,7 +3292,6 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexedSpirv(
         cb_ci.attachmentCount = 1;
         cb_ci.pAttachments    = &cb_att;
 
-        const VkFormat depth_fmt = VK_FORMAT_D32_SFLOAT;
         VkPipelineDepthStencilStateCreateInfo ds_ci{};
         ds_ci.sType            = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
         ds_ci.depthTestEnable  = VK_TRUE;
@@ -2714,8 +3301,8 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexedSpirv(
         VkPipelineRenderingCreateInfo dyn_render_ci{};
         dyn_render_ci.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
         dyn_render_ci.colorAttachmentCount    = 1;
-        dyn_render_ci.pColorAttachmentFormats = &vk_swapchain_format_;
-        dyn_render_ci.depthAttachmentFormat   = depth_fmt;
+        dyn_render_ci.pColorAttachmentFormats = &target_color_fmt;
+        dyn_render_ci.depthAttachmentFormat   = target_depth_fmt;
 
         VkGraphicsPipelineCreateInfo gp_ci{};
         gp_ci.sType               = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -2740,7 +3327,7 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexedSpirv(
         it = graphics_pipeline_cache_.emplace(combined_hash, CachedGraphicsPipeline{vs_mod, ps_mod, pipe}).first;
     }
 
-    // Sync vertex buffers, index buffer, CBV0, and SGPR buffer to host-visible Vulkan memory
+    // Sync vertex buffers, index buffer, CBV0, SGPR buffer, and SRV Texture2D + Sampler
     const uint64_t ib_va_key = reinterpret_cast<uint64_t>(index_data);
     GuestVulkanBuffer* ib_vk = SyncGuestBufferInternal(ib_va_key, index_data, index_byte_size);
     if (!ib_vk) return false;
@@ -2764,23 +3351,26 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexedSpirv(
                               : nullptr;
     VkBuffer cbv_buf = cbv_vk ? cbv_vk->buffer : vk_dummy_buffer_;
 
-    VkSamplerCreateInfo samp_ci{};
-    samp_ci.sType        = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    samp_ci.magFilter    = VK_FILTER_NEAREST;
-    samp_ci.minFilter    = VK_FILTER_NEAREST;
-    samp_ci.mipmapMode   = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    samp_ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samp_ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samp_ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    VkSampler tex_sampler = VK_NULL_HANDLE;
-    vkCreateSampler(vk_device_, &samp_ci, nullptr, &tex_sampler);
+    GuestVulkanTexture2D* tex_vk = (srv_tex.guest_va != 0ULL && srv_tex.width > 0U && srv_tex.height > 0U)
+                                 ? FindOrCreateGuestTextureInternal(
+                                       srv_tex.guest_va, srv_tex.width, srv_tex.height, srv_tex.mip_levels,
+                                       srv_tex.format, srv_tex.pixel_data, srv_tex.byte_size, false, false)
+                                 : nullptr;
+    VkImageView srv_tex_view = (tex_vk && tex_vk->view != VK_NULL_HANDLE) ? tex_vk->view : vk_dummy_image_view_;
+
+    VkSampler active_sampler = vk_dummy_sampler_;
+    if (srv_sampler.sampler_key != 0ULL) {
+        if (auto sit = guest_samplers_.find(srv_sampler.sampler_key); sit != guest_samplers_.end()) {
+            active_sampler = sit->second.sampler;
+        }
+    }
 
     constexpr uint32_t kMaxBindlessSlots = 16;
     VkDescriptorPoolSize pool_sizes[4] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 + kMaxBindlessSlots},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
-        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessSlots},
-        {VK_DESCRIPTOR_TYPE_SAMPLER, kMaxBindlessSlots}
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 + kMaxBindlessSlots},
+        {VK_DESCRIPTOR_TYPE_SAMPLER, 1 + kMaxBindlessSlots}
     };
     VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 3, 4, pool_sizes};
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
@@ -2805,7 +3395,8 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexedSpirv(
         {cbv_buf,          0, VK_WHOLE_SIZE},
         {vk_dummy_buffer_, 0, VK_WHOLE_SIZE}
     };
-    VkDescriptorImageInfo samp_info{tex_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+    VkDescriptorImageInfo set0_tex_info{VK_NULL_HANDLE, srv_tex_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo samp_info{active_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
 
     std::vector<VkDescriptorImageInfo> img_infos;
     std::vector<VkDescriptorBufferInfo> vbuf_infos;
@@ -2814,6 +3405,8 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexedSpirv(
     writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, desc_sets[0], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &b_infos[1], nullptr});
     writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, desc_sets[0], 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &b_infos[2], nullptr});
     writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, desc_sets[0], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &b_infos[3], nullptr});
+    writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, desc_sets[0], 4, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &set0_tex_info, nullptr, nullptr});
+    writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, desc_sets[0], 5, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &samp_info, nullptr, nullptr});
     writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, desc_sets[2], 0, 1, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &samp_info, nullptr, nullptr});
 
     img_infos.reserve(bindless_textures_.size());
@@ -2840,51 +3433,55 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexedSpirv(
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     vkBeginCommandBuffer(cmd, &bi);
 
-    VkImageMemoryBarrier to_att{
-        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-        0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-        vk_offscreen_image_, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
-    };
-    vkCmdPipelineBarrier(
-        cmd,
-        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        0, 0, nullptr, 0, nullptr, 1, &to_att);
+    if (*target_color_layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+        VkImageMemoryBarrier to_att{
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+            0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            *target_color_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            target_color_img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}
+        };
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &to_att);
+    }
 
-    VkImageMemoryBarrier to_depth{
-        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
-        0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-        vk_depth_image_, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}
-    };
-    vkCmdPipelineBarrier(
-        cmd,
-        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
-        0, 0, nullptr, 0, nullptr, 1, &to_depth);
+    if (*target_depth_layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+        VkImageMemoryBarrier to_depth{
+            VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+            0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            *target_depth_layout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            target_depth_img, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}
+        };
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+            0, 0, nullptr, 0, nullptr, 1, &to_depth);
+    }
 
     VkRenderingAttachmentInfo color_att{};
     color_att.sType              = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    color_att.imageView          = vk_offscreen_view_;
+    color_att.imageView          = target_color_view;
     color_att.imageLayout        = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    color_att.loadOp             = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color_att.loadOp             = (*target_color_init) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
     color_att.storeOp            = VK_ATTACHMENT_STORE_OP_STORE;
     color_att.clearValue.color   = {{0.02f, 0.04f, 0.08f, 1.0f}};
 
     VkRenderingAttachmentInfo depth_att{};
     depth_att.sType                   = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    depth_att.imageView               = vk_depth_view_;
+    depth_att.imageView               = target_depth_view;
     depth_att.imageLayout             = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    depth_att.loadOp                  = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    depth_att.storeOp                 = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depth_att.loadOp                  = (*target_depth_init) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depth_att.storeOp                 = VK_ATTACHMENT_STORE_OP_STORE;
     depth_att.clearValue.depthStencil = {1.0f, 0};
 
     VkRenderingInfo render_info{};
     render_info.sType                = VK_STRUCTURE_TYPE_RENDERING_INFO;
-    render_info.renderArea           = {{0, 0}, vk_swapchain_extent_};
+    render_info.renderArea           = {{0, 0}, target_extent};
     render_info.layerCount           = 1;
     render_info.colorAttachmentCount = 1;
     render_info.pColorAttachments    = &color_att;
@@ -2912,14 +3509,20 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexedSpirv(
     const bool submitted = (vkQueueSubmit(vk_graphics_queue_, 1, &submit, fence) == VK_SUCCESS);
     if (submitted) {
         vkWaitForFences(vk_device_, 1, &fence, VK_TRUE, UINT64_MAX);
-        offscreen_has_draw_ = true;
+        *target_color_layout    = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        *target_color_init      = true;
+        *target_depth_layout    = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        *target_depth_init      = true;
+        last_drawn_color_image_ = target_color_img;
+        last_drawn_color_format_= target_color_fmt;
+        last_drawn_color_extent_= target_extent;
+        offscreen_has_draw_     = true;
         submitted_draw_count_.fetch_add(1ULL, std::memory_order_relaxed);
     }
 
     vkDestroyFence(vk_device_, fence, nullptr);
     vkFreeCommandBuffers(vk_device_, vk_cmd_pool_, 1, &cmd);
     vkDestroyDescriptorPool(vk_device_, desc_pool, nullptr);
-    vkDestroySampler(vk_device_, tex_sampler, nullptr);
     return submitted;
 }
 

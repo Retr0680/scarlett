@@ -74,13 +74,16 @@ enum DXGI_FORMAT : uint32_t {
     DXGI_FORMAT_R32G32B32A32_UINT  = 3,
     DXGI_FORMAT_R16G16B16A16_FLOAT = 10,
     DXGI_FORMAT_R16G16B16A16_UNORM = 11,
+    DXGI_FORMAT_R32G32_FLOAT       = 16,
     DXGI_FORMAT_R10G10B10A2_UNORM  = 24,
     DXGI_FORMAT_R11G11B10_FLOAT    = 26,
     DXGI_FORMAT_R8G8B8A8_UNORM     = 28,
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB= 29,
     DXGI_FORMAT_R8G8B8A8_UINT      = 30,
+    DXGI_FORMAT_D32_FLOAT          = 40,
     DXGI_FORMAT_R32_FLOAT          = 41,
     DXGI_FORMAT_R32_UINT           = 42,
+    DXGI_FORMAT_D24_UNORM_S8_UINT  = 45,
     DXGI_FORMAT_R8_UNORM           = 61,
     DXGI_FORMAT_R8_UINT            = 62,
     DXGI_FORMAT_BC1_UNORM          = 71,
@@ -91,6 +94,7 @@ enum DXGI_FORMAT : uint32_t {
     DXGI_FORMAT_BC4_SNORM          = 81,
     DXGI_FORMAT_BC5_UNORM          = 83,
     DXGI_FORMAT_BC5_SNORM          = 84,
+    DXGI_FORMAT_B8G8R8A8_UNORM     = 87,
     DXGI_FORMAT_BC6H_UF16          = 95,
     DXGI_FORMAT_BC6H_SF16          = 96,
     DXGI_FORMAT_BC7_UNORM          = 98,
@@ -244,9 +248,27 @@ struct D3D12_SHADER_RESOURCE_VIEW_DESC {
 };
 
 struct D3D12_UNORDERED_ACCESS_VIEW_DESC { DXGI_FORMAT Format; };
-struct D3D12_RENDER_TARGET_VIEW_DESC    { DXGI_FORMAT Format; };
-struct D3D12_DEPTH_STENCIL_VIEW_DESC    { DXGI_FORMAT Format; };
-struct D3D12_SAMPLER_DESC               { float MipLODBias; };
+struct D3D12_RENDER_TARGET_VIEW_DESC {
+    DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN;
+    UINT        ViewDimension = 4; // D3D12_RTV_DIMENSION_TEXTURE2D
+};
+struct D3D12_DEPTH_STENCIL_VIEW_DESC {
+    DXGI_FORMAT Format = DXGI_FORMAT_D32_FLOAT;
+    UINT        ViewDimension = 3; // D3D12_DSV_DIMENSION_TEXTURE2D
+    UINT        Flags = 0;
+};
+struct D3D12_SAMPLER_DESC {
+    UINT  Filter         = 0;     // 0=MIN_MAG_MIP_POINT, 0x15=MIN_MAG_MIP_LINEAR
+    UINT  AddressU       = 3;     // 1=WRAP, 2=MIRROR, 3=CLAMP, 4=BORDER
+    UINT  AddressV       = 3;
+    UINT  AddressW       = 3;
+    float MipLODBias     = 0.0f;
+    UINT  MaxAnisotropy  = 1U;
+    UINT  ComparisonFunc = 1U;
+    float BorderColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float MinLOD         = 0.0f;
+    float MaxLOD         = 3.402823466e+38F;
+};
 
 struct D3D12_VERTEX_BUFFER_VIEW {
     D3D12_GPU_VIRTUAL_ADDRESS BufferLocation;

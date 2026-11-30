@@ -160,7 +160,7 @@ struct IrHandleInfo {
 };
 
 struct IrAggregateRef {
-    enum class Kind { CBuf, RawBuf } kind = Kind::CBuf;
+    enum class Kind { CBuf, RawBuf, SampledTex } kind = Kind::CBuf;
     int handle_range = 0;
     std::string index_expr = "0u";
     bool is_float = true;
@@ -268,8 +268,11 @@ void ParseDisassemblyMetadata(const std::string& disasm, DxilContainerInfo& info
             if (cols.size() >= 6) {
                 if (cols[1] == "cbuffer") ++info.cbuffer_count;
                 else if (cols[1] == "UAV") ++info.uav_count;
-                else if (cols[1] == "texture" || cols[1] == "byte" || cols[1] == "SRV") ++info.srv_count;
-                else if (cols[1] == "sampler") ++info.sampler_count;
+                else if (cols[1] == "texture") {
+                    ++info.texture2d_count;
+                } else if (cols[1] == "byte" || cols[1] == "SRV") {
+                    ++info.srv_count;
+                } else if (cols[1] == "sampler") ++info.sampler_count;
             }
         }
     }
@@ -297,6 +300,7 @@ std::string TranslateDxilToHlsl(const DxilContainerInfo& info) {
     std::unordered_map<std::string, IrAggregateRef> agg_refs;
     std::unordered_map<std::string, std::string>    ssa;
     std::vector<std::string> body_stmts;
+    uint32_t tex_sample_counter = 0;
 
     // Walk lines inside `define void @...()`
     std::istringstream iss(info.disassembly);
@@ -397,6 +401,31 @@ std::string TranslateDxilToHlsl(const DxilContainerInfo& info) {
                         .index_expr = addr,
                         .is_float = (fn.find(".f32") != std::string::npos)
                     };
+                } else if ((fn.rfind("dx.op.sample.", 0) == 0 || fn.rfind("dx.op.sampleLevel.", 0) == 0) &&
+                           args.size() >= 5 && !lhs.empty()) {
+                    const std::string u_expr = ResolveIrOperand(args[3], ssa, true);
+                    const std::string v_expr = ResolveIrOperand(args[4], ssa, true);
+                    const std::string var_name = "tex_sample_" + std::to_string(tex_sample_counter++);
+                    if (fn.rfind("dx.op.sampleLevel.", 0) == 0 && args.size() >= 8) {
+                        const std::string lod_expr = ResolveIrOperand(args[7], ssa, true);
+                        body_stmts.push_back(
+                            "    float4 " + var_name + " = tex0.SampleLevel(samp0, float2(" +
+                            u_expr + ", " + v_expr + "), " + lod_expr + ");");
+                    } else if (info.stage == DxilShaderStage::Compute) {
+                        body_stmts.push_back(
+                            "    float4 " + var_name + " = tex0.SampleLevel(samp0, float2(" +
+                            u_expr + ", " + v_expr + "), 0.0f);");
+                    } else {
+                        body_stmts.push_back(
+                            "    float4 " + var_name + " = tex0.Sample(samp0, float2(" +
+                            u_expr + ", " + v_expr + "));");
+                    }
+                    agg_refs[lhs] = IrAggregateRef{
+                        .kind = IrAggregateRef::Kind::SampledTex,
+                        .handle_range = 0,
+                        .index_expr = var_name,
+                        .is_float = true
+                    };
                 } else if ((fn.rfind("dx.op.bufferStore.", 0) == 0 || fn.rfind("dx.op.rawBufferStore.", 0) == 0) &&
                            args.size() >= 9) {
                     const bool is_flt = (fn.find(".f32") != std::string::npos);
@@ -432,6 +461,8 @@ std::string TranslateDxilToHlsl(const DxilContainerInfo& info) {
                     if (it->second.kind == IrAggregateRef::Kind::CBuf) {
                         const std::string access = "cb0_data[" + it->second.index_expr + "]." + ComponentChar(comp);
                         ssa[lhs] = it->second.is_float ? access : ("asuint(" + access + ")");
+                    } else if (it->second.kind == IrAggregateRef::Kind::SampledTex) {
+                        ssa[lhs] = it->second.index_expr + "." + ComponentChar(comp);
                     } else {
                         const char* buf_name = (it->second.handle_range == 1) ? "uav0" : "srv0";
                         const std::string offset = "((" + it->second.index_expr + ") + " + std::to_string(comp * 4) + "u)";
@@ -498,6 +529,12 @@ std::string TranslateDxilToHlsl(const DxilContainerInfo& info) {
     }
     if (info.srv_count > 0) {
         hlsl << "[[vk::binding(3, 0)]] ByteAddressBuffer srv0 : register(t0);\n";
+    }
+    if (info.texture2d_count > 0) {
+        hlsl << "[[vk::binding(4, 0)]] Texture2D<float4> tex0 : register(t0);\n";
+    }
+    if (info.sampler_count > 0 || info.texture2d_count > 0) {
+        hlsl << "[[vk::binding(5, 0)]] SamplerState samp0 : register(s0);\n";
     }
     hlsl << "\n";
 

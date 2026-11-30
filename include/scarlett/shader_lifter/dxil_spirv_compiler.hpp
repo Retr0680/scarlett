@@ -34,6 +34,7 @@ struct DxilContainerInfo {
     uint32_t                          cbuffer_count = 0;
     uint32_t                          uav_count     = 0;
     uint32_t                          srv_count     = 0;
+    uint32_t                          texture2d_count = 0;
     uint32_t                          sampler_count = 0;
     std::vector<DxilSignatureElement> input_signature;
     std::vector<DxilSignatureElement> output_signature;

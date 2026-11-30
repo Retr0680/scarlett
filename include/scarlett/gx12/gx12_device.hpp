@@ -32,6 +32,23 @@ struct GuestBufferBinding {
     uint32_t    stride    = 0;
 };
 
+struct GuestTextureBinding {
+    uint64_t    guest_va      = 0;
+    const void* pixel_data    = nullptr;
+    size_t      byte_size     = 0;
+    uint32_t    width         = 0;
+    uint32_t    height        = 0;
+    uint32_t    mip_levels    = 1;
+    DXGI_FORMAT format        = DXGI_FORMAT_R8G8B8A8_UNORM;
+    uint32_t    bindless_slot = 0;
+};
+
+struct GuestSamplerBinding {
+    uint64_t           sampler_key   = 0;
+    uint32_t           bindless_slot = 0;
+    D3D12_SAMPLER_DESC desc{};
+};
+
 enum class SpirvShaderStage : uint8_t {
     Compute = 0,
     Vertex  = 1,
@@ -94,6 +111,7 @@ struct CommittedResourceRecord {
     D3D12_RESOURCE_DIMENSION dimension     = D3D12_RESOURCE_DIMENSION_BUFFER;
     uint32_t                 width         = 0;
     uint32_t                 height        = 1;
+    uint16_t                 mip_levels    = 1;
     DXGI_FORMAT              format        = DXGI_FORMAT_UNKNOWN;
     D3D12_RESOURCE_STATES    current_state = D3D12_RESOURCE_STATE_COMMON;
     uint32_t                 bindless_slot = 0;
@@ -119,7 +137,9 @@ enum class BoundDescriptorKind : uint8_t {
     CBV     = 1,
     SRV     = 2,
     UAV     = 3,
-    Sampler = 4
+    Sampler = 4,
+    RTV     = 5,
+    DSV     = 6
 };
 
 struct BoundDescriptorView {
@@ -128,7 +148,12 @@ struct BoundDescriptorView {
     uint64_t            resource_va   = 0;
     size_t              size_bytes    = 0;
     uint32_t            bindless_slot = 0;
+    uint32_t            width         = 1;
+    uint32_t            height        = 1;
+    uint16_t            mip_levels    = 1;
+    bool                is_texture2d  = false;
     DXGI_FORMAT         format        = DXGI_FORMAT_UNKNOWN;
+    D3D12_SAMPLER_DESC  sampler_desc{};
 };
 
 struct BoundVertexBufferView {
@@ -323,12 +348,52 @@ public:
         bool is_texture2d,
         uint32_t width,
         uint32_t height,
-        DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM);
+        DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM,
+        uint32_t mip_levels = 1);
     uint32_t CreateUnorderedAccessView(
         uint64_t dest_cpu_ptr,
         uint64_t resource_va,
         size_t size_bytes,
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN);
+    uint32_t CreateRenderTargetView(
+        uint64_t dest_cpu_ptr,
+        uint64_t resource_va,
+        uint32_t width,
+        uint32_t height,
+        DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM);
+    uint32_t CreateDepthStencilView(
+        uint64_t dest_cpu_ptr,
+        uint64_t resource_va,
+        uint32_t width,
+        uint32_t height,
+        DXGI_FORMAT format = DXGI_FORMAT_D32_FLOAT);
+    uint32_t CreateSampler(
+        uint64_t dest_cpu_ptr,
+        const D3D12_SAMPLER_DESC& desc);
+
+    void OMSetRenderTargets(
+        uint32_t num_rtvs,
+        const uint64_t* rtv_cpu_ptrs,
+        uint64_t dsv_cpu_ptr) noexcept;
+    void ClearRenderTargetView(uint64_t rtv_cpu_ptr, const float color_rgba[4]) noexcept;
+    void ClearDepthStencilView(
+        uint64_t dsv_cpu_ptr,
+        uint32_t clear_flags,
+        float depth,
+        uint8_t stencil) noexcept;
+
+    [[nodiscard]] GuestTextureBinding GetBoundGraphicsTexture() const noexcept { return bound_gfx_srv_tex_; }
+    [[nodiscard]] GuestSamplerBinding GetBoundGraphicsSampler() const noexcept { return bound_gfx_sampler_; }
+    [[nodiscard]] uint64_t GetBoundRtvVa(uint32_t idx = 0) const noexcept {
+        return (idx < bound_rtv_vas_.size()) ? bound_rtv_vas_[idx] : 0ULL;
+    }
+    [[nodiscard]] uint64_t GetBoundDsvVa() const noexcept { return bound_dsv_va_; }
+    [[nodiscard]] uint64_t GetClearRtvCount() const noexcept {
+        return clear_rtv_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t GetClearDsvCount() const noexcept {
+        return clear_dsv_count_.load(std::memory_order_acquire);
+    }
 
     void SetDescriptorHeaps(uint64_t srv_heap_id, uint64_t sampler_heap_id) noexcept;
     void SetGraphicsRootDescriptorTable(
@@ -419,9 +484,18 @@ private:
     std::array<uint32_t, 16>         bound_gfx_descriptor_tables_{};
     std::array<uint32_t, 16>         bound_cmp_descriptor_tables_{};
     GuestBufferBinding               bound_gfx_cbv0_{};
+    GuestTextureBinding              bound_gfx_srv_tex_{};
+    GuestSamplerBinding              bound_gfx_sampler_{};
     GuestBufferBinding               bound_cmp_cbv0_{};
     GuestBufferBinding               bound_cmp_uav0_{};
     GuestBufferBinding               bound_cmp_srv0_{};
+    GuestTextureBinding              bound_cmp_srv_tex_{};
+    GuestSamplerBinding              bound_cmp_sampler_{};
+    std::array<uint64_t, 8>          bound_rtv_vas_{};
+    uint32_t                         bound_rtv_count_ = 0;
+    uint64_t                         bound_dsv_va_    = 0;
+    std::atomic<uint64_t>            clear_rtv_count_{0ULL};
+    std::atomic<uint64_t>            clear_dsv_count_{0ULL};
     mutable std::mutex               resource_state_mutex_;
     std::unordered_map<uint64_t, CommittedResourceRecord> committed_resources_;
     std::unordered_map<uint64_t, RootSignatureRecord>     root_signatures_;

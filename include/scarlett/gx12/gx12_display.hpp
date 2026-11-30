@@ -59,6 +59,26 @@ struct GuestVulkanBuffer {
     size_t         guest_bytes = 0;
 };
 
+struct GuestVulkanTexture2D {
+    VkImage            image      = VK_NULL_HANDLE;
+    VkDeviceMemory     memory     = VK_NULL_HANDLE;
+    VkImageView        view       = VK_NULL_HANDLE;
+    uint32_t           width      = 0;
+    uint32_t           height     = 0;
+    uint32_t           mip_levels = 1;
+    VkFormat           format     = VK_FORMAT_R8G8B8A8_UNORM;
+    VkImageAspectFlags aspect     = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageLayout      layout     = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool               initialized = false;
+};
+
+struct GuestVulkanSampler {
+    VkSampler sampler   = VK_NULL_HANDLE;
+    uint32_t  filter    = 0;
+    uint32_t  address_u = 3;
+    uint32_t  address_v = 3;
+};
+
 struct BindlessTextureResource {
     VkImage        image      = VK_NULL_HANDLE;
     VkDeviceMemory memory     = VK_NULL_HANDLE;
@@ -152,6 +172,43 @@ public:
         uint32_t y,
         uint8_t out_rgba[4]) const;
 
+    [[nodiscard]] bool ReadbackRenderTargetPixel(
+        uint64_t rtv_va,
+        uint32_t x,
+        uint32_t y,
+        uint8_t out_rgba[4]) const;
+
+    [[nodiscard]] bool RegisterGuestTexture2D(
+        uint64_t guest_va,
+        uint32_t width,
+        uint32_t height,
+        uint32_t mip_levels,
+        DXGI_FORMAT format,
+        const void* pixel_data,
+        size_t byte_size,
+        bool is_render_target = false,
+        bool is_depth_stencil = false);
+
+    [[nodiscard]] bool RegisterGuestSampler(
+        uint64_t sampler_key,
+        const D3D12_SAMPLER_DESC& desc);
+
+    [[nodiscard]] bool ClearRenderTarget(
+        uint64_t rtv_va,
+        const float color_rgba[4]);
+
+    [[nodiscard]] bool ClearDepthTarget(
+        uint64_t dsv_va,
+        float depth,
+        uint8_t stencil = 0);
+
+    [[nodiscard]] size_t GetRegisteredTextureCount() const noexcept {
+        return guest_textures_.size();
+    }
+    [[nodiscard]] size_t GetRegisteredSamplerCount() const noexcept {
+        return guest_samplers_.size();
+    }
+
     [[nodiscard]] uint64_t GetSubmittedDrawCount() const noexcept {
         return submitted_draw_count_.load(std::memory_order_acquire);
     }
@@ -221,7 +278,9 @@ public:
         bool* out_cache_hit = nullptr,
         GuestBufferBinding uav0 = {},
         GuestBufferBinding cbv0 = {},
-        GuestBufferBinding srv0 = {});
+        GuestBufferBinding srv0 = {},
+        GuestTextureBinding srv_tex = {},
+        GuestSamplerBinding srv_sampler = {});
 
     [[nodiscard]] bool ExecuteGuestGraphicsDrawIndexedSpirv(
         std::span<const uint32_t> vs_spirv_words,
@@ -239,12 +298,16 @@ public:
         const std::vector<uint32_t>& sgpr_state,
         bool* out_cache_hit = nullptr,
         std::span<const GuestBufferBinding> vertex_buffers = {},
-        GuestBufferBinding cbv0 = {});
+        GuestBufferBinding cbv0 = {},
+        GuestTextureBinding srv_tex = {},
+        GuestSamplerBinding srv_sampler = {},
+        uint64_t rtv_va = 0,
+        uint64_t dsv_va = 0);
 
 private:
     bool InitVulkanBackend(uint32_t width, uint32_t height);
     bool EnsureOffscreenTargets(uint32_t width, uint32_t height);
-    bool EnsureDummyBuffer();
+    bool EnsureDummyResources();
     bool EnsureBindlessComputeLayout();
     bool EnsureBindlessGraphicsLayout();
     uint32_t FindMemoryType(uint32_t type_bits, VkMemoryPropertyFlags req) const;
@@ -252,6 +315,16 @@ private:
         uint64_t guest_va,
         const void* data,
         size_t byte_size);
+    GuestVulkanTexture2D* FindOrCreateGuestTextureInternal(
+        uint64_t guest_va,
+        uint32_t width,
+        uint32_t height,
+        uint32_t mip_levels,
+        DXGI_FORMAT format,
+        const void* pixel_data,
+        size_t byte_size,
+        bool is_render_target,
+        bool is_depth_stencil);
     void ShutdownVulkanBackend();
 
     static constexpr uint32_t kSwapChainBufferCount = 3;
@@ -281,15 +354,28 @@ private:
     std::unordered_map<uint32_t, BindlessBufferResource> bindless_buffers_;
     std::unordered_map<uint32_t, BindlessTextureResource> bindless_textures_;
     std::unordered_map<uint64_t, GuestVulkanBuffer>      guest_vmem_buffers_;
+    std::unordered_map<uint64_t, GuestVulkanTexture2D>   guest_textures_;
+    std::unordered_map<uint64_t, GuestVulkanSampler>     guest_samplers_;
     VkBuffer                            vk_dummy_buffer_              = VK_NULL_HANDLE;
     VkDeviceMemory                      vk_dummy_memory_              = VK_NULL_HANDLE;
+    VkImage                             vk_dummy_image_               = VK_NULL_HANDLE;
+    VkDeviceMemory                      vk_dummy_image_mem_           = VK_NULL_HANDLE;
+    VkImageView                         vk_dummy_image_view_          = VK_NULL_HANDLE;
+    VkSampler                           vk_dummy_sampler_             = VK_NULL_HANDLE;
     VkImage                             vk_offscreen_image_           = VK_NULL_HANDLE;
     VkDeviceMemory                      vk_offscreen_memory_          = VK_NULL_HANDLE;
     VkImageView                         vk_offscreen_view_            = VK_NULL_HANDLE;
+    VkImageLayout                       offscreen_layout_             = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool                                offscreen_initialized_        = false;
     bool                                offscreen_has_draw_           = false;
+    VkImage                             last_drawn_color_image_       = VK_NULL_HANDLE;
+    VkFormat                            last_drawn_color_format_      = VK_FORMAT_B8G8R8A8_UNORM;
+    VkExtent2D                          last_drawn_color_extent_      {1280, 720};
     VkImage                             vk_depth_image_               = VK_NULL_HANDLE;
     VkDeviceMemory                      vk_depth_memory_              = VK_NULL_HANDLE;
     VkImageView                         vk_depth_view_                = VK_NULL_HANDLE;
+    VkImageLayout                       depth_layout_                 = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool                                depth_initialized_            = false;
     VkPipelineLayout                    vk_gfx_bindless_pipe_layout_  = VK_NULL_HANDLE;
     VkDescriptorSetLayout               vk_gfx_bindless_dsl_[3]       = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
     std::unordered_map<uint64_t, CachedGraphicsPipeline> graphics_pipeline_cache_;
