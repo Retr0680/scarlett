@@ -1,5 +1,6 @@
 #include "scarlett/cpu/guest_thread_bridge.hpp"
 #include "scarlett/gx12/gx12_device.hpp"
+#include "scarlett/gx12/pso_cache.hpp"
 #include "scarlett/shader_lifter/xs2_cfg_parser.hpp"
 #include "scarlett/shader_lifter/xs2_divergence_emulator.hpp"
 #include "scarlett/shader_lifter/dxil_spirv_compiler.hpp"
@@ -773,6 +774,144 @@ int main() {
     }
 
     std::filesystem::remove_all(storage_test_root);
+
+    // 11. Verify GX12 SPIR-V Pipeline Binding & PM4 Shader Stage Validation (Headless ICD-less + DXC)
+    {
+        scarlett::gx12::Gx12Context spirv_ctx;
+        assert(SUCCEEDED(spirv_ctx.Initialize(arena_base, &dev_params)));
+
+        const uint64_t pso_arena_va = arena_base + 0x05000000ULL;
+        constexpr size_t kPsoRegionSize = scarlett::vmem::UnifiedMemoryManager::kGranularity64K;
+        constexpr uint32_t kPsoFlags = scarlett::vmem::PageFlags::kPageReadWrite | scarlett::vmem::PageFlags::kPageGraphics;
+        auto pso_va_res   = vmem.ReserveVirtualRange(reinterpret_cast<void*>(pso_arena_va), kPsoRegionSize, kPsoRegionSize);
+        assert(pso_va_res.has_value());
+        auto pso_phys_res = vmem.AllocatePhysicalPages(kPsoRegionSize, kPsoRegionSize, kPsoFlags);
+        assert(pso_phys_res.has_value());
+        auto pso_map_res  = vmem.MapVirtualPages(*pso_va_res, kPsoRegionSize, *pso_phys_res, 0ULL, kPsoFlags);
+        assert(pso_map_res.has_value());
+
+        auto* pso_ib = reinterpret_cast<uint16_t*>(pso_arena_va);
+        pso_ib[0] = 0U; pso_ib[1] = 1U; pso_ib[2] = 2U;
+
+        auto make_pm4_type3 = [](uint32_t opcode, uint32_t body_words) -> uint32_t {
+            return (3U << 30) | (((body_words - 1U) & 0x3FFFU) << 16) | ((opcode & 0xFFU) << 8);
+        };
+        const uint32_t ib_lo = static_cast<uint32_t>(pso_arena_va & 0xFFFFFFFFULL);
+        const uint32_t ib_hi = static_cast<uint32_t>(pso_arena_va >> 32);
+
+        // 11a. Negative check: PM4 dispatch/draw with NO bound shader stages must fail
+        const uint32_t unbound_dispatch[] = {
+            make_pm4_type3(0x15U, 4U), 2U, 1U, 1U, 0x00000000U
+        };
+        assert(!spirv_ctx.ExecutePm4CommandBuffer(unbound_dispatch, nullptr));
+
+        const uint32_t unbound_draw[] = {
+            make_pm4_type3(0x27U, 5U), 3U, ib_lo, ib_hi, 3U, 0x00000000U
+        };
+        assert(!spirv_ctx.ExecutePm4CommandBuffer(unbound_draw, nullptr));
+
+        // 11b. Lift RDNA2 CS/VS/PS -> SM 6.6 -> SPIR-V and bind through PsoCacheManager & Gx12Context
+        const uint32_t rdna2_cs[] = { 0x7E000200U, 0xBF810000U };
+        const uint32_t rdna2_vs[] = { 0x7E000203U, 0xC40018CFU, 0x00000000U, 0xBF810000U };
+        const uint32_t rdna2_ps[] = { 0x7E000211U, 0xC400180FU, 0x00000000U, 0xBF810000U };
+
+        scarlett::shader_lifter::Xs2CfgParser cfg_parser;
+        scarlett::shader_lifter::Xs2DivergenceEmulator lifter;
+        scarlett::shader_lifter::DxilSpirvCompiler compiler;
+        scarlett::gx12::PsoCacheManager pso_cache(&spirv_ctx);
+
+        if (compiler.IsAvailable()) {
+            auto cs_blocks = cfg_parser.BuildControlFlowGraph(reinterpret_cast<const uint8_t*>(rdna2_cs), sizeof(rdna2_cs));
+            auto vs_blocks = cfg_parser.BuildControlFlowGraph(reinterpret_cast<const uint8_t*>(rdna2_vs), sizeof(rdna2_vs));
+            auto ps_blocks = cfg_parser.BuildControlFlowGraph(reinterpret_cast<const uint8_t*>(rdna2_ps), sizeof(rdna2_ps));
+
+            auto cs_spv = compiler.CompileHlslToSpirv(
+                scarlett::shader_lifter::Xs2DivergenceEmulator::WrapForSm66Compilation(lifter.EmulateDivergence(cs_blocks)),
+                L"ScarlettWave64ComputeMain", L"cs_6_6");
+            auto vs_spv = compiler.CompileHlslToSpirv(
+                scarlett::shader_lifter::Xs2DivergenceEmulator::WrapForSm66VertexShader(lifter.LiftVertexShader(vs_blocks)),
+                L"ScarlettVertexMain", L"vs_6_6");
+            auto ps_spv = compiler.CompileHlslToSpirv(
+                scarlett::shader_lifter::Xs2DivergenceEmulator::WrapForSm66PixelShader(lifter.LiftPixelShader(ps_blocks)),
+                L"ScarlettPixelMain", L"ps_6_6");
+            assert(cs_spv.success && vs_spv.success && ps_spv.success);
+
+            // Reject mismatched SPIR-V stage bindings
+            assert(!spirv_ctx.BindComputeShaderSpirv(vs_spv.spirv_words));
+            assert(!spirv_ctx.BindGraphicsShadersSpirv(cs_spv.spirv_words, ps_spv.spirv_words));
+
+            ID3D12PipelineState* bad_pso = nullptr;
+            assert(FAILED(pso_cache.CreateComputePipelineStateFromSpirv(vs_spv.spirv_words, &bad_pso)));
+            assert(bad_pso == nullptr);
+
+            // Create & bind Compute PSO via PsoCacheManager
+            ID3D12PipelineState* cmp_pso = nullptr;
+            assert(SUCCEEDED(pso_cache.CreateComputePipelineStateFromSpirv(cs_spv.spirv_words, &cmp_pso)));
+            assert(cmp_pso != nullptr);
+            assert(spirv_ctx.SetPipelineState(cmp_pso));
+            assert(spirv_ctx.GetBoundComputePipelineState().IsValid());
+            assert(spirv_ctx.GetBoundComputePipelineState().cs.entry_point == "ScarlettWave64ComputeMain");
+            assert(spirv_ctx.GetBoundComputePipelineState().cs.spirv_words == cs_spv.spirv_words);
+
+            // Create & bind Graphics PSO via PsoCacheManager (and verify cache hit)
+            ID3D12PipelineState* gfx_pso1 = nullptr;
+            ID3D12PipelineState* gfx_pso2 = nullptr;
+            assert(SUCCEEDED(pso_cache.CreateGraphicsPipelineStateFromSpirv(vs_spv.spirv_words, ps_spv.spirv_words, &gfx_pso1)));
+            assert(SUCCEEDED(pso_cache.CreateGraphicsPipelineStateFromSpirv(vs_spv.spirv_words, ps_spv.spirv_words, &gfx_pso2)));
+            assert(gfx_pso1 != nullptr && gfx_pso1 == gfx_pso2);
+            assert(spirv_ctx.SetPipelineState(gfx_pso1));
+            assert(spirv_ctx.GetBoundGraphicsPipelineState().IsValid());
+            assert(spirv_ctx.GetBoundGraphicsPipelineState().vs.entry_point == "ScarlettVertexMain");
+            assert(spirv_ctx.GetBoundGraphicsPipelineState().ps.entry_point == "ScarlettPixelMain");
+
+            // Execute PM4 IT_DISPATCH_DIRECT & IT_DRAW_INDEX_2 against bound SPIR-V PSOs
+            const uint32_t spirv_pm4[] = {
+                make_pm4_type3(0x15U, 4U), 8U, 4U, 1U, 0x00000000U,
+                make_pm4_type3(0x27U, 5U), 3U, ib_lo, ib_hi, 3U, 0x00000000U
+            };
+            uint32_t executed = 0;
+            assert(spirv_ctx.ExecutePm4CommandBuffer(spirv_pm4, &executed));
+            assert(executed == 2U);
+            assert(spirv_ctx.GetValidatedComputeDispatches() == 1ULL);
+            assert(spirv_ctx.GetValidatedGraphicsDraws() == 1ULL);
+
+            gfx_pso2->Release();
+            gfx_pso1->Release();
+            cmp_pso->Release();
+        }
+
+        // 11c. Verify PM4 IT_SET_SH_REG -> auto RDNA2->SPIR-V lift + validation on IT_DRAW_INDEX_2 & IT_DISPATCH_DIRECT
+        const uint64_t cs_va = pso_arena_va + 0x200ULL;
+        const uint64_t vs_va = pso_arena_va + 0x300ULL;
+        const uint64_t ps_va = pso_arena_va + 0x400ULL;
+        std::memcpy(reinterpret_cast<void*>(cs_va), rdna2_cs, sizeof(rdna2_cs));
+        std::memcpy(reinterpret_cast<void*>(vs_va), rdna2_vs, sizeof(rdna2_vs));
+        std::memcpy(reinterpret_cast<void*>(ps_va), rdna2_ps, sizeof(rdna2_ps));
+
+        const uint32_t pm4_auto_lift[] = {
+            make_pm4_type3(0x76U, 3U), 0x00000008U, static_cast<uint32_t>(ps_va >> 8), static_cast<uint32_t>(ps_va >> 40),
+            make_pm4_type3(0x76U, 3U), 0x00000048U, static_cast<uint32_t>(vs_va >> 8), static_cast<uint32_t>(vs_va >> 40),
+            make_pm4_type3(0x76U, 3U), 0x00000200U, static_cast<uint32_t>(cs_va >> 8), static_cast<uint32_t>(cs_va >> 40),
+            make_pm4_type3(0x27U, 5U), 3U, ib_lo, ib_hi, 3U, 0x00000000U,
+            make_pm4_type3(0x15U, 4U), 2U, 2U, 1U, 0x00000000U
+        };
+        uint32_t auto_pkts = 0;
+        assert(spirv_ctx.ExecutePm4CommandBuffer(pm4_auto_lift, &auto_pkts));
+        assert(auto_pkts == 5U);
+        if (compiler.IsAvailable()) {
+            assert(spirv_ctx.GetBoundComputePipelineState().IsValid());
+            assert(spirv_ctx.GetBoundGraphicsPipelineState().IsValid());
+        }
+
+        std::fprintf(stdout,
+                     "[TEST] GX12 SPIR-V Pipeline Binding (DxcAvailable=%d, CS_Words=%zu, VS_Words=%zu, PS_Words=%zu, ValidatedDraws=%llu, ValidatedDispatches=%llu) Verified.\n\n",
+                     compiler.IsAvailable() ? 1 : 0,
+                     spirv_ctx.GetBoundComputePipelineState().cs.spirv_words.size(),
+                     spirv_ctx.GetBoundGraphicsPipelineState().vs.spirv_words.size(),
+                     spirv_ctx.GetBoundGraphicsPipelineState().ps.spirv_words.size(),
+                     static_cast<unsigned long long>(spirv_ctx.GetValidatedGraphicsDraws()),
+                     static_cast<unsigned long long>(spirv_ctx.GetValidatedComputeDispatches()));
+    }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;

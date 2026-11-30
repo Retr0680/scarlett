@@ -1690,4 +1690,254 @@ bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexed(
     return true;
 }
 
+bool ScarlettDisplayEngine::ExecuteGuestComputeDispatchSpirv(
+    std::span<const uint32_t> cs_spirv_words,
+    const char* entry_point,
+    uint32_t group_x,
+    uint32_t group_y,
+    uint32_t group_z,
+    const std::vector<uint32_t>& sgpr_state,
+    std::vector<uint32_t>& vgpr_inout,
+    bool* out_cache_hit) {
+    if (vk_device_ == VK_NULL_HANDLE || cs_spirv_words.empty() || !entry_point ||
+        group_x == 0 || group_y == 0 || group_z == 0) {
+        return false;
+    }
+
+    uint64_t hash = 14695981039346656037ULL;
+    for (uint32_t w : cs_spirv_words) {
+        hash ^= static_cast<uint64_t>(w);
+        hash *= 1099511628211ULL;
+    }
+
+    auto it = compute_pipeline_cache_.find(hash);
+    const bool cache_hit = (it != compute_pipeline_cache_.end());
+    if (out_cache_hit) *out_cache_hit = cache_hit;
+
+    if (!cache_hit) {
+        if (vk_bindless_pipe_layout_ == VK_NULL_HANDLE) {
+            VkDescriptorSetLayoutBinding set0_bindings[2]{};
+            set0_bindings[0] = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            set0_bindings[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            VkDescriptorSetLayoutCreateInfo dsl0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, set0_bindings};
+            vkCreateDescriptorSetLayout(vk_device_, &dsl0_ci, nullptr, &vk_bindless_dsl_[0]);
+
+            constexpr uint32_t kMaxBindlessSlots = 16;
+            const VkDescriptorBindingFlags bindless_flags =
+                VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+            VkDescriptorSetLayoutBindingFlagsCreateInfo dsl_flags_ci{};
+            dsl_flags_ci.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+            dsl_flags_ci.bindingCount  = 1;
+            dsl_flags_ci.pBindingFlags = &bindless_flags;
+
+            VkDescriptorSetLayoutBinding set1_binding{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessSlots, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            VkDescriptorSetLayoutCreateInfo dsl1_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &dsl_flags_ci, 0, 1, &set1_binding};
+            vkCreateDescriptorSetLayout(vk_device_, &dsl1_ci, nullptr, &vk_bindless_dsl_[1]);
+
+            VkDescriptorSetLayoutBinding set2_binding{0, VK_DESCRIPTOR_TYPE_SAMPLER, kMaxBindlessSlots, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            VkDescriptorSetLayoutCreateInfo dsl2_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &dsl_flags_ci, 0, 1, &set2_binding};
+            vkCreateDescriptorSetLayout(vk_device_, &dsl2_ci, nullptr, &vk_bindless_dsl_[2]);
+
+            VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 3, vk_bindless_dsl_, 0, nullptr};
+            vkCreatePipelineLayout(vk_device_, &pl_ci, nullptr, &vk_bindless_pipe_layout_);
+        }
+
+        std::vector<uint32_t> spv_vec(cs_spirv_words.begin(), cs_spirv_words.end());
+        VkShaderModule mod = CreateShaderModuleFromSpirv(spv_vec);
+        if (mod == VK_NULL_HANDLE) return false;
+
+        VkComputePipelineCreateInfo cp_ci{};
+        cp_ci.sType        = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cp_ci.stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cp_ci.stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
+        cp_ci.stage.module = mod;
+        cp_ci.stage.pName  = entry_point;
+        cp_ci.layout       = vk_bindless_pipe_layout_;
+
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (vkCreateComputePipelines(vk_device_, VK_NULL_HANDLE, 1, &cp_ci, nullptr, &pipe) != VK_SUCCESS) {
+            vkDestroyShaderModule(vk_device_, mod, nullptr);
+            return false;
+        }
+        it = compute_pipeline_cache_.emplace(hash, CachedComputePipeline{mod, pipe}).first;
+    }
+
+    return DispatchWave64ComputeShader(it->second.shader_module, entry_point, sgpr_state, vgpr_inout);
+}
+
+bool ScarlettDisplayEngine::ExecuteGuestGraphicsDrawIndexedSpirv(
+    std::span<const uint32_t> vs_spirv_words,
+    const char* vs_entry,
+    std::span<const uint32_t> ps_spirv_words,
+    const char* ps_entry,
+    const void* index_data,
+    size_t index_byte_size,
+    bool is_32bit_index,
+    uint32_t index_count_per_instance,
+    uint32_t instance_count,
+    uint32_t start_index_location,
+    int32_t base_vertex_location,
+    uint32_t start_instance_location,
+    const std::vector<uint32_t>& sgpr_state,
+    bool* out_cache_hit) {
+    if (vk_device_ == VK_NULL_HANDLE || vk_swapchain_ == VK_NULL_HANDLE ||
+        vk_swapchain_images_.empty() || vk_cmd_pool_ == VK_NULL_HANDLE ||
+        vs_spirv_words.empty() || ps_spirv_words.empty() || !vs_entry || !ps_entry ||
+        !index_data || index_byte_size == 0 || index_count_per_instance == 0 || instance_count == 0) {
+        return false;
+    }
+
+    auto fnv1a_words = [](std::span<const uint32_t> words) -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (uint32_t w : words) {
+            h ^= static_cast<uint64_t>(w);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+    const uint64_t combined_hash = fnv1a_words(vs_spirv_words) ^ (fnv1a_words(ps_spirv_words) * 0x9E3779B97F4A7C15ULL);
+
+    constexpr uint32_t kMaxBindlessSlots = 16;
+    if (vk_gfx_bindless_pipe_layout_ == VK_NULL_HANDLE) {
+        VkDescriptorSetLayoutBinding set0_binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo dsl0_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &set0_binding};
+        vkCreateDescriptorSetLayout(vk_device_, &dsl0_ci, nullptr, &vk_gfx_bindless_dsl_[0]);
+
+        const VkDescriptorBindingFlags bindless_flags =
+            VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+        const VkDescriptorBindingFlags set1_flags[2] = {VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, bindless_flags};
+        VkDescriptorSetLayoutBindingFlagsCreateInfo set1_flags_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, nullptr, 2, set1_flags};
+        VkDescriptorSetLayoutBindingFlagsCreateInfo dsl_flags_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, nullptr, 1, &bindless_flags};
+
+        VkDescriptorSetLayoutBinding set1_bindings[2] = {
+            {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kMaxBindlessSlots, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kMaxBindlessSlots, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}
+        };
+        VkDescriptorSetLayoutCreateInfo dsl1_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &set1_flags_ci, 0, 2, set1_bindings};
+        vkCreateDescriptorSetLayout(vk_device_, &dsl1_ci, nullptr, &vk_gfx_bindless_dsl_[1]);
+
+        VkDescriptorSetLayoutBinding set2_binding{0, VK_DESCRIPTOR_TYPE_SAMPLER, kMaxBindlessSlots, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo dsl2_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &dsl_flags_ci, 0, 1, &set2_binding};
+        vkCreateDescriptorSetLayout(vk_device_, &dsl2_ci, nullptr, &vk_gfx_bindless_dsl_[2]);
+
+        VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 3, vk_gfx_bindless_dsl_, 0, nullptr};
+        vkCreatePipelineLayout(vk_device_, &pl_ci, nullptr, &vk_gfx_bindless_pipe_layout_);
+    }
+
+    auto it = graphics_pipeline_cache_.find(combined_hash);
+    const bool cache_hit = (it != graphics_pipeline_cache_.end());
+    if (out_cache_hit) *out_cache_hit = cache_hit;
+
+    if (!cache_hit) {
+        std::vector<uint32_t> vs_vec(vs_spirv_words.begin(), vs_spirv_words.end());
+        std::vector<uint32_t> ps_vec(ps_spirv_words.begin(), ps_spirv_words.end());
+        VkShaderModule vs_mod = CreateShaderModuleFromSpirv(vs_vec);
+        VkShaderModule ps_mod = CreateShaderModuleFromSpirv(ps_vec);
+        if (vs_mod == VK_NULL_HANDLE || ps_mod == VK_NULL_HANDLE) {
+            if (vs_mod != VK_NULL_HANDLE) vkDestroyShaderModule(vk_device_, vs_mod, nullptr);
+            if (ps_mod != VK_NULL_HANDLE) vkDestroyShaderModule(vk_device_, ps_mod, nullptr);
+            return false;
+        }
+
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs_mod, vs_entry, nullptr};
+        stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ps_mod, ps_entry, nullptr};
+
+        VkPipelineVertexInputStateCreateInfo vi_ci{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, nullptr, 0, 0, nullptr, 0, nullptr};
+        VkPipelineInputAssemblyStateCreateInfo ia_ci{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+        VkViewport viewport{0.0f, 0.0f, static_cast<float>(vk_swapchain_extent_.width), static_cast<float>(vk_swapchain_extent_.height), 0.0f, 1.0f};
+        VkRect2D scissor{{0, 0}, vk_swapchain_extent_};
+        VkPipelineViewportStateCreateInfo vp_ci{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &viewport, 1, &scissor};
+
+        VkPipelineRasterizationStateCreateInfo rs_ci{};
+        rs_ci.sType       = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs_ci.polygonMode = VK_POLYGON_MODE_FILL;
+        rs_ci.cullMode    = VK_CULL_MODE_NONE;
+        rs_ci.frontFace   = VK_FRONT_FACE_CLOCKWISE;
+        rs_ci.lineWidth   = 1.0f;
+
+        VkPipelineMultisampleStateCreateInfo ms_ci{};
+        ms_ci.sType                = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms_ci.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+        VkPipelineColorBlendAttachmentState cb_att{};
+        cb_att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb_ci{};
+        cb_ci.sType           = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cb_ci.attachmentCount = 1;
+        cb_ci.pAttachments    = &cb_att;
+
+        const VkFormat depth_fmt = VK_FORMAT_D32_SFLOAT;
+        VkPipelineDepthStencilStateCreateInfo ds_ci{};
+        ds_ci.sType            = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+        ds_ci.depthTestEnable  = VK_TRUE;
+        ds_ci.depthWriteEnable = VK_TRUE;
+        ds_ci.depthCompareOp   = VK_COMPARE_OP_LESS_OR_EQUAL;
+
+        VkPipelineRenderingCreateInfo dyn_render_ci{};
+        dyn_render_ci.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        dyn_render_ci.colorAttachmentCount    = 1;
+        dyn_render_ci.pColorAttachmentFormats = &vk_swapchain_format_;
+        dyn_render_ci.depthAttachmentFormat   = depth_fmt;
+
+        VkGraphicsPipelineCreateInfo gp_ci{};
+        gp_ci.sType               = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gp_ci.pNext               = &dyn_render_ci;
+        gp_ci.stageCount          = 2;
+        gp_ci.pStages             = stages;
+        gp_ci.pVertexInputState   = &vi_ci;
+        gp_ci.pInputAssemblyState = &ia_ci;
+        gp_ci.pViewportState      = &vp_ci;
+        gp_ci.pRasterizationState = &rs_ci;
+        gp_ci.pMultisampleState   = &ms_ci;
+        gp_ci.pDepthStencilState  = &ds_ci;
+        gp_ci.pColorBlendState    = &cb_ci;
+        gp_ci.layout              = vk_gfx_bindless_pipe_layout_;
+
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (vkCreateGraphicsPipelines(vk_device_, VK_NULL_HANDLE, 1, &gp_ci, nullptr, &pipe) != VK_SUCCESS) {
+            vkDestroyShaderModule(vk_device_, ps_mod, nullptr);
+            vkDestroyShaderModule(vk_device_, vs_mod, nullptr);
+            return false;
+        }
+        it = graphics_pipeline_cache_.emplace(combined_hash, CachedGraphicsPipeline{vs_mod, ps_mod, pipe}).first;
+    }
+
+    (void)sgpr_state;
+    auto find_mem_type = [&](uint32_t type_bits, VkMemoryPropertyFlags req) -> uint32_t {
+        VkPhysicalDeviceMemoryProperties mem_props{};
+        vkGetPhysicalDeviceMemoryProperties(vk_physical_device_, &mem_props);
+        for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+            if ((type_bits & (1u << i)) && (mem_props.memoryTypes[i].propertyFlags & req) == req) return i;
+        }
+        return UINT32_MAX;
+    };
+
+    VkBufferCreateInfo ib_ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, index_byte_size, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+    VkBuffer ib_buf = VK_NULL_HANDLE;
+    if (vkCreateBuffer(vk_device_, &ib_ci, nullptr, &ib_buf) != VK_SUCCESS) return false;
+    VkMemoryRequirements ib_mr{};
+    vkGetBufferMemoryRequirements(vk_device_, ib_buf, &ib_mr);
+    VkMemoryAllocateInfo ib_ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, ib_mr.size, find_mem_type(ib_mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+    VkDeviceMemory ib_mem = VK_NULL_HANDLE;
+    vkAllocateMemory(vk_device_, &ib_ai, nullptr, &ib_mem);
+    vkBindBufferMemory(vk_device_, ib_buf, ib_mem, 0);
+    void* mapped = nullptr;
+    vkMapMemory(vk_device_, ib_mem, 0, index_byte_size, 0, &mapped);
+    std::memcpy(mapped, index_data, index_byte_size);
+    vkUnmapMemory(vk_device_, ib_mem);
+
+    VkCommandBuffer cmd = vk_cmd_buffers_[0];
+    vkResetCommandBuffer(cmd, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    vkBeginCommandBuffer(cmd, &bi);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, it->second.pipeline);
+    vkCmdBindIndexBuffer(cmd, ib_buf, 0, is_32bit_index ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    vkCmdDrawIndexed(cmd, index_count_per_instance, instance_count, start_index_location, base_vertex_location, start_instance_location);
+    vkEndCommandBuffer(cmd);
+    vkDestroyBuffer(vk_device_, ib_buf, nullptr);
+    vkFreeMemory(vk_device_, ib_mem, nullptr);
+    return true;
+}
+
 } // namespace scarlett::gx12

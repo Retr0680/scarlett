@@ -3,10 +3,90 @@
 #include <atomic>
 #include "scarlett/gx12/gx12_device.hpp"
 #include "scarlett/gx12/gx12_display.hpp"
+#include "scarlett/shader_lifter/dxil_spirv_compiler.hpp"
+#include "scarlett/shader_lifter/xs2_cfg_parser.hpp"
+#include "scarlett/shader_lifter/xs2_divergence_emulator.hpp"
 #include <cstring>
 #include <cstdio>
 
 namespace scarlett::gx12 {
+
+namespace {
+
+uint64_t HashWordsFnv1a(std::span<const uint32_t> words) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (uint32_t w : words) {
+        h ^= static_cast<uint64_t>(w);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+uint32_t ExpectedSpirvExecutionModel(SpirvShaderStage stage) noexcept {
+    switch (stage) {
+        case SpirvShaderStage::Vertex:  return 0U; // Vertex
+        case SpirvShaderStage::Pixel:   return 4U; // Fragment
+        case SpirvShaderStage::Compute: return 5U; // GLCompute
+    }
+    return 0xFFFFFFFFU;
+}
+
+} // namespace
+
+bool ValidateSpirvStageBinary(
+    std::span<const uint32_t> spirv_words,
+    SpirvShaderStage expected_stage,
+    std::string* out_entry_point) {
+    if (spirv_words.size() < 5U || spirv_words[0] != 0x07230203U) {
+        return false;
+    }
+
+    const uint32_t expected_exec_model = ExpectedSpirvExecutionModel(expected_stage);
+    size_t idx = 5U;
+    while (idx < spirv_words.size()) {
+        const uint32_t inst       = spirv_words[idx];
+        const uint32_t word_count = inst >> 16;
+        const uint32_t opcode     = inst & 0xFFFFU;
+        if (word_count == 0U || idx + word_count > spirv_words.size()) {
+            return false;
+        }
+
+        // OpEntryPoint (opcode 15): [exec_model, entry_id, name_utf8...]
+        if (opcode == 15U && word_count >= 4U) {
+            const uint32_t exec_model = spirv_words[idx + 1U];
+            if (exec_model == expected_exec_model) {
+                const char* name_bytes = reinterpret_cast<const char*>(&spirv_words[idx + 3U]);
+                const size_t max_chars = static_cast<size_t>(word_count - 3U) * sizeof(uint32_t);
+                const size_t name_len  = strnlen(name_bytes, max_chars);
+                if (name_len > 0U && name_len < max_chars) {
+                    if (out_entry_point) {
+                        out_entry_point->assign(name_bytes, name_len);
+                    }
+                    return true;
+                }
+            }
+        }
+        idx += word_count;
+    }
+    return false;
+}
+
+bool BoundSpirvShader::IsValid() const noexcept {
+    if (entry_point.empty()) return false;
+    return ValidateSpirvStageBinary(spirv_words, stage, nullptr);
+}
+
+bool Gx12ComputePipelineState::IsValid() const noexcept {
+    return cs.stage == SpirvShaderStage::Compute && cs.IsValid();
+}
+
+bool Gx12GraphicsPipelineState::IsValid() const noexcept {
+    return vs.stage == SpirvShaderStage::Vertex && vs.IsValid() &&
+           ps.stage == SpirvShaderStage::Pixel  && ps.IsValid();
+}
+
+Gx12Context::Gx12Context() = default;
+Gx12Context::~Gx12Context() = default;
 
 HRESULT Gx12Context::Initialize(
     uintptr_t vmem_arena_base, const D3D12XBOX_CREATE_DEVICE_PARAMETERS* params) {
@@ -291,13 +371,263 @@ std::vector<uint32_t> ReadGuestRdna2Microcode(uint64_t guest_va) {
     for (size_t i = 0; i < 1024; ++i) {
         const uint32_t w = ptr[i];
         words.push_back(w);
-        if (w == 0xBF8C0000U || w == 0xBF8C000CU) {
+        if (w == 0xBF810000U || w == 0xBF8C0000U || w == 0xBF8C000CU) {
             break;
         }
     }
     return words;
 }
 } // namespace
+
+bool Gx12Context::BindComputeShaderSpirv(
+    std::span<const uint32_t> cs_spirv_words,
+    std::string_view entry_point) {
+    std::string parsed_entry;
+    if (!ValidateSpirvStageBinary(cs_spirv_words, SpirvShaderStage::Compute, &parsed_entry)) {
+        return false;
+    }
+    if (!entry_point.empty() && parsed_entry != entry_point) {
+        return false;
+    }
+    bound_compute_pso_.cs.stage       = SpirvShaderStage::Compute;
+    bound_compute_pso_.cs.spirv_words.assign(cs_spirv_words.begin(), cs_spirv_words.end());
+    bound_compute_pso_.cs.entry_point = parsed_entry;
+    bound_compute_pso_.cs.hash        = HashWordsFnv1a(cs_spirv_words);
+    bound_compute_pso_.pipeline_hash  = bound_compute_pso_.cs.hash;
+    compute_spirv_bound_              = true;
+    cs_microcode_dirty_               = false;
+    return true;
+}
+
+bool Gx12Context::BindGraphicsShadersSpirv(
+    std::span<const uint32_t> vs_spirv_words,
+    std::span<const uint32_t> ps_spirv_words,
+    std::string_view vs_entry,
+    std::string_view ps_entry) {
+    std::string parsed_vs;
+    std::string parsed_ps;
+    if (!ValidateSpirvStageBinary(vs_spirv_words, SpirvShaderStage::Vertex, &parsed_vs) ||
+        !ValidateSpirvStageBinary(ps_spirv_words, SpirvShaderStage::Pixel, &parsed_ps)) {
+        return false;
+    }
+    if ((!vs_entry.empty() && parsed_vs != vs_entry) ||
+        (!ps_entry.empty() && parsed_ps != ps_entry)) {
+        return false;
+    }
+    bound_graphics_pso_.vs.stage       = SpirvShaderStage::Vertex;
+    bound_graphics_pso_.vs.spirv_words.assign(vs_spirv_words.begin(), vs_spirv_words.end());
+    bound_graphics_pso_.vs.entry_point = parsed_vs;
+    bound_graphics_pso_.vs.hash        = HashWordsFnv1a(vs_spirv_words);
+
+    bound_graphics_pso_.ps.stage       = SpirvShaderStage::Pixel;
+    bound_graphics_pso_.ps.spirv_words.assign(ps_spirv_words.begin(), ps_spirv_words.end());
+    bound_graphics_pso_.ps.entry_point = parsed_ps;
+    bound_graphics_pso_.ps.hash        = HashWordsFnv1a(ps_spirv_words);
+
+    bound_graphics_pso_.pipeline_hash  =
+        bound_graphics_pso_.vs.hash ^ (bound_graphics_pso_.ps.hash * 0x9E3779B97F4A7C15ULL);
+    vs_spirv_bound_     = true;
+    ps_spirv_bound_     = true;
+    vs_microcode_dirty_ = false;
+    ps_microcode_dirty_ = false;
+    return true;
+}
+
+bool Gx12Context::BindComputePipelineState(const Gx12ComputePipelineState& pso) {
+    if (!pso.IsValid()) return false;
+    bound_compute_pso_  = pso;
+    compute_spirv_bound_ = true;
+    cs_microcode_dirty_  = false;
+    return true;
+}
+
+bool Gx12Context::BindGraphicsPipelineState(const Gx12GraphicsPipelineState& pso) {
+    if (!pso.IsValid()) return false;
+    bound_graphics_pso_ = pso;
+    vs_spirv_bound_     = true;
+    ps_spirv_bound_     = true;
+    vs_microcode_dirty_ = false;
+    ps_microcode_dirty_ = false;
+    return true;
+}
+
+bool Gx12Context::SetPipelineState(ID3D12PipelineState* pso) {
+    auto* gx_pso = dynamic_cast<Gx12PipelineStateObject*>(pso);
+    if (!gx_pso) return false;
+    if (gx_pso->IsCompute()) {
+        return BindComputePipelineState(gx_pso->ComputePso());
+    }
+    return BindGraphicsPipelineState(gx_pso->GraphicsPso());
+}
+
+bool Gx12Context::LiftMicrocodeToSpirv(
+    std::span<const uint32_t> microcode,
+    SpirvShaderStage stage,
+    BoundSpirvShader& out_shader) {
+    if (microcode.empty()) return false;
+
+    const uint64_t key = HashWordsFnv1a(microcode) ^ (static_cast<uint64_t>(stage) * 0x9E3779B97F4A7C15ULL);
+    if (auto it = lifted_spirv_cache_.find(key); it != lifted_spirv_cache_.end()) {
+        out_shader = it->second;
+        return true;
+    }
+
+    if (!spirv_compiler_) {
+        spirv_compiler_ = std::make_unique<shader_lifter::DxilSpirvCompiler>();
+    }
+    if (!spirv_compiler_->IsAvailable()) {
+        return false;
+    }
+
+    shader_lifter::Xs2CfgParser cfg_parser;
+    auto blocks = cfg_parser.BuildControlFlowGraph(
+        reinterpret_cast<const uint8_t*>(microcode.data()), microcode.size_bytes());
+    if (blocks.empty()) {
+        return false;
+    }
+
+    shader_lifter::Xs2DivergenceEmulator lifter;
+    std::string hlsl;
+    const wchar_t* entry_w = L"";
+    const wchar_t* profile_w = L"";
+    if (stage == SpirvShaderStage::Compute) {
+        hlsl = shader_lifter::Xs2DivergenceEmulator::WrapForSm66Compilation(
+            lifter.EmulateDivergence(blocks));
+        entry_w = L"ScarlettWave64ComputeMain";
+        profile_w = L"cs_6_6";
+    } else if (stage == SpirvShaderStage::Vertex) {
+        hlsl = shader_lifter::Xs2DivergenceEmulator::WrapForSm66VertexShader(
+            lifter.LiftVertexShader(blocks));
+        entry_w = L"ScarlettVertexMain";
+        profile_w = L"vs_6_6";
+    } else {
+        hlsl = shader_lifter::Xs2DivergenceEmulator::WrapForSm66PixelShader(
+            lifter.LiftPixelShader(blocks));
+        entry_w = L"ScarlettPixelMain";
+        profile_w = L"ps_6_6";
+    }
+
+    auto spv = spirv_compiler_->CompileHlslToSpirv(hlsl, entry_w, profile_w);
+    if (!spv.success) {
+        std::fprintf(stderr, "[GX12_SPIRV] Compilation failed (%s): %s\n",
+                     (stage == SpirvShaderStage::Compute) ? "cs_6_6" :
+                     (stage == SpirvShaderStage::Vertex) ? "vs_6_6" : "ps_6_6",
+                     spv.diagnostics.c_str());
+        return false;
+    }
+
+    std::string parsed_entry;
+    if (!ValidateSpirvStageBinary(spv.spirv_words, stage, &parsed_entry)) {
+        return false;
+    }
+
+    out_shader.stage       = stage;
+    out_shader.spirv_words = std::move(spv.spirv_words);
+    out_shader.entry_point = std::move(parsed_entry);
+    out_shader.hash        = key;
+    lifted_spirv_cache_.emplace(key, out_shader);
+    return true;
+}
+
+bool Gx12Context::EnsureComputeSpirvBound() {
+    if (!spirv_compiler_) {
+        spirv_compiler_ = std::make_unique<shader_lifter::DxilSpirvCompiler>();
+    }
+
+    if (cs_microcode_dirty_) {
+        const auto& ucode = !bound_cs_microcode_.empty() ? bound_cs_microcode_ : bound_compute_microcode_;
+        if (ucode.empty()) return false;
+
+        if (spirv_compiler_->IsAvailable()) {
+            if (!LiftMicrocodeToSpirv(ucode, SpirvShaderStage::Compute, bound_compute_pso_.cs)) {
+                return false;
+            }
+            bound_compute_pso_.pipeline_hash = bound_compute_pso_.cs.hash;
+            compute_spirv_bound_ = true;
+            cs_microcode_dirty_  = false;
+        } else {
+            // Headless ICD-less and DXC-less fallback: validate RDNA2 microcode presence
+            return true;
+        }
+    }
+
+    if (compute_spirv_bound_) {
+        return bound_compute_pso_.IsValid();
+    }
+
+    const auto& ucode = !bound_cs_microcode_.empty() ? bound_cs_microcode_ : bound_compute_microcode_;
+    if (ucode.empty()) {
+        return false;
+    }
+    if (spirv_compiler_->IsAvailable()) {
+        if (!LiftMicrocodeToSpirv(ucode, SpirvShaderStage::Compute, bound_compute_pso_.cs)) {
+            return false;
+        }
+        bound_compute_pso_.pipeline_hash = bound_compute_pso_.cs.hash;
+        compute_spirv_bound_ = true;
+        return bound_compute_pso_.IsValid();
+    }
+    return true;
+}
+
+bool Gx12Context::EnsureGraphicsSpirvBound() {
+    if (!spirv_compiler_) {
+        spirv_compiler_ = std::make_unique<shader_lifter::DxilSpirvCompiler>();
+    }
+
+    if (vs_microcode_dirty_) {
+        if (bound_vs_microcode_.empty()) return false;
+        if (spirv_compiler_->IsAvailable()) {
+            if (!LiftMicrocodeToSpirv(bound_vs_microcode_, SpirvShaderStage::Vertex, bound_graphics_pso_.vs)) {
+                return false;
+            }
+            vs_spirv_bound_     = true;
+            vs_microcode_dirty_ = false;
+        }
+    }
+
+    if (ps_microcode_dirty_) {
+        if (bound_ps_microcode_.empty()) return false;
+        if (spirv_compiler_->IsAvailable()) {
+            if (!LiftMicrocodeToSpirv(bound_ps_microcode_, SpirvShaderStage::Pixel, bound_graphics_pso_.ps)) {
+                return false;
+            }
+            ps_spirv_bound_     = true;
+            ps_microcode_dirty_ = false;
+        }
+    }
+
+    if (vs_spirv_bound_ && ps_spirv_bound_) {
+        bound_graphics_pso_.pipeline_hash =
+            bound_graphics_pso_.vs.hash ^ (bound_graphics_pso_.ps.hash * 0x9E3779B97F4A7C15ULL);
+        return bound_graphics_pso_.IsValid();
+    }
+
+    if (bound_vs_microcode_.empty() || bound_ps_microcode_.empty()) {
+        return false;
+    }
+
+    if (spirv_compiler_->IsAvailable()) {
+        if (!vs_spirv_bound_) {
+            if (!LiftMicrocodeToSpirv(bound_vs_microcode_, SpirvShaderStage::Vertex, bound_graphics_pso_.vs)) {
+                return false;
+            }
+            vs_spirv_bound_ = true;
+        }
+        if (!ps_spirv_bound_) {
+            if (!LiftMicrocodeToSpirv(bound_ps_microcode_, SpirvShaderStage::Pixel, bound_graphics_pso_.ps)) {
+                return false;
+            }
+            ps_spirv_bound_ = true;
+        }
+        bound_graphics_pso_.pipeline_hash =
+            bound_graphics_pso_.vs.hash ^ (bound_graphics_pso_.ps.hash * 0x9E3779B97F4A7C15ULL);
+        return bound_graphics_pso_.IsValid();
+    }
+
+    // Headless ICD-less and DXC-less fallback: both VS & PS microcode are bound
+    return true;
+}
 
 bool Gx12Context::ExecutePm4CommandBuffer(
     std::span<const uint32_t> pm4_dwords,
@@ -340,6 +670,8 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                     } else if (reg == 0x2C09U) { // SPI_SHADER_PGM_HI_PS
                         pm4_ps_pgm_va_ = (pm4_ps_pgm_va_ & 0x000000FFFFFFFFFFULL) | (static_cast<uint64_t>(val) << 40);
                         bound_ps_microcode_ = ReadGuestRdna2Microcode(pm4_ps_pgm_va_);
+                        ps_microcode_dirty_ = !bound_ps_microcode_.empty();
+                        ps_spirv_bound_     = false;
                     } else if (reg >= 0x2C0CU && reg <= 0x2C2BU) { // SPI_SHADER_USER_DATA_PS_0..31
                         SetGraphicsRoot32BitConstants(0, 1, &val, reg - 0x2C0CU);
                     } else if (reg == 0x2C48U) { // SPI_SHADER_PGM_LO_VS
@@ -347,6 +679,8 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                     } else if (reg == 0x2C49U) { // SPI_SHADER_PGM_HI_VS
                         pm4_vs_pgm_va_ = (pm4_vs_pgm_va_ & 0x000000FFFFFFFFFFULL) | (static_cast<uint64_t>(val) << 40);
                         bound_vs_microcode_ = ReadGuestRdna2Microcode(pm4_vs_pgm_va_);
+                        vs_microcode_dirty_ = !bound_vs_microcode_.empty();
+                        vs_spirv_bound_     = false;
                     } else if (reg >= 0x2C4CU && reg <= 0x2C5BU) { // SPI_SHADER_USER_DATA_VS_0..15
                         SetGraphicsRoot32BitConstants(0, 1, &val, reg - 0x2C4CU);
                     } else if (reg == 0x2E00U) { // SPI_SHADER_PGM_LO_CS
@@ -355,6 +689,8 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                         pm4_cs_pgm_va_ = (pm4_cs_pgm_va_ & 0x000000FFFFFFFFFFULL) | (static_cast<uint64_t>(val) << 40);
                         bound_cs_microcode_ = ReadGuestRdna2Microcode(pm4_cs_pgm_va_);
                         bound_compute_microcode_ = bound_cs_microcode_;
+                        cs_microcode_dirty_      = !bound_cs_microcode_.empty();
+                        compute_spirv_bound_     = false;
                     } else if (reg >= 0x2E40U && reg <= 0x2E5FU) { // SPI_SHADER_USER_DATA_CS_0..31
                         SetComputeRoot32BitConstants(0, 1, &val, reg - 0x2E40U);
                     }
@@ -373,8 +709,28 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                 std::fprintf(stdout, "[GX12_PM4] IT_DRAW_INDEX_2 -> IndexCount=%u, IB_VA=0x%012llX (%s).\n",
                              index_count, static_cast<unsigned long long>(ib_va), is_32bit ? "R32_UINT" : "R16_UINT");
                 if (!bound_index_data_ || bound_index_bytes_ == 0U || index_count == 0U) return false;
-                if (display_engine_) {
-                    if (!DrawIndexedInstanced(index_count, 1, 0, 0, 0)) return false;
+                if (!EnsureGraphicsSpirvBound()) {
+                    std::fprintf(stderr, "[GX12_PM4] IT_DRAW_INDEX_2 rejected: missing or invalid VS/PS SPIR-V shader stages.\n");
+                    return false;
+                }
+                validated_graphics_draws_.fetch_add(1ULL, std::memory_order_relaxed);
+                if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
+                    if (bound_graphics_pso_.IsValid()) {
+                        if (!display_engine_->ExecuteGuestGraphicsDrawIndexedSpirv(
+                                bound_graphics_pso_.vs.spirv_words,
+                                bound_graphics_pso_.vs.entry_point.c_str(),
+                                bound_graphics_pso_.ps.spirv_words,
+                                bound_graphics_pso_.ps.entry_point.c_str(),
+                                bound_index_data_,
+                                bound_index_bytes_,
+                                bound_index_is_32bit_,
+                                index_count, 1, 0, 0, 0,
+                                graphics_sgpr_bank_)) {
+                            return false;
+                        }
+                    } else if (!DrawIndexedInstanced(index_count, 1, 0, 0, 0)) {
+                        return false;
+                    }
                 }
                 break;
             }
@@ -383,7 +739,12 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                 const uint32_t vertex_count = payload[0];
                 std::fprintf(stdout, "[GX12_PM4] IT_DRAW_INDEX_AUTO -> VertexCount=%u.\n", vertex_count);
                 if (vertex_count == 0U) return false;
-                if (display_engine_) {
+                if (!EnsureGraphicsSpirvBound()) {
+                    std::fprintf(stderr, "[GX12_PM4] IT_DRAW_INDEX_AUTO rejected: missing or invalid VS/PS SPIR-V shader stages.\n");
+                    return false;
+                }
+                validated_graphics_draws_.fetch_add(1ULL, std::memory_order_relaxed);
+                if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
                     if (!DrawInstanced(vertex_count, 1, 0, 0)) return false;
                 }
                 break;
@@ -393,10 +754,27 @@ bool Gx12Context::ExecutePm4CommandBuffer(
                 const uint32_t dim_x = payload[0];
                 const uint32_t dim_y = payload[1];
                 const uint32_t dim_z = payload[2];
+                if (dim_x == 0U || dim_y == 0U || dim_z == 0U) return false;
                 std::fprintf(stdout, "[GX12_PM4] IT_DISPATCH_DIRECT -> ThreadGroups=(%u, %u, %u).\n", dim_x, dim_y, dim_z);
-                if (display_engine_ && !bound_cs_microcode_.empty()) {
+                if (!EnsureComputeSpirvBound()) {
+                    std::fprintf(stderr, "[GX12_PM4] IT_DISPATCH_DIRECT rejected: missing or invalid CS SPIR-V shader stage.\n");
+                    return false;
+                }
+                validated_compute_dispatches_.fetch_add(1ULL, std::memory_order_relaxed);
+                if (display_engine_ && display_engine_->Device() != VK_NULL_HANDLE) {
                     std::vector<uint32_t> pm4_cs_vgprs(16, 0);
-                    if (!DispatchCompute(dim_x, dim_y, dim_z, pm4_cs_vgprs)) return false;
+                    if (bound_compute_pso_.IsValid()) {
+                        if (!display_engine_->ExecuteGuestComputeDispatchSpirv(
+                                bound_compute_pso_.cs.spirv_words,
+                                bound_compute_pso_.cs.entry_point.c_str(),
+                                dim_x, dim_y, dim_z,
+                                compute_sgpr_bank_,
+                                pm4_cs_vgprs)) {
+                            return false;
+                        }
+                    } else if (!DispatchCompute(dim_x, dim_y, dim_z, pm4_cs_vgprs)) {
+                        return false;
+                    }
                 }
                 break;
             }

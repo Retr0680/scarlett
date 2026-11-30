@@ -8,13 +8,77 @@
 #include <wrl/client.h>
 #include <cstdint>
 #include <array>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <span>
+
+namespace scarlett::shader_lifter {
+class DxilSpirvCompiler;
+}
 
 namespace scarlett::gx12 {
 
 class ScarlettDisplayEngine;
+
+enum class SpirvShaderStage : uint8_t {
+    Compute = 0,
+    Vertex  = 1,
+    Pixel   = 2
+};
+
+struct BoundSpirvShader {
+    SpirvShaderStage      stage = SpirvShaderStage::Compute;
+    std::vector<uint32_t> spirv_words;
+    std::string           entry_point;
+    uint64_t              hash = 0;
+
+    [[nodiscard]] bool IsValid() const noexcept;
+};
+
+struct Gx12ComputePipelineState {
+    uint64_t         pipeline_hash = 0;
+    BoundSpirvShader cs;
+
+    [[nodiscard]] bool IsValid() const noexcept;
+};
+
+struct Gx12GraphicsPipelineState {
+    uint64_t         pipeline_hash = 0;
+    BoundSpirvShader vs;
+    BoundSpirvShader ps;
+    uint32_t         num_render_targets = 1;
+    DXGI_FORMAT      rtv_formats[8]{};
+    DXGI_FORMAT      dsv_format = DXGI_FORMAT_UNKNOWN;
+
+    [[nodiscard]] bool IsValid() const noexcept;
+};
+
+// Validates SPIR-V magic (0x07230203) and OpEntryPoint ExecutionModel for the target stage.
+[[nodiscard]] bool ValidateSpirvStageBinary(
+    std::span<const uint32_t> spirv_words,
+    SpirvShaderStage expected_stage,
+    std::string* out_entry_point = nullptr);
+
+class Gx12PipelineStateObject final : public detail::LinuxComStubBase<ID3D12PipelineState> {
+public:
+    explicit Gx12PipelineStateObject(Gx12ComputePipelineState compute_pso) noexcept
+        : is_compute_(true), compute_pso_(std::move(compute_pso)) {}
+    explicit Gx12PipelineStateObject(Gx12GraphicsPipelineState graphics_pso) noexcept
+        : is_compute_(false), graphics_pso_(std::move(graphics_pso)) {}
+
+    [[nodiscard]] bool IsCompute() const noexcept { return is_compute_; }
+    [[nodiscard]] const Gx12ComputePipelineState& ComputePso() const noexcept { return compute_pso_; }
+    [[nodiscard]] const Gx12GraphicsPipelineState& GraphicsPso() const noexcept { return graphics_pso_; }
+
+private:
+    bool                       is_compute_ = false;
+    Gx12ComputePipelineState   compute_pso_{};
+    Gx12GraphicsPipelineState  graphics_pso_{};
+};
 
 using Microsoft::WRL::ComPtr;
 
@@ -75,8 +139,8 @@ class Gx12Context {
 public:
     static constexpr size_t kArenaPages64K = (64ULL * 1024 * 1024 * 1024) / (64ULL * 1024); // 1,048,576 entries
 
-    Gx12Context() = default;
-    ~Gx12Context() = default;
+    Gx12Context();
+    ~Gx12Context();
 
     HRESULT Initialize(uintptr_t vmem_arena_base, const D3D12XBOX_CREATE_DEVICE_PARAMETERS* params);
 
@@ -122,6 +186,8 @@ public:
 
     void SetComputeShaderMicrocode(std::span<const uint32_t> rdna2_microcode) {
         bound_compute_microcode_.assign(rdna2_microcode.begin(), rdna2_microcode.end());
+        bound_cs_microcode_ = bound_compute_microcode_;
+        cs_microcode_dirty_ = !bound_cs_microcode_.empty();
     }
 
     void SetGraphicsRoot32BitConstants(
@@ -135,6 +201,36 @@ public:
         std::span<const uint32_t> ps_microcode) {
         bound_vs_microcode_.assign(vs_microcode.begin(), vs_microcode.end());
         bound_ps_microcode_.assign(ps_microcode.begin(), ps_microcode.end());
+        vs_microcode_dirty_ = !bound_vs_microcode_.empty();
+        ps_microcode_dirty_ = !bound_ps_microcode_.empty();
+    }
+
+    // Explicit SPIR-V shader & pipeline state binding (from DxilSpirvCompiler or PsoCacheManager)
+    bool BindComputeShaderSpirv(
+        std::span<const uint32_t> cs_spirv_words,
+        std::string_view entry_point = "");
+
+    bool BindGraphicsShadersSpirv(
+        std::span<const uint32_t> vs_spirv_words,
+        std::span<const uint32_t> ps_spirv_words,
+        std::string_view vs_entry = "",
+        std::string_view ps_entry = "");
+
+    bool BindComputePipelineState(const Gx12ComputePipelineState& pso);
+    bool BindGraphicsPipelineState(const Gx12GraphicsPipelineState& pso);
+    bool SetPipelineState(ID3D12PipelineState* pso);
+
+    [[nodiscard]] const Gx12ComputePipelineState& GetBoundComputePipelineState() const noexcept {
+        return bound_compute_pso_;
+    }
+    [[nodiscard]] const Gx12GraphicsPipelineState& GetBoundGraphicsPipelineState() const noexcept {
+        return bound_graphics_pso_;
+    }
+    [[nodiscard]] uint64_t GetValidatedComputeDispatches() const noexcept {
+        return validated_compute_dispatches_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t GetValidatedGraphicsDraws() const noexcept {
+        return validated_graphics_draws_.load(std::memory_order_acquire);
     }
 
     void IASetIndexBuffer(
@@ -200,8 +296,27 @@ private:
     uint64_t                         pm4_cs_pgm_va_        = 0;
     std::vector<uint32_t>            bound_cs_microcode_;
     std::vector<uint32_t>            bound_compute_microcode_;
+    bool                             cs_microcode_dirty_ = false;
+    bool                             vs_microcode_dirty_ = false;
+    bool                             ps_microcode_dirty_ = false;
+    bool                             compute_spirv_bound_ = false;
+    bool                             vs_spirv_bound_ = false;
+    bool                             ps_spirv_bound_ = false;
+    Gx12ComputePipelineState         bound_compute_pso_{};
+    Gx12GraphicsPipelineState        bound_graphics_pso_{};
+    std::unordered_map<uint64_t, BoundSpirvShader> lifted_spirv_cache_;
+    std::unique_ptr<shader_lifter::DxilSpirvCompiler> spirv_compiler_;
+    std::atomic<uint64_t>            validated_compute_dispatches_{0ULL};
+    std::atomic<uint64_t>            validated_graphics_draws_{0ULL};
     VramBudgetManager vram_budget_; // Added line
     uint64_t frame_index_ = 0; // Added line
+
+    bool EnsureComputeSpirvBound();
+    bool EnsureGraphicsSpirvBound();
+    bool LiftMicrocodeToSpirv(
+        std::span<const uint32_t> microcode,
+        SpirvShaderStage stage,
+        BoundSpirvShader& out_shader);
 };
 
 }

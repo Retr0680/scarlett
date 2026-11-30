@@ -510,6 +510,15 @@ private:
     std::atomic<UINT64> value_{0ULL};
 };
 
+class LinuxPipelineStateStub final : public LinuxComStubBase<ID3D12PipelineState> {
+public:
+    LinuxPipelineStateStub() noexcept = default;
+    explicit LinuxPipelineStateStub(bool is_compute) noexcept : is_compute_(is_compute) {}
+    [[nodiscard]] bool IsCompute() const noexcept { return is_compute_; }
+private:
+    bool is_compute_ = false;
+};
+
 class LinuxDescriptorHeapStub final : public LinuxComStubBase<ID3D12DescriptorHeap> {
 public:
     explicit LinuxDescriptorHeapStub(const D3D12_DESCRIPTOR_HEAP_DESC& desc) noexcept : desc_(desc) {}
@@ -537,12 +546,16 @@ public:
     }
     HRESULT SCARLETT_MS_ABI CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void** ppv) override {
         if (!ppv) return E_POINTER;
-        *ppv = reinterpret_cast<void*>(0x020002803000ULL);
+        auto* pso = new (std::nothrow) LinuxPipelineStateStub(false);
+        if (!pso) return E_OUTOFMEMORY;
+        *ppv = static_cast<ID3D12PipelineState*>(pso);
         return S_OK;
     }
     HRESULT SCARLETT_MS_ABI CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void** ppv) override {
         if (!ppv) return E_POINTER;
-        *ppv = reinterpret_cast<void*>(0x020002804000ULL);
+        auto* pso = new (std::nothrow) LinuxPipelineStateStub(true);
+        if (!pso) return E_OUTOFMEMORY;
+        *ppv = static_cast<ID3D12PipelineState*>(pso);
         return S_OK;
     }
     HRESULT SCARLETT_MS_ABI CreateCommandList(UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void** ppv) override {

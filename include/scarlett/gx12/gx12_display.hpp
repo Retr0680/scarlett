@@ -170,6 +170,32 @@ public:
         std::vector<uint32_t>& vgpr_inout,
         bool* out_cache_hit = nullptr);
 
+    [[nodiscard]] bool ExecuteGuestComputeDispatchSpirv(
+        std::span<const uint32_t> cs_spirv_words,
+        const char* entry_point,
+        uint32_t group_x,
+        uint32_t group_y,
+        uint32_t group_z,
+        const std::vector<uint32_t>& sgpr_state,
+        std::vector<uint32_t>& vgpr_inout,
+        bool* out_cache_hit = nullptr);
+
+    [[nodiscard]] bool ExecuteGuestGraphicsDrawIndexedSpirv(
+        std::span<const uint32_t> vs_spirv_words,
+        const char* vs_entry,
+        std::span<const uint32_t> ps_spirv_words,
+        const char* ps_entry,
+        const void* index_data,
+        size_t index_byte_size,
+        bool is_32bit_index,
+        uint32_t index_count_per_instance,
+        uint32_t instance_count,
+        uint32_t start_index_location,
+        int32_t base_vertex_location,
+        uint32_t start_instance_location,
+        const std::vector<uint32_t>& sgpr_state,
+        bool* out_cache_hit = nullptr);
+
 private:
     bool InitVulkanBackend(uint32_t width, uint32_t height);
     void ShutdownVulkanBackend();
