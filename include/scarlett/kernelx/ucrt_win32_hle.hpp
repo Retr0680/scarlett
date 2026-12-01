@@ -418,4 +418,103 @@ int16_t     SCARLETT_MS_ABI HLE__dtest(double* px) noexcept;
 int16_t     SCARLETT_MS_ABI HLE__fdtest(float* px) noexcept;
 int32_t     SCARLETT_MS_ABI HLE__fdsign(float x) noexcept;
 
+// --- Stage 22 Win32 RTL, PSM, String, Loc, WER, ProcessThreads & Directory ---
+void    SCARLETT_MS_ABI HLE_RtlCaptureContext(void* ContextRecord) noexcept;
+void*   SCARLETT_MS_ABI HLE_RtlLookupFunctionEntry(uint64_t ControlPc, uint64_t* ImageBase, void* HistoryTable) noexcept;
+void*   SCARLETT_MS_ABI HLE_RtlVirtualUnwind(DWORD HandlerType, uint64_t ImageBase, uint64_t ControlPc,
+                                             void* FunctionEntry, void* ContextRecord, void** HandlerData,
+                                             uint64_t* EstablisherFrame, void* ContextPointers) noexcept;
+DWORD   SCARLETT_MS_ABI HLE_RegisterAppStateChangeNotification(void* Routine, void* Context, void** Registration) noexcept;
+void    SCARLETT_MS_ABI HLE_UnregisterAppStateChangeNotification(void* Registration) noexcept;
+DWORD   SCARLETT_MS_ABI HLE_RegisterAppConstrainedChangeNotification(void* Routine, void* Context, void** Registration) noexcept;
+void    SCARLETT_MS_ABI HLE_UnregisterAppConstrainedChangeNotification(void* Registration) noexcept;
+int     SCARLETT_MS_ABI HLE_lstrcmpW(LPCWSTR lpString1, LPCWSTR lpString2) noexcept;
+int     SCARLETT_MS_ABI HLE_GetUserDefaultGeoName(LPWSTR geoName, int geoNameCount) noexcept;
+HRESULT SCARLETT_MS_ABI HLE_WerRegisterFile(LPCWSTR pwzFile, int regFileType, DWORD dwFlags) noexcept;
+BOOL    SCARLETT_MS_ABI HLE_SetProcessPriorityBoost(HANDLE hProcess, BOOL bDisablePriorityBoost) noexcept;
+BOOL    SCARLETT_MS_ABI HLE_RemoveDirectoryW(LPCWSTR lpPathName) noexcept;
+
+// --- Stage 22 VCRUNTIME140 / VCRUNTIME140_1 ---
+int32_t SCARLETT_MS_ABI HLE___C_specific_handler(void*, void*, void*, void*) noexcept;
+int32_t SCARLETT_MS_ABI HLE___CxxFrameHandler3(void*, uint64_t, void*, void*) noexcept;
+int32_t SCARLETT_MS_ABI HLE___CxxFrameHandler4(void*, uint64_t, void*, void*) noexcept;
+void    SCARLETT_MS_ABI HLE___std_exception_copy(const void* from, void* to) noexcept;
+void    SCARLETT_MS_ABI HLE___std_exception_destroy(void* data) noexcept;
+int     SCARLETT_MS_ABI HLE___std_type_info_compare(const void* lhs, const void* rhs) noexcept;
+[[noreturn]] void SCARLETT_MS_ABI HLE___std_terminate() noexcept;
+void**  SCARLETT_MS_ABI HLE___current_exception() noexcept;
+void**  SCARLETT_MS_ABI HLE___current_exception_context() noexcept;
+void    SCARLETT_MS_ABI HLE__CxxThrowException(void* pExceptionObject, void* pThrowInfo) noexcept;
+void*   SCARLETT_MS_ABI HLE___RTDynamicCast(void* inptr, int32_t VfDelta, void* SrcType, void* TargetType, int32_t isReference) noexcept;
+int     SCARLETT_MS_ABI HLE___intrinsic_setjmp(void* buf) noexcept;
+[[noreturn]] void SCARLETT_MS_ABI HLE_longjmp(void* buf, int value) noexcept;
+
+// --- Stage 22 UCRT File / Stdio / Stat ---
+struct GuestStat64 {
+    uint32_t st_dev;
+    uint16_t st_ino;
+    uint16_t st_mode;
+    int16_t  st_nlink;
+    int16_t  st_uid;
+    int16_t  st_gid;
+    uint16_t pad0;
+    uint32_t st_rdev;
+    uint32_t pad1;
+    int64_t  st_size;
+    int64_t  st_atime_sec;
+    int64_t  st_mtime_sec;
+    int64_t  st_ctime_sec;
+};
+static_assert(sizeof(GuestStat64) == 56);
+
+std::FILE* SCARLETT_MS_ABI HLE_fopen(const char* filename, const char* mode) noexcept;
+std::FILE* SCARLETT_MS_ABI HLE__wfopen(const char16_t* filename, const char16_t* mode) noexcept;
+size_t     SCARLETT_MS_ABI HLE_fread(void* buffer, size_t size, size_t count, std::FILE* stream) noexcept;
+size_t     SCARLETT_MS_ABI HLE_fwrite(const void* buffer, size_t size, size_t count, std::FILE* stream) noexcept;
+int        SCARLETT_MS_ABI HLE_fseek(std::FILE* stream, int32_t offset, int origin) noexcept;
+int        SCARLETT_MS_ABI HLE__fseeki64(std::FILE* stream, int64_t offset, int origin) noexcept;
+int32_t    SCARLETT_MS_ABI HLE_ftell(std::FILE* stream) noexcept;
+int64_t    SCARLETT_MS_ABI HLE__ftelli64(std::FILE* stream) noexcept;
+int        SCARLETT_MS_ABI HLE_fgetpos(std::FILE* stream, int64_t* pos) noexcept;
+int        SCARLETT_MS_ABI HLE_fsetpos(std::FILE* stream, const int64_t* pos) noexcept;
+int        SCARLETT_MS_ABI HLE_fflush(std::FILE* stream) noexcept;
+int        SCARLETT_MS_ABI HLE_fclose(std::FILE* stream) noexcept;
+void       SCARLETT_MS_ABI HLE_rewind(std::FILE* stream) noexcept;
+int        SCARLETT_MS_ABI HLE_setvbuf(std::FILE* stream, char* buffer, int mode, size_t size) noexcept;
+int        SCARLETT_MS_ABI HLE_fgetc(std::FILE* stream) noexcept;
+int        SCARLETT_MS_ABI HLE_fputc(int ch, std::FILE* stream) noexcept;
+int        SCARLETT_MS_ABI HLE_ungetc(int ch, std::FILE* stream) noexcept;
+void       SCARLETT_MS_ABI HLE__lock_file(std::FILE* stream) noexcept;
+void       SCARLETT_MS_ABI HLE__unlock_file(std::FILE* stream) noexcept;
+int        SCARLETT_MS_ABI HLE__wstat64(const char16_t* path, GuestStat64* buffer) noexcept;
+int        SCARLETT_MS_ABI HLE_remove(const char* pathname) noexcept;
+int        SCARLETT_MS_ABI HLE___stdio_common_vsscanf(uint64_t options, const char* buffer, size_t bufferCount,
+                                                      const char* format, void* locale, const uint64_t* arglist) noexcept;
+int        SCARLETT_MS_ABI HLE___stdio_common_vswscanf(uint64_t options, const char16_t* buffer, size_t bufferCount,
+                                                       const char16_t* format, void* locale, const uint64_t* arglist) noexcept;
+int        SCARLETT_MS_ABI HLE___stdio_common_vfwprintf(uint64_t options, std::FILE* stream, const char16_t* format,
+                                                        void* locale, const uint64_t* arglist) noexcept;
+
+// --- Stage 22 MSVCP140.dll Locale / Facet / Iostream ---
+void*   SCARLETT_MS_ABI HLE_MSVCP_Locale_Init(bool doInit) noexcept;
+void*   SCARLETT_MS_ABI HLE_MSVCP_Locale_Getgloballocale() noexcept;
+void*   SCARLETT_MS_ABI HLE_MSVCP_Locimp_Makeloc(const void* lobj, int cat, void* ptrimp, const void* ploc) noexcept;
+void*   SCARLETT_MS_ABI HLE_MSVCP_Locimp_New_Locimp(bool transparent) noexcept;
+const void* SCARLETT_MS_ABI HLE_MSVCP_Locale_classic() noexcept;
+void*   SCARLETT_MS_ABI HLE_MSVCP_Locinfo_Ctor(void* self, const char* locname) noexcept;
+void    SCARLETT_MS_ABI HLE_MSVCP_Locinfo_Dtor(void* self) noexcept;
+void*   SCARLETT_MS_ABI HLE_MSVCP_Lockit_Ctor(void* self, int kind) noexcept;
+void    SCARLETT_MS_ABI HLE_MSVCP_Lockit_Dtor(void* self) noexcept;
+size_t  SCARLETT_MS_ABI HLE_MSVCP_CtypeW_Getcat(const void** pf, const void* ploc) noexcept;
+size_t  SCARLETT_MS_ABI HLE_MSVCP_Codecvt_Getcat(const void** pf, const void* ploc) noexcept;
+void*   SCARLETT_MS_ABI HLE_MSVCP_ObjCtor(void* self) noexcept;
+void*   SCARLETT_MS_ABI HLE_MSVCP_ObjCtorArg1(void* self, void* arg1) noexcept;
+void*   SCARLETT_MS_ABI HLE_MSVCP_ObjCtorArg2(void* self, void* arg1, int arg2) noexcept;
+void    SCARLETT_MS_ABI HLE_MSVCP_ObjDtor(void* self) noexcept;
+void    SCARLETT_MS_ABI HLE_MSVCP_VoidOp(void* self) noexcept;
+void    SCARLETT_MS_ABI HLE_MSVCP_IosClear(void* self, int state, bool reraise) noexcept;
+int32_t SCARLETT_MS_ABI HLE_MSVCP_StreambufSputc(void* self, char ch) noexcept;
+int64_t SCARLETT_MS_ABI HLE_MSVCP_StreambufSputn(void* self, const char* ptr, int64_t count) noexcept;
+int64_t SCARLETT_MS_ABI HLE_MSVCP_StreambufShowmanyc(void* self) noexcept;
+
 } // namespace scarlett::kernelx

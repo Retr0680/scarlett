@@ -108,4 +108,7 @@ private:
     std::thread             worker_;
 };
 
+// DirectStorage-X COM entry point (XCRDAPI.dll!DStorageGetFactory)
+HRESULT SCARLETT_MS_ABI HLE_DStorageGetFactory(REFIID riid, void** ppFactory) noexcept;
+
 }

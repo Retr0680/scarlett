@@ -118,9 +118,63 @@ HRESULT __stdcall HLE_D3D12XboxCreateDevice(
     REFIID riid,
     void** ppDevice);
 
+// Explicit C-style COM vtable for ID3DBlob (MSVC Win64 ABI)
+struct GuestD3DBlobImpl;
+struct GuestD3DBlobVtbl {
+    HRESULT (SCARLETT_MS_ABI *QueryInterface)(GuestD3DBlobImpl* This, REFIID riid, void** ppvObject);
+    ULONG   (SCARLETT_MS_ABI *AddRef)(GuestD3DBlobImpl* This);
+    ULONG   (SCARLETT_MS_ABI *Release)(GuestD3DBlobImpl* This);
+    void*   (SCARLETT_MS_ABI *GetBufferPointer)(GuestD3DBlobImpl* This);
+    SIZE_T  (SCARLETT_MS_ABI *GetBufferSize)(GuestD3DBlobImpl* This);
+};
+
+struct GuestD3DBlobImpl {
+    const GuestD3DBlobVtbl* vtbl = nullptr;
+    std::atomic<ULONG>      ref_count{1};
+    uint8_t*                data = nullptr;
+    size_t                  size = 0;
+};
+
+// Explicit C-style COM vtable for XGTextureAddressComputer (xg_xs.dll / xg_x.dll)
+struct GuestXGComputerImpl;
+struct GuestXGComputerVtbl {
+    HRESULT (SCARLETT_MS_ABI *QueryInterface)(GuestXGComputerImpl* This, REFIID riid, void** ppvObject);
+    ULONG   (SCARLETT_MS_ABI *AddRef)(GuestXGComputerImpl* This);
+    ULONG   (SCARLETT_MS_ABI *Release)(GuestXGComputerImpl* This);
+    uint64_t (SCARLETT_MS_ABI *GetTexelElementOffsetBytes)(GuestXGComputerImpl* This, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t);
+    uint64_t (SCARLETT_MS_ABI *GetTexelElementOffsetBits)(GuestXGComputerImpl* This, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t);
+    HRESULT (SCARLETT_MS_ABI *GetResourceLayout)(GuestXGComputerImpl* This, void* pLayout);
+    HRESULT (SCARLETT_MS_ABI *CopyIntoSubresource)(GuestXGComputerImpl* This, void*, uint32_t, uint32_t, const void*, uint32_t, uint32_t);
+    HRESULT (SCARLETT_MS_ABI *CopyFromSubresource)(GuestXGComputerImpl* This, void*, uint32_t, uint32_t, const void*, uint32_t, uint32_t);
+};
+
+struct GuestXGComputerImpl {
+    const GuestXGComputerVtbl* vtbl = nullptr;
+    std::atomic<ULONG>         ref_count{1};
+};
+
 // Exported Entry Point for d3d12_xs.dll!D3D12ConfigureVirtualMemoryX
 HRESULT __stdcall HLE_D3D12ConfigureVirtualMemoryX(
     const D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION* pConfig) noexcept;
+
+// Exported Entry Point for d3d12_xs.dll!D3D12SerializeVersionedRootSignature
+HRESULT SCARLETT_MS_ABI HLE_D3D12SerializeVersionedRootSignature(
+    const void* pRootSignature,
+    void** ppBlob,
+    void** ppErrorBlob) noexcept;
+
+// Exported Entry Points for xg_xs.dll / xg_x.dll
+HRESULT SCARLETT_MS_ABI HLE_XGCreateTextureComputer(
+    const void* pDescription,
+    void** ppComputer) noexcept;
+
+HRESULT SCARLETT_MS_ABI HLE_XGSuggestSwizzleMode(
+    uint32_t resourceType,
+    uint32_t format,
+    uint32_t width,
+    uint32_t height,
+    uint32_t depthOrArraySize,
+    uint32_t* pSuggestedMode) noexcept;
 
 D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION GetConfiguredVirtualMemoryX() noexcept;
 

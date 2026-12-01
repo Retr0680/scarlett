@@ -296,7 +296,23 @@ void EnsureBuiltinHleModulesRegisteredLocked(LoaderGlobalState& st, const std::u
         "api-ms-win-crt-convert-l1-1-0.dll",
         "api-ms-win-crt-locale-l1-1-0.dll",
         "api-ms-win-core-synch-l1-1-0.dll",
-        "advapi32.dll"
+        "advapi32.dll",
+        "xcrdapi.dll",
+        "xg_xs.dll",
+        "xboxbvhbuilder.dll",
+        "amd_fidelityfx_loader_xbox.dll",
+        "chad.dll",
+        "xapu.dll",
+        "acphal.dll",
+        "bink2scarlett.dll",
+        "libhttpclient.gdk.dll",
+        "ws2_32.dll",
+        "winhttp.dll",
+        "mfplat.dll",
+        "mfreadwrite.dll",
+        "user32.dll",
+        "ole32.dll",
+        "vcruntime140_1.dll"
     };
     for (const char* dll : kBuiltinDlls) {
         RegisterModuleLocked(st, dll, 0ULL, 0U, false, true);
@@ -678,7 +694,29 @@ void* PeXvcLoader::LoadDynamicModule(std::string_view module_name) {
         }
     }
     if (!std::filesystem::is_regular_file(disk_path, ec)) {
-        return nullptr;
+        std::string norm = NormalizeModuleName(module_name);
+        if (norm.empty()) {
+            return nullptr;
+        }
+        if (!norm.ends_with(".dll") && !norm.ends_with(".exe")) {
+            norm += ".dll";
+        }
+        if (!norm.ends_with(".dll")) {
+            return nullptr;
+        }
+        auto& st = GetLoaderState();
+        std::scoped_lock lock(st.mtx);
+        EnsureBuiltinHleModulesRegisteredLocked(st, thunk_table_);
+        for (const auto& m : st.modules) {
+            if (m.module_name == norm) {
+                return m.handle;
+            }
+        }
+        RegisterModuleLocked(st, norm, 0ULL, 0U, false, true);
+        void* hmod = st.modules.back().handle;
+        std::fprintf(stdout, "[PE_XVC] Synthesized Virtual Module '%s' -> HMODULE=%p\n",
+                     norm.c_str(), hmod);
+        return hmod;
     }
 
     const uint64_t load_base = next_dynamic_image_base_;
@@ -710,7 +748,29 @@ uint64_t PeXvcLoader::LookupModuleExport(void* hmodule, std::string_view symbol_
         }
     }
     if (target_mod.empty()) return 0ULL;
-    return FindThunkAddress(target_mod, symbol_or_ordinal);
+    const uint64_t resolved = FindThunkAddress(target_mod, symbol_or_ordinal);
+    if (resolved != 0ULL || !allow_unresolved_imports_) {
+        return resolved;
+    }
+
+    auto& st = GetLoaderState();
+    std::scoped_lock lock(st.mtx);
+    for (auto& m : st.modules) {
+        if (m.handle == hmodule) {
+            const std::string sym_key(symbol_or_ordinal);
+            if (const auto it = m.exports.find(sym_key); it != m.exports.end()) {
+                return it->second;
+            }
+            const uint64_t stub_va = AllocateUnresolvedStubLocked(st, target_mod, sym_key);
+            m.exports.emplace(sym_key, stub_va);
+            std::fprintf(stdout,
+                         "[PE_XVC] Synthesized GetProcAddress Stub %s!%s -> 0x%012llX\n",
+                         target_mod.c_str(), sym_key.c_str(),
+                         static_cast<unsigned long long>(stub_va));
+            return stub_va;
+        }
+    }
+    return 0ULL;
 }
 
 std::vector<UnresolvedImportDiagnostic> PeXvcLoader::GetUnresolvedImportDiagnostics() const {

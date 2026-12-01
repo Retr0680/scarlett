@@ -791,7 +791,7 @@ int SCARLETT_MS_ABI HLE___stdio_common_vfprintf(
     char out_buf[2048]{};
     const int n = FormatMsVaList<char>(out_buf, sizeof(out_buf), kTruncate, format, arglist);
     if (n > 0) {
-        std::FILE* target = (stream == stderr) ? stderr : stdout;
+        std::FILE* target = (stream == stderr) ? stderr : ((stream && stream != stdin && stream != stdout) ? stream : stdout);
         std::fwrite(out_buf, 1U, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(out_buf) - 1U))), target);
         std::fflush(target);
     }
@@ -852,9 +852,10 @@ const CharT* FindDllBaseName(const CharT* path, CharT sep1, CharT sep2) noexcept
     return (*base != CharT{0}) ? base : path;
 }
 
-HMODULE SCARLETT_MS_ABI HLE_LoadLibraryExA(LPCSTR lpLibFileName, HANDLE /*hFile*/, DWORD /*dwFlags*/) {
+HMODULE SCARLETT_MS_ABI HLE_LoadLibraryExA(LPCSTR lpLibFileName, HANDLE /*hFile*/, DWORD dwFlags) {
     scarlett::cpu::RecordRecentHleCall("kernel32.dll", "LoadLibraryExA");
     if (!lpLibFileName || lpLibFileName[0] == '\0') {
+        std::fprintf(stdout, "[HLE_LOADER] LoadLibraryExA(\"\", flags=0x%X) -> nullptr\n", dwFlags);
         tl_win32_last_error = 87U;
         return nullptr;
     }
@@ -863,21 +864,26 @@ HMODULE SCARLETT_MS_ABI HLE_LoadLibraryExA(LPCSTR lpLibFileName, HANDLE /*hFile*
     if (!mod && base != lpLibFileName) {
         mod = scarlett::cpu::HleMsAbi_LoadLibraryA(lpLibFileName);
     }
+    std::fprintf(stdout, "[HLE_LOADER] LoadLibraryExA(\"%s\", flags=0x%X) -> %p\n", lpLibFileName, dwFlags, mod);
     tl_win32_last_error = mod ? 0U : 126U; // ERROR_MOD_NOT_FOUND
     return mod;
 }
 
-HMODULE SCARLETT_MS_ABI HLE_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE /*hFile*/, DWORD /*dwFlags*/) {
+HMODULE SCARLETT_MS_ABI HLE_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE /*hFile*/, DWORD dwFlags) {
     scarlett::cpu::RecordRecentHleCall("kernel32.dll", "LoadLibraryExW");
     if (!lpLibFileName || lpLibFileName[0] == u'\0') {
+        std::fprintf(stdout, "[HLE_LOADER] LoadLibraryExW(\"\", flags=0x%X) -> nullptr\n", dwFlags);
         tl_win32_last_error = 87U;
         return nullptr;
     }
+    const std::string raw_utf8 = utf::ToUtf8(lpLibFileName);
     const char16_t* base = FindDllBaseName(lpLibFileName, u'\\', u'/');
     HMODULE mod = scarlett::cpu::HleMsAbi_LoadLibraryW(base);
     if (!mod && base != lpLibFileName) {
         mod = scarlett::cpu::HleMsAbi_LoadLibraryW(lpLibFileName);
     }
+    std::fprintf(stdout, "[HLE_LOADER] LoadLibraryExW(\"%s\", flags=0x%X) -> %p\n",
+                 raw_utf8.c_str(), dwFlags, mod);
     tl_win32_last_error = mod ? 0U : 126U; // ERROR_MOD_NOT_FOUND
     return mod;
 }
@@ -2415,6 +2421,647 @@ int16_t SCARLETT_MS_ABI HLE__fdtest(float* px) noexcept {
 
 int32_t SCARLETT_MS_ABI HLE__fdsign(float x) noexcept {
     return std::signbit(x) ? 0x8000 : 0;
+}
+
+// --- Stage 22 Win32 RTL, PSM, String, Loc, WER, ProcessThreads & Directory ---
+
+void SCARLETT_MS_ABI HLE_RtlCaptureContext(void* ContextRecord) noexcept {
+    if (!ContextRecord) return;
+    std::memset(ContextRecord, 0, 1232U); // Win64 sizeof(CONTEXT)
+    auto* words = static_cast<uint64_t*>(ContextRecord);
+    words[6]  = 0x0010001FUL; // ContextFlags = CONTEXT_AMD64 | CONTEXT_FULL
+    words[19] = reinterpret_cast<uint64_t>(__builtin_frame_address(0)); // Rsp approximation
+    words[31] = reinterpret_cast<uint64_t>(__builtin_return_address(0)); // Rip
+}
+
+void* SCARLETT_MS_ABI HLE_RtlLookupFunctionEntry(uint64_t, uint64_t* ImageBase, void*) noexcept {
+    if (ImageBase) {
+        *ImageBase = reinterpret_cast<uint64_t>(scarlett::cpu::HleMsAbi_GetModuleHandleW(nullptr));
+    }
+    return nullptr;
+}
+
+void* SCARLETT_MS_ABI HLE_RtlVirtualUnwind(
+    DWORD, uint64_t, uint64_t, void*, void*, void** HandlerData, uint64_t* EstablisherFrame, void*) noexcept {
+    if (HandlerData) *HandlerData = nullptr;
+    if (EstablisherFrame) *EstablisherFrame = 0ULL;
+    return nullptr;
+}
+
+namespace {
+std::atomic<uint64_t> g_psm_cookie{0x50534D00ULL};
+} // namespace
+
+DWORD SCARLETT_MS_ABI HLE_RegisterAppStateChangeNotification(void*, void*, void** Registration) noexcept {
+    if (Registration) {
+        *Registration = reinterpret_cast<void*>(static_cast<uintptr_t>(g_psm_cookie.fetch_add(8ULL, std::memory_order_relaxed)));
+    }
+    return 0U;
+}
+
+void SCARLETT_MS_ABI HLE_UnregisterAppStateChangeNotification(void*) noexcept {}
+
+DWORD SCARLETT_MS_ABI HLE_RegisterAppConstrainedChangeNotification(void*, void*, void** Registration) noexcept {
+    if (Registration) {
+        *Registration = reinterpret_cast<void*>(static_cast<uintptr_t>(g_psm_cookie.fetch_add(8ULL, std::memory_order_relaxed)));
+    }
+    return 0U;
+}
+
+void SCARLETT_MS_ABI HLE_UnregisterAppConstrainedChangeNotification(void*) noexcept {}
+
+int SCARLETT_MS_ABI HLE_lstrcmpW(LPCWSTR lpString1, LPCWSTR lpString2) noexcept {
+    return scarlett::utf::Cmp16(lpString1, lpString2);
+}
+
+int SCARLETT_MS_ABI HLE_GetUserDefaultGeoName(LPWSTR geoName, int geoNameCount) noexcept {
+    constexpr char16_t kUs[] = u"US";
+    constexpr int kCharsWithNul = 3;
+    if (geoNameCount == 0) return kCharsWithNul;
+    if (!geoName || geoNameCount < kCharsWithNul) {
+        tl_win32_last_error = 122U; // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    std::memcpy(geoName, kUs, sizeof(kUs));
+    return kCharsWithNul;
+}
+
+HRESULT SCARLETT_MS_ABI HLE_WerRegisterFile(LPCWSTR, int, DWORD) noexcept {
+    return S_OK;
+}
+
+BOOL SCARLETT_MS_ABI HLE_SetProcessPriorityBoost(HANDLE, BOOL) noexcept {
+    return TRUE;
+}
+
+BOOL SCARLETT_MS_ABI HLE_RemoveDirectoryW(LPCWSTR lpPathName) noexcept {
+    if (!lpPathName) {
+        tl_win32_last_error = 87U;
+        return FALSE;
+    }
+    const std::string host = TranslateGuestPathUtf8Safe(lpPathName);
+    if (::rmdir(host.c_str()) == 0) {
+        return TRUE;
+    }
+    tl_win32_last_error = HostErrnoToWin32(errno);
+    return FALSE;
+}
+
+// --- Stage 22 VCRUNTIME140 / VCRUNTIME140_1 ---
+
+namespace {
+thread_local void* tl_current_exception_ptr = nullptr;
+thread_local void* tl_current_exception_ctx = nullptr;
+} // namespace
+
+int32_t SCARLETT_MS_ABI HLE___C_specific_handler(void*, void*, void*, void*) noexcept {
+    return 1; // ExceptionContinueSearch
+}
+
+int32_t SCARLETT_MS_ABI HLE___CxxFrameHandler3(void*, uint64_t, void*, void*) noexcept {
+    return 1; // ExceptionContinueSearch
+}
+
+int32_t SCARLETT_MS_ABI HLE___CxxFrameHandler4(void*, uint64_t, void*, void*) noexcept {
+    return 1; // ExceptionContinueSearch
+}
+
+void SCARLETT_MS_ABI HLE___std_exception_copy(const void* from, void* to) noexcept {
+    if (!from || !to) return;
+    struct StdExceptionData {
+        const char* what;
+        bool        do_free;
+    };
+    const auto* src = static_cast<const StdExceptionData*>(from);
+    auto* dst       = static_cast<StdExceptionData*>(to);
+    dst->what       = nullptr;
+    dst->do_free    = false;
+    if (src->what) {
+        if (src->do_free) {
+            const size_t len = std::strlen(src->what);
+            char* copy = static_cast<char*>(GuestHeapAlloc(len + 1U));
+            if (copy) {
+                std::memcpy(copy, src->what, len + 1U);
+                dst->what    = copy;
+                dst->do_free = true;
+            }
+        } else {
+            dst->what    = src->what;
+            dst->do_free = false;
+        }
+    }
+}
+
+void SCARLETT_MS_ABI HLE___std_exception_destroy(void* data) noexcept {
+    if (!data) return;
+    struct StdExceptionData {
+        const char* what;
+        bool        do_free;
+    };
+    auto* d = static_cast<StdExceptionData*>(data);
+    if (d->do_free && d->what) {
+        GuestHeapFree(const_cast<char*>(d->what));
+    }
+    d->what    = nullptr;
+    d->do_free = false;
+}
+
+int SCARLETT_MS_ABI HLE___std_type_info_compare(const void* lhs, const void* rhs) noexcept {
+    if (lhs == rhs) return 0;
+    if (!lhs) return -1;
+    if (!rhs) return 1;
+    const char* name_a = static_cast<const char*>(lhs) + 8;
+    const char* name_b = static_cast<const char*>(rhs) + 8;
+    return std::strcmp(name_a, name_b);
+}
+
+[[noreturn]] void SCARLETT_MS_ABI HLE___std_terminate() noexcept {
+    std::fprintf(stderr, "[VCRUNTIME140] __std_terminate invoked! Terminating.\n");
+    std::fflush(stderr);
+    std::_Exit(3);
+}
+
+void** SCARLETT_MS_ABI HLE___current_exception() noexcept {
+    return &tl_current_exception_ptr;
+}
+
+void** SCARLETT_MS_ABI HLE___current_exception_context() noexcept {
+    return &tl_current_exception_ctx;
+}
+
+void SCARLETT_MS_ABI HLE__CxxThrowException(void* pExceptionObject, void* pThrowInfo) noexcept {
+    scarlett::cpu::RecordRecentHleCall("vcruntime140.dll", "_CxxThrowException");
+    ULONG_PTR params[3] = {
+        0x19930520ULL,
+        reinterpret_cast<ULONG_PTR>(pExceptionObject),
+        reinterpret_cast<ULONG_PTR>(pThrowInfo)
+    };
+    scarlett::cpu::HleMsAbi_RaiseException(0xE06D7363U, 1U, 3U, params);
+}
+
+void* SCARLETT_MS_ABI HLE___RTDynamicCast(
+    void* inptr, int32_t /*VfDelta*/, void* /*SrcType*/, void* /*TargetType*/, int32_t /*isReference*/) noexcept {
+    return inptr;
+}
+
+int SCARLETT_MS_ABI HLE___intrinsic_setjmp(void* buf) noexcept {
+    if (buf) std::memset(buf, 0, 256U);
+    return 0;
+}
+
+[[noreturn]] void SCARLETT_MS_ABI HLE_longjmp(void*, int value) noexcept {
+    std::fprintf(stderr, "[VCRUNTIME140] longjmp(%d) invoked!\n", value);
+    std::fflush(stderr);
+    std::_Exit(value != 0 ? value : 1);
+}
+
+// --- Stage 22 UCRT File / Stdio / Stat ---
+
+namespace {
+
+std::mutex g_stdio_file_mtx;
+
+std::string NormalizeFopenMode(const char* raw_mode) {
+    if (!raw_mode) return "rb";
+    std::string clean;
+    clean.reserve(8);
+    for (const char* p = raw_mode; *p != '\0'; ++p) {
+        if (*p == 't' || *p == 'c' || *p == 'n' || *p == 'S' || *p == 'R' || *p == 'T' || *p == 'D') {
+            continue;
+        }
+        clean.push_back(*p);
+    }
+    return clean.empty() ? "rb" : clean;
+}
+
+int ScanMsVaList(const char* input, const char* format, const uint64_t* args) noexcept {
+    if (!input || !format) return -1;
+    const char* s = input;
+    const char* f = format;
+    size_t arg_idx = 0U;
+    int assigned = 0;
+
+    while (*f != '\0') {
+        if (std::isspace(static_cast<unsigned char>(*f))) {
+            while (*f && std::isspace(static_cast<unsigned char>(*f))) ++f;
+            while (*s && std::isspace(static_cast<unsigned char>(*s))) ++s;
+            continue;
+        }
+        if (*f != '%') {
+            if (*s != *f) return assigned > 0 ? assigned : ((*s == '\0') ? -1 : assigned);
+            ++s;
+            ++f;
+            continue;
+        }
+        ++f;
+        if (*f == '%') {
+            if (*s != '%') return assigned;
+            ++s;
+            ++f;
+            continue;
+        }
+
+        bool suppress = false;
+        if (*f == '*') {
+            suppress = true;
+            ++f;
+        }
+        size_t max_w = SIZE_MAX;
+        if (*f >= '0' && *f <= '9') {
+            max_w = 0U;
+            while (*f >= '0' && *f <= '9') {
+                max_w = max_w * 10U + static_cast<size_t>(*f - '0');
+                ++f;
+            }
+        }
+        int l_count = 0;
+        while (*f == 'l' || *f == 'h') {
+            if (*f == 'l') ++l_count;
+            ++f;
+        }
+        const char spec = *f;
+        if (spec == '\0') break;
+        ++f;
+
+        if (spec == 'n') {
+            if (!suppress && args) {
+                *reinterpret_cast<int*>(args[arg_idx++]) = static_cast<int>(s - input);
+            }
+            continue;
+        }
+        if (spec != 'c') {
+            while (*s && std::isspace(static_cast<unsigned char>(*s))) ++s;
+        }
+        if (*s == '\0') {
+            return assigned > 0 ? assigned : -1;
+        }
+
+        auto next_ptr = [&]() -> void* {
+            return (!suppress && args) ? reinterpret_cast<void*>(args[arg_idx++]) : nullptr;
+        };
+
+        if (spec == 'd' || spec == 'i' || spec == 'u' || spec == 'x' || spec == 'X') {
+            int base = (spec == 'x' || spec == 'X') ? 16 : ((spec == 'i') ? 0 : 10);
+            char tok[128]{};
+            size_t len = 0U;
+            while (s[len] != '\0' && len + 1U < sizeof(tok) && len < max_w &&
+                   !std::isspace(static_cast<unsigned char>(s[len]))) {
+                tok[len] = s[len];
+                ++len;
+            }
+            tok[len] = '\0';
+            char* endp = nullptr;
+            const bool is_signed = (spec == 'd' || spec == 'i');
+            if (is_signed) {
+                const long long v = std::strtoll(tok, &endp, base);
+                if (endp == tok) break;
+                s += (endp - tok);
+                void* outp = next_ptr();
+                if (outp) {
+                    if (l_count >= 2) *static_cast<int64_t*>(outp) = static_cast<int64_t>(v);
+                    else *static_cast<int32_t*>(outp) = static_cast<int32_t>(v);
+                    ++assigned;
+                }
+            } else {
+                const unsigned long long v = std::strtoull(tok, &endp, base);
+                if (endp == tok) break;
+                s += (endp - tok);
+                void* outp = next_ptr();
+                if (outp) {
+                    if (l_count >= 2) *static_cast<uint64_t*>(outp) = static_cast<uint64_t>(v);
+                    else *static_cast<uint32_t*>(outp) = static_cast<uint32_t>(v);
+                    ++assigned;
+                }
+            }
+        } else if (spec == 'f' || spec == 'g' || spec == 'e') {
+            char* endp = nullptr;
+            const double v = std::strtod(s, &endp);
+            if (endp == s) break;
+            s = endp;
+            void* outp = next_ptr();
+            if (outp) {
+                if (l_count >= 1) *static_cast<double*>(outp) = v;
+                else *static_cast<float*>(outp) = static_cast<float>(v);
+                ++assigned;
+            }
+        } else if (spec == 's') {
+            char* dst = static_cast<char*>(next_ptr());
+            size_t cnt = 0U;
+            while (*s != '\0' && !std::isspace(static_cast<unsigned char>(*s)) && cnt < max_w) {
+                if (dst) dst[cnt] = *s;
+                ++s;
+                ++cnt;
+            }
+            if (cnt == 0U) break;
+            if (dst) {
+                dst[cnt] = '\0';
+                ++assigned;
+            }
+        } else if (spec == 'c') {
+            const size_t n = (max_w == SIZE_MAX) ? 1U : max_w;
+            char* dst = static_cast<char*>(next_ptr());
+            size_t cnt = 0U;
+            while (*s != '\0' && cnt < n) {
+                if (dst) dst[cnt] = *s;
+                ++s;
+                ++cnt;
+            }
+            if (cnt < n) break;
+            if (dst) ++assigned;
+        } else {
+            break;
+        }
+    }
+    return assigned;
+}
+
+} // namespace
+
+std::FILE* SCARLETT_MS_ABI HLE_fopen(const char* filename, const char* mode) noexcept {
+    scarlett::cpu::RecordRecentHleCall("api-ms-win-crt-stdio-l1-1-0.dll", "fopen");
+    if (!filename || !mode) {
+        tl_crt_errno = EINVAL;
+        return nullptr;
+    }
+    const std::string host = scarlett::xstorage::VirtualVolumeRouter::IsInitialized()
+        ? scarlett::xstorage::VirtualVolumeRouter::TranslateGuestPathUtf8(filename)
+        : std::string(filename);
+    const std::string norm_mode = NormalizeFopenMode(mode);
+    std::FILE* f = std::fopen(host.c_str(), norm_mode.c_str());
+    if (!f) tl_crt_errno = errno;
+    return f;
+}
+
+std::FILE* SCARLETT_MS_ABI HLE__wfopen(const char16_t* filename, const char16_t* mode) noexcept {
+    scarlett::cpu::RecordRecentHleCall("api-ms-win-crt-stdio-l1-1-0.dll", "_wfopen");
+    if (!filename || !mode) {
+        tl_crt_errno = EINVAL;
+        return nullptr;
+    }
+    const std::string host = TranslateGuestPathUtf8Safe(filename);
+    const std::string norm_mode = NormalizeFopenMode(utf::ToUtf8(mode).c_str());
+    std::FILE* f = std::fopen(host.c_str(), norm_mode.c_str());
+    if (!f) tl_crt_errno = errno;
+    return f;
+}
+
+size_t SCARLETT_MS_ABI HLE_fread(void* buffer, size_t size, size_t count, std::FILE* stream) noexcept {
+    if (!buffer || !stream) return 0U;
+    return std::fread(buffer, size, count, stream);
+}
+
+size_t SCARLETT_MS_ABI HLE_fwrite(const void* buffer, size_t size, size_t count, std::FILE* stream) noexcept {
+    if (!buffer || !stream) return 0U;
+    return std::fwrite(buffer, size, count, stream);
+}
+
+int SCARLETT_MS_ABI HLE_fseek(std::FILE* stream, int32_t offset, int origin) noexcept {
+    if (!stream) return -1;
+    return ::fseeko(stream, static_cast<off_t>(offset), origin);
+}
+
+int SCARLETT_MS_ABI HLE__fseeki64(std::FILE* stream, int64_t offset, int origin) noexcept {
+    if (!stream) return -1;
+    return ::fseeko(stream, static_cast<off_t>(offset), origin);
+}
+
+int32_t SCARLETT_MS_ABI HLE_ftell(std::FILE* stream) noexcept {
+    if (!stream) return -1;
+    return static_cast<int32_t>(::ftello(stream));
+}
+
+int64_t SCARLETT_MS_ABI HLE__ftelli64(std::FILE* stream) noexcept {
+    if (!stream) return -1LL;
+    return static_cast<int64_t>(::ftello(stream));
+}
+
+int SCARLETT_MS_ABI HLE_fgetpos(std::FILE* stream, int64_t* pos) noexcept {
+    if (!stream || !pos) return -1;
+    const off_t cur = ::ftello(stream);
+    if (cur < 0) return -1;
+    *pos = static_cast<int64_t>(cur);
+    return 0;
+}
+
+int SCARLETT_MS_ABI HLE_fsetpos(std::FILE* stream, const int64_t* pos) noexcept {
+    if (!stream || !pos) return -1;
+    return ::fseeko(stream, static_cast<off_t>(*pos), SEEK_SET);
+}
+
+int SCARLETT_MS_ABI HLE_fflush(std::FILE* stream) noexcept {
+    return std::fflush(stream);
+}
+
+int SCARLETT_MS_ABI HLE_fclose(std::FILE* stream) noexcept {
+    if (!stream) return EOF;
+    return std::fclose(stream);
+}
+
+void SCARLETT_MS_ABI HLE_rewind(std::FILE* stream) noexcept {
+    if (stream) std::rewind(stream);
+}
+
+int SCARLETT_MS_ABI HLE_setvbuf(std::FILE* stream, char* buffer, int mode, size_t size) noexcept {
+    if (!stream) return -1;
+    return std::setvbuf(stream, buffer, mode, size);
+}
+
+int SCARLETT_MS_ABI HLE_fgetc(std::FILE* stream) noexcept {
+    return stream ? std::fgetc(stream) : EOF;
+}
+
+int SCARLETT_MS_ABI HLE_fputc(int ch, std::FILE* stream) noexcept {
+    return stream ? std::fputc(ch, stream) : EOF;
+}
+
+int SCARLETT_MS_ABI HLE_ungetc(int ch, std::FILE* stream) noexcept {
+    return stream ? std::ungetc(ch, stream) : EOF;
+}
+
+void SCARLETT_MS_ABI HLE__lock_file(std::FILE*) noexcept {
+    g_stdio_file_mtx.lock();
+}
+
+void SCARLETT_MS_ABI HLE__unlock_file(std::FILE*) noexcept {
+    g_stdio_file_mtx.unlock();
+}
+
+int SCARLETT_MS_ABI HLE__wstat64(const char16_t* path, GuestStat64* buffer) noexcept {
+    if (!path || !buffer) {
+        tl_crt_errno = EINVAL;
+        return -1;
+    }
+    const std::string host = TranslateGuestPathUtf8Safe(path);
+    struct stat st{};
+    if (::stat(host.c_str(), &st) != 0) {
+        tl_crt_errno = errno;
+        return -1;
+    }
+    std::memset(buffer, 0, sizeof(GuestStat64));
+    buffer->st_dev   = static_cast<uint32_t>(st.st_dev);
+    buffer->st_ino   = static_cast<uint16_t>(st.st_ino & 0xFFFFU);
+    buffer->st_mode  = S_ISDIR(st.st_mode) ? (0040000U | 0777U) : (0100000U | 0666U);
+    buffer->st_nlink = static_cast<int16_t>(st.st_nlink);
+    buffer->st_rdev  = static_cast<uint32_t>(st.st_rdev);
+    buffer->st_size      = static_cast<int64_t>(st.st_size);
+    buffer->st_atime_sec = static_cast<int64_t>(st.st_atim.tv_sec);
+    buffer->st_mtime_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
+    buffer->st_ctime_sec = static_cast<int64_t>(st.st_ctim.tv_sec);
+    return 0;
+}
+
+int SCARLETT_MS_ABI HLE_remove(const char* pathname) noexcept {
+    if (!pathname) {
+        tl_crt_errno = EINVAL;
+        return -1;
+    }
+    const std::string host = scarlett::xstorage::VirtualVolumeRouter::IsInitialized()
+        ? scarlett::xstorage::VirtualVolumeRouter::TranslateGuestPathUtf8(pathname)
+        : std::string(pathname);
+    if (std::remove(host.c_str()) != 0) {
+        tl_crt_errno = errno;
+        return -1;
+    }
+    return 0;
+}
+
+int SCARLETT_MS_ABI HLE___stdio_common_vsscanf(
+    uint64_t, const char* buffer, size_t bufferCount, const char* format, void*, const uint64_t* arglist) noexcept {
+    if (!buffer || !format) return -1;
+    std::string bounded;
+    if (bufferCount != kTruncate && bufferCount < 65536U) {
+        bounded.assign(buffer, ::strnlen(buffer, bufferCount));
+        return ScanMsVaList(bounded.c_str(), format, arglist);
+    }
+    return ScanMsVaList(buffer, format, arglist);
+}
+
+int SCARLETT_MS_ABI HLE___stdio_common_vswscanf(
+    uint64_t, const char16_t* buffer, size_t bufferCount, const char16_t* format, void*, const uint64_t* arglist) noexcept {
+    if (!buffer || !format) return -1;
+    std::string b8 = utf::ToUtf8(buffer);
+    if (bufferCount != kTruncate && b8.size() > bufferCount) b8.resize(bufferCount);
+    const std::string f8 = utf::ToUtf8(format);
+    return ScanMsVaList(b8.c_str(), f8.c_str(), arglist);
+}
+
+int SCARLETT_MS_ABI HLE___stdio_common_vfwprintf(
+    uint64_t, std::FILE* stream, const char16_t* format, void*, const uint64_t* arglist) noexcept {
+    char16_t wbuf[2048]{};
+    const int n = FormatMsVaList<char16_t>(wbuf, std::size(wbuf), kTruncate, format, arglist);
+    if (n > 0) {
+        const std::string utf8 = utf::ToUtf8(wbuf);
+        std::FILE* target = (stream == stderr) ? stderr : ((stream && stream != stdin && stream != stdout) ? stream : stdout);
+        std::fwrite(utf8.data(), 1U, utf8.size(), target);
+        std::fflush(target);
+    }
+    return n;
+}
+
+// --- Stage 22 MSVCP140.dll Locale / Facet / Iostream ---
+
+namespace {
+
+struct GuestMsvcpObjectStub {
+    void*    vptr_or_refs;
+    uint64_t state[8];
+};
+
+alignas(16) uint8_t g_classic_locimp_buf[128]{};
+struct GuestLocaleWrapper {
+    void* _Ptr = g_classic_locimp_buf;
+};
+GuestLocaleWrapper g_global_locale{};
+GuestMsvcpObjectStub g_classic_ctype_facet{};
+GuestMsvcpObjectStub g_classic_codecvt_facet{};
+std::recursive_mutex g_lockit_mutexes[8];
+
+} // namespace
+
+void* SCARLETT_MS_ABI HLE_MSVCP_Locale_Init(bool /*doInit*/) noexcept {
+    return g_global_locale._Ptr;
+}
+
+void* SCARLETT_MS_ABI HLE_MSVCP_Locale_Getgloballocale() noexcept {
+    return g_global_locale._Ptr;
+}
+
+void* SCARLETT_MS_ABI HLE_MSVCP_Locimp_Makeloc(const void*, int, void* ptrimp, const void*) noexcept {
+    return ptrimp ? ptrimp : g_classic_locimp_buf;
+}
+
+void* SCARLETT_MS_ABI HLE_MSVCP_Locimp_New_Locimp(bool /*transparent*/) noexcept {
+    void* mem = GuestHeapAlloc(sizeof(g_classic_locimp_buf));
+    if (mem) std::memset(mem, 0, sizeof(g_classic_locimp_buf));
+    return mem ? mem : g_classic_locimp_buf;
+}
+
+const void* SCARLETT_MS_ABI HLE_MSVCP_Locale_classic() noexcept {
+    static GuestLocaleWrapper s_classic{g_classic_locimp_buf};
+    return &s_classic;
+}
+
+void* SCARLETT_MS_ABI HLE_MSVCP_Locinfo_Ctor(void* self, const char* /*locname*/) noexcept {
+    if (self) std::memset(self, 0, 128U);
+    return self;
+}
+
+void SCARLETT_MS_ABI HLE_MSVCP_Locinfo_Dtor(void* /*self*/) noexcept {}
+
+void* SCARLETT_MS_ABI HLE_MSVCP_Lockit_Ctor(void* self, int kind) noexcept {
+    const int idx = (kind >= 0 && kind < 8) ? kind : 0;
+    if (self) {
+        *static_cast<int*>(self) = idx;
+    }
+    g_lockit_mutexes[idx].lock();
+    return self;
+}
+
+void SCARLETT_MS_ABI HLE_MSVCP_Lockit_Dtor(void* self) noexcept {
+    const int idx = self ? *static_cast<const int*>(self) : 0;
+    g_lockit_mutexes[(idx >= 0 && idx < 8) ? idx : 0].unlock();
+}
+
+size_t SCARLETT_MS_ABI HLE_MSVCP_CtypeW_Getcat(const void** pf, const void*) noexcept {
+    if (pf) *pf = &g_classic_ctype_facet;
+    return 2U; // LC_CTYPE mask
+}
+
+size_t SCARLETT_MS_ABI HLE_MSVCP_Codecvt_Getcat(const void** pf, const void*) noexcept {
+    if (pf) *pf = &g_classic_codecvt_facet;
+    return 2U;
+}
+
+void* SCARLETT_MS_ABI HLE_MSVCP_ObjCtor(void* self) noexcept {
+    if (self) std::memset(self, 0, 64U);
+    return self;
+}
+
+void* SCARLETT_MS_ABI HLE_MSVCP_ObjCtorArg1(void* self, void* arg1) noexcept {
+    if (self) {
+        std::memset(self, 0, 64U);
+        static_cast<void**>(self)[1] = arg1;
+    }
+    return self;
+}
+
+void* SCARLETT_MS_ABI HLE_MSVCP_ObjCtorArg2(void* self, void* arg1, int) noexcept {
+    return HLE_MSVCP_ObjCtorArg1(self, arg1);
+}
+
+void SCARLETT_MS_ABI HLE_MSVCP_ObjDtor(void*) noexcept {}
+void SCARLETT_MS_ABI HLE_MSVCP_VoidOp(void*) noexcept {}
+void SCARLETT_MS_ABI HLE_MSVCP_IosClear(void* self, int state, bool) noexcept {
+    if (self) static_cast<int*>(self)[2] = state;
+}
+int32_t SCARLETT_MS_ABI HLE_MSVCP_StreambufSputc(void*, char ch) noexcept {
+    return static_cast<unsigned char>(ch);
+}
+int64_t SCARLETT_MS_ABI HLE_MSVCP_StreambufSputn(void*, const char*, int64_t count) noexcept {
+    return count;
+}
+int64_t SCARLETT_MS_ABI HLE_MSVCP_StreambufShowmanyc(void*) noexcept {
+    return 0;
 }
 
 } // namespace scarlett::kernelx

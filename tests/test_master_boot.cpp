@@ -7,6 +7,7 @@
 #include "scarlett/kernelx/ucrt_win32_hle.hpp"
 #include "scarlett/kernelx/kernelx_mvp.hpp"
 #include "scarlett/kernelx/registry_spoof.hpp"
+#include "scarlett/kernelx/engine_middleware_hle.hpp"
 #include "scarlett/shader_lifter/xs2_cfg_parser.hpp"
 #include "scarlett/shader_lifter/xs2_divergence_emulator.hpp"
 #include "scarlett/shader_lifter/dxil_spirv_compiler.hpp"
@@ -2899,6 +2900,151 @@ int main() {
                      static_cast<unsigned>(hr_opts),
                      static_cast<unsigned>(hr_init),
                      static_cast<unsigned>(hr_uninit2));
+    }
+
+    // =========================================================================
+    // STAGE 22: Universal LoadLibrary/GetProcAddress, D3D12X, XCRDAPI, GameInput#1, NTUser, CRT Stdio, MSVCP140 Locale
+    // =========================================================================
+    {
+        using namespace scarlett::kernelx;
+
+        // 1. Unknown/GDK DLL synthesis + GetProcAddress safe-return thunk
+        const HMODULE synth_mod1 = HLE_LoadLibraryExW(u"custom_gdk_extension.dll", nullptr, 0x800U);
+        const HMODULE synth_mod2 = HLE_LoadLibraryExW(u"C:\\Windows\\System32\\custom_gdk_extension.dll", nullptr, 0x800U);
+        assert(synth_mod1 != nullptr && synth_mod1 == synth_mod2);
+        using FnDynStub = uint64_t(SCARLETT_MS_ABI*)();
+        auto* pfn_dyn = reinterpret_cast<FnDynStub>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(synth_mod1, "UnknownExtensionEntry"));
+        assert(pfn_dyn != nullptr);
+        assert(pfn_dyn() == 0ULL);
+        (void)synth_mod2;
+
+        // 2. D3D12SerializeVersionedRootSignature -> ID3DBlob
+        const HMODULE d3d12xs_mod = HLE_LoadLibraryExW(u"d3d12_xs.dll", nullptr, 0U);
+        assert(d3d12xs_mod != nullptr);
+        using FnSerializeRootSig = HRESULT(SCARLETT_MS_ABI*)(const void*, void**, void**);
+        auto* pfn_serialize_rs = reinterpret_cast<FnSerializeRootSig>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(d3d12xs_mod, "D3D12SerializeVersionedRootSignature"));
+        assert(pfn_serialize_rs != nullptr);
+        alignas(8) uint32_t root_desc[16]{};
+        root_desc[0] = 2U; // D3D_ROOT_SIGNATURE_VERSION_1_1
+        root_desc[2] = 3U; // NumParameters
+        root_desc[6] = 1U; // NumStaticSamplers
+        scarlett::gx12::GuestD3DBlobImpl* rs_blob = nullptr;
+        void* rs_err = nullptr;
+        assert(pfn_serialize_rs(root_desc, reinterpret_cast<void**>(&rs_blob), &rs_err) == S_OK);
+        assert(rs_blob != nullptr && rs_err == nullptr);
+        assert(rs_blob->vtbl->GetBufferPointer(rs_blob) != nullptr);
+        assert(rs_blob->vtbl->GetBufferSize(rs_blob) >= 24U);
+        assert(rs_blob->vtbl->Release(rs_blob) == 0U);
+
+        // 3. GameInput.dll!#1 & XCRDAPI.dll!DStorageGetFactory & FidelityFX
+        const HMODULE gi_mod = HLE_LoadLibraryExW(u"GameInput.dll", nullptr, 0U);
+        auto* pfn_gi_ord1 = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void**)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(gi_mod, reinterpret_cast<LPCSTR>(static_cast<uintptr_t>(1U))));
+        assert(pfn_gi_ord1 != nullptr);
+        void* gi_iface = nullptr;
+        assert(pfn_gi_ord1(&gi_iface) == S_OK && gi_iface != nullptr);
+
+        const HMODULE xcrd_mod = HLE_LoadLibraryExW(u"XCRDAPI.dll", nullptr, 0U);
+        auto* pfn_ds_fac = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(REFIID, void**)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(xcrd_mod, "DStorageGetFactory"));
+        assert(pfn_ds_fac != nullptr);
+        void* ds_fac = nullptr;
+        assert(pfn_ds_fac(IID_IUnknown, &ds_fac) == S_OK && ds_fac != nullptr);
+        auto* ds_vtbl_words = *reinterpret_cast<uint64_t* const*>(ds_fac);
+        auto* fn_ds_release = reinterpret_cast<ULONG(SCARLETT_MS_ABI*)(void*)>(ds_vtbl_words[2]);
+        assert(fn_ds_release(ds_fac) == 0U);
+
+        const HMODULE ffx_mod = HLE_LoadLibraryExW(u"amd_fidelityfx_loader_xbox.dll", nullptr, 0U);
+        auto* pfn_ffx_create = reinterpret_cast<int32_t(SCARLETT_MS_ABI*)(void**, const void*, const void*)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(ffx_mod, "ffxCreateContext"));
+        auto* pfn_ffx_destroy = reinterpret_cast<int32_t(SCARLETT_MS_ABI*)(void**, const void*)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(ffx_mod, "ffxDestroyContext"));
+        assert(pfn_ffx_create != nullptr && pfn_ffx_destroy != nullptr);
+        void* ffx_ctx = nullptr;
+        assert(pfn_ffx_create(&ffx_ctx, nullptr, nullptr) == 0 && ffx_ctx != nullptr);
+        assert(pfn_ffx_destroy(&ffx_ctx, nullptr) == 0);
+
+        // 4. NTUser windowing & WS2_32!#115 (WSAStartup)
+        const HMODULE ntuser_mod = HLE_LoadLibraryExW(u"ext-ms-win-rtcore-ntuser-window-l1-1-0.dll", nullptr, 0U);
+        auto* pfn_regcls = reinterpret_cast<WORD(SCARLETT_MS_ABI*)(const void*)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(ntuser_mod, "RegisterClassExA"));
+        auto* pfn_createwin = reinterpret_cast<HWND(SCARLETT_MS_ABI*)(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(ntuser_mod, "CreateWindowExA"));
+        auto* pfn_peekmsg = reinterpret_cast<BOOL(SCARLETT_MS_ABI*)(void*, HWND, UINT, UINT, UINT)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(ntuser_mod, "PeekMessageA"));
+        assert(pfn_regcls && pfn_createwin && pfn_peekmsg);
+        assert(pfn_regcls(nullptr) != 0U);
+        HWND wnd = pfn_createwin(0U, "ScarlettCls", "Scarlett", 0U, 0, 0, 1920, 1080, nullptr, nullptr, nullptr, nullptr);
+        assert(wnd != nullptr);
+        uint8_t msg_buf[48]{};
+        assert(pfn_peekmsg(msg_buf, wnd, 0U, 0U, 1U) == FALSE);
+
+        const HMODULE ws2_mod = HLE_LoadLibraryExW(u"WS2_32.dll", nullptr, 0U);
+        auto* pfn_wsastartup = reinterpret_cast<int32_t(SCARLETT_MS_ABI*)(WORD, void*)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(ws2_mod, reinterpret_cast<LPCSTR>(static_cast<uintptr_t>(115U))));
+        assert(pfn_wsastartup != nullptr);
+        alignas(8) uint8_t wsa_data[408]{};
+        assert(pfn_wsastartup(0x0202U, wsa_data) == 0);
+
+        // 5. UCRT fopen/fwrite/fseek/fread/fclose + _wstat64 + vsscanf
+        const std::filesystem::path stage22_pkg =
+            std::filesystem::temp_directory_path() / ("scarlett_stage22_io_" + std::to_string(::getpid()));
+        std::error_code s22_ec;
+        std::filesystem::create_directories(stage22_pkg, s22_ec);
+        scarlett::xstorage::VirtualVolumeRouter::Initialize(stage22_pkg);
+
+        std::FILE* fp = HLE_fopen("T:\\stage22_io.txt", "wb+");
+        assert(fp != nullptr);
+        const char msg_text[] = "Scarlett 42";
+        assert(HLE_fwrite(msg_text, 1U, 11U, fp) == 11U);
+        assert(HLE_fseek(fp, 0, SEEK_SET) == 0);
+        char read_back[32]{};
+        assert(HLE_fread(read_back, 1U, 11U, fp) == 11U);
+        assert(std::strcmp(read_back, "Scarlett 42") == 0);
+        assert(HLE_ftell(fp) == 11);
+        assert(HLE_fclose(fp) == 0);
+
+        GuestStat64 st64{};
+        assert(HLE__wstat64(u"T:\\stage22_io.txt", &st64) == 0);
+        assert(st64.st_size == 11);
+        assert(HLE_remove("T:\\stage22_io.txt") == 0);
+        std::filesystem::remove_all(stage22_pkg, s22_ec);
+
+        char scan_word[16]{};
+        int32_t scan_num = 0;
+        const uint64_t scan_args[2] = {
+            reinterpret_cast<uint64_t>(scan_word),
+            reinterpret_cast<uint64_t>(&scan_num)
+        };
+        assert(HLE___stdio_common_vsscanf(0ULL, read_back, 32U, "%15s %d", nullptr, scan_args) == 2);
+        assert(std::strcmp(scan_word, "Scarlett") == 0 && scan_num == 42);
+
+        // 6. MSVCP140.dll locale / _Lockit / facet _Getcat
+        const HMODULE msvcp_mod = HLE_LoadLibraryExW(u"MSVCP140.dll", nullptr, 0U);
+        auto* pfn_loc_init = reinterpret_cast<void*(SCARLETT_MS_ABI*)(bool)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(msvcp_mod, "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z"));
+        auto* pfn_classic = reinterpret_cast<const void*(SCARLETT_MS_ABI*)()>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(msvcp_mod, "?classic@locale@std@@SAAEBV12@XZ"));
+        auto* pfn_lockit_ctor = reinterpret_cast<void*(SCARLETT_MS_ABI*)(void*, int)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(msvcp_mod, "??0_Lockit@std@@QEAA@H@Z"));
+        auto* pfn_lockit_dtor = reinterpret_cast<void(SCARLETT_MS_ABI*)(void*)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(msvcp_mod, "??1_Lockit@std@@QEAA@XZ"));
+        auto* pfn_ctype_getcat = reinterpret_cast<size_t(SCARLETT_MS_ABI*)(const void**, const void*)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(msvcp_mod, "?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z"));
+        assert(pfn_loc_init && pfn_classic && pfn_lockit_ctor && pfn_lockit_dtor && pfn_ctype_getcat);
+        assert(pfn_loc_init(true) != nullptr);
+        assert(pfn_classic() != nullptr);
+        uint8_t lockit_obj[16]{};
+        assert(pfn_lockit_ctor(lockit_obj, 2) == lockit_obj);
+        pfn_lockit_dtor(lockit_obj);
+        const void* facet_ptr = nullptr;
+        assert(pfn_ctype_getcat(&facet_ptr, pfn_classic()) > 0U && facet_ptr != nullptr);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 22 UniversalLoader/D3D12SerializeRS/GameInput#1/DStorage/Window/Stdio/MSVCP140 (SynthMod=%p, BlobSize=%zu, Scan='%s':%d) Verified.\n\n",
+                     synth_mod1, rs_blob ? 24ULL : 0ULL, scan_word, scan_num);
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");

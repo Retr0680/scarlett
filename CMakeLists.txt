@@ -76,6 +76,7 @@ add_library(scarlett_runtime STATIC
     src/kernelx/topology.cpp
     src/kernelx/memory_tracker.cpp
     src/kernelx/plm_lifecycle.cpp
+    src/kernelx/engine_middleware_hle.cpp
     src/kernelx/master_export_table_final_v5.cpp
     src/xgr/xtaskqueue.cpp
     src/xgr/xuser.cpp

@@ -1754,20 +1754,34 @@ extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_GetModuleHandleW(LPCWSTR lpM
 
 extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_LoadLibraryA(LPCSTR lpLibFileName) {
     if (tl_stats) ++tl_stats->module_lookup_calls;
-    if (!lpLibFileName) return nullptr;
-    return ResolveOrLoadModule(lpLibFileName);
+    if (!lpLibFileName) {
+        std::fprintf(stdout, "[HLE_LOADER] LoadLibraryA(null) -> nullptr\n");
+        return nullptr;
+    }
+    HMODULE mod = ResolveOrLoadModule(lpLibFileName);
+    std::fprintf(stdout, "[HLE_LOADER] LoadLibraryA(\"%s\") -> %p\n", lpLibFileName, mod);
+    return mod;
 }
 
 extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_LoadLibraryW(LPCWSTR lpLibFileName) {
     if (tl_stats) ++tl_stats->module_lookup_calls;
-    if (!lpLibFileName) return nullptr;
+    if (!lpLibFileName) {
+        std::fprintf(stdout, "[HLE_LOADER] LoadLibraryW(null) -> nullptr\n");
+        return nullptr;
+    }
     const std::string utf8 = scarlett::utf::ToUtf8(lpLibFileName);
-    return ResolveOrLoadModule(utf8);
+    HMODULE mod = ResolveOrLoadModule(utf8);
+    std::fprintf(stdout, "[HLE_LOADER] LoadLibraryW(\"%s\") -> %p\n", utf8.c_str(), mod);
+    return mod;
 }
 
 extern "C" __attribute__((ms_abi)) void* HleMsAbi_GetProcAddress(HMODULE hModule, LPCSTR lpProcName) {
     if (tl_stats) ++tl_stats->module_lookup_calls;
-    if (!hModule || !lpProcName) return nullptr;
+    if (!hModule || !lpProcName) {
+        std::fprintf(stdout, "[HLE_LOADER] GetProcAddress(Mod=%p, Proc=%p) -> nullptr\n",
+                     hModule, static_cast<const void*>(lpProcName));
+        return nullptr;
+    }
 
     std::string sym_name;
     const uintptr_t raw = reinterpret_cast<uintptr_t>(lpProcName);
@@ -1778,7 +1792,10 @@ extern "C" __attribute__((ms_abi)) void* HleMsAbi_GetProcAddress(HMODULE hModule
     }
 
     const uint64_t addr = ActiveOrFallbackLoader().LookupModuleExport(hModule, sym_name);
-    return reinterpret_cast<void*>(static_cast<uintptr_t>(addr));
+    void* res = reinterpret_cast<void*>(static_cast<uintptr_t>(addr));
+    std::fprintf(stdout, "[HLE_LOADER] GetProcAddress(Mod=%p, Proc=\"%s\") -> %p\n",
+                 hModule, sym_name.c_str(), res);
+    return res;
 }
 
 extern "C" __attribute__((ms_abi)) HANDLE HleMsAbi_RtlAddVectoredExceptionHandler(

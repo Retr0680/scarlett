@@ -344,4 +344,165 @@ void XboxDirectStorageQueue::WorkerThreadLoop() {
     }
 }
 
+namespace {
+
+struct DStorageFactoryImpl;
+struct DStorageFactoryVtbl {
+    HRESULT (SCARLETT_MS_ABI *QueryInterface)(DStorageFactoryImpl* This, REFIID riid, void** ppvObject);
+    ULONG   (SCARLETT_MS_ABI *AddRef)(DStorageFactoryImpl* This);
+    ULONG   (SCARLETT_MS_ABI *Release)(DStorageFactoryImpl* This);
+    HRESULT (SCARLETT_MS_ABI *CreateQueue)(DStorageFactoryImpl* This, const void* pDesc, REFIID riid, void** ppv);
+    HRESULT (SCARLETT_MS_ABI *OpenFile)(DStorageFactoryImpl* This, LPCWSTR path, REFIID riid, void** ppv);
+    HRESULT (SCARLETT_MS_ABI *CreateStatusArray)(DStorageFactoryImpl* This, uint32_t capacity, const char* name, REFIID riid, void** ppv);
+    HRESULT (SCARLETT_MS_ABI *SetStagingBufferSize)(DStorageFactoryImpl* This, uint32_t size);
+};
+
+struct DStorageFactoryImpl {
+    const DStorageFactoryVtbl* vtbl = nullptr;
+    std::atomic<ULONG>         ref_count{1};
+};
+
+struct DStorageQueueComImpl;
+struct DStorageQueueComVtbl {
+    HRESULT (SCARLETT_MS_ABI *QueryInterface)(DStorageQueueComImpl* This, REFIID riid, void** ppvObject);
+    ULONG   (SCARLETT_MS_ABI *AddRef)(DStorageQueueComImpl* This);
+    ULONG   (SCARLETT_MS_ABI *Release)(DStorageQueueComImpl* This);
+    void    (SCARLETT_MS_ABI *EnqueueRequest)(DStorageQueueComImpl* This, const DStorageRequestXbox* pRequest);
+    void    (SCARLETT_MS_ABI *EnqueueStatus)(DStorageQueueComImpl* This, void* pStatusArray, uint32_t index);
+    void    (SCARLETT_MS_ABI *EnqueueSignal)(DStorageQueueComImpl* This, ID3D12Fence* fence, uint64_t value);
+    void    (SCARLETT_MS_ABI *EnqueueSetEvent)(DStorageQueueComImpl* This, HANDLE handle);
+    void    (SCARLETT_MS_ABI *Submit)(DStorageQueueComImpl* This);
+    void    (SCARLETT_MS_ABI *CancelRequestsWithTag)(DStorageQueueComImpl* This, uint64_t mask, uint64_t value);
+    void    (SCARLETT_MS_ABI *Close)(DStorageQueueComImpl* This);
+    void    (SCARLETT_MS_ABI *RetrieveErrorRecord)(DStorageQueueComImpl* This, DStorageErrorRecordXbox* pErrorRecord);
+};
+
+struct DStorageQueueComImpl {
+    const DStorageQueueComVtbl* vtbl = nullptr;
+    std::atomic<ULONG>          ref_count{1};
+    XboxDirectStorageQueue*     queue = nullptr;
+};
+
+HRESULT SCARLETT_MS_ABI DsQ_QueryInterface(DStorageQueueComImpl* This, REFIID, void** ppv) {
+    if (!ppv) return E_POINTER;
+    if (!This) return E_INVALIDARG;
+    *ppv = This;
+    This->ref_count.fetch_add(1U, std::memory_order_relaxed);
+    return S_OK;
+}
+ULONG SCARLETT_MS_ABI DsQ_AddRef(DStorageQueueComImpl* This) {
+    return This ? (This->ref_count.fetch_add(1U, std::memory_order_relaxed) + 1U) : 0U;
+}
+ULONG SCARLETT_MS_ABI DsQ_Release(DStorageQueueComImpl* This) {
+    if (!This) return 0U;
+    const ULONG rem = This->ref_count.fetch_sub(1U, std::memory_order_acq_rel) - 1U;
+    if (rem == 0U) {
+        delete This->queue;
+        delete This;
+    }
+    return rem;
+}
+void SCARLETT_MS_ABI DsQ_EnqueueRequest(DStorageQueueComImpl* This, const DStorageRequestXbox* req) {
+    if (This && This->queue) This->queue->EnqueueRequest(req);
+}
+void SCARLETT_MS_ABI DsQ_EnqueueStatus(DStorageQueueComImpl*, void*, uint32_t) {}
+void SCARLETT_MS_ABI DsQ_EnqueueSignal(DStorageQueueComImpl* This, ID3D12Fence* fence, uint64_t value) {
+    if (This && This->queue) This->queue->EnqueueSignal(fence, value);
+}
+void SCARLETT_MS_ABI DsQ_EnqueueSetEvent(DStorageQueueComImpl* This, HANDLE evt) {
+    if (This && This->queue) This->queue->EnqueueSetEvent(evt);
+}
+void SCARLETT_MS_ABI DsQ_Submit(DStorageQueueComImpl* This) {
+    if (This && This->queue) This->queue->Submit();
+}
+void SCARLETT_MS_ABI DsQ_Cancel(DStorageQueueComImpl* This, uint64_t mask, uint64_t val) {
+    if (This && This->queue) This->queue->CancelRequestsWithTag(mask, val);
+}
+void SCARLETT_MS_ABI DsQ_Close(DStorageQueueComImpl* This) {
+    if (This && This->queue) This->queue->WaitForIdle();
+}
+void SCARLETT_MS_ABI DsQ_RetrieveError(DStorageQueueComImpl* This, DStorageErrorRecordXbox* out) {
+    if (This && This->queue && out) *out = This->queue->RetrieveErrorRecord();
+}
+
+const DStorageQueueComVtbl kDsQueueVtbl = {
+    &DsQ_QueryInterface,
+    &DsQ_AddRef,
+    &DsQ_Release,
+    &DsQ_EnqueueRequest,
+    &DsQ_EnqueueStatus,
+    &DsQ_EnqueueSignal,
+    &DsQ_EnqueueSetEvent,
+    &DsQ_Submit,
+    &DsQ_Cancel,
+    &DsQ_Close,
+    &DsQ_RetrieveError
+};
+
+HRESULT SCARLETT_MS_ABI DsF_QueryInterface(DStorageFactoryImpl* This, REFIID, void** ppv) {
+    if (!ppv) return E_POINTER;
+    if (!This) return E_INVALIDARG;
+    *ppv = This;
+    This->ref_count.fetch_add(1U, std::memory_order_relaxed);
+    return S_OK;
+}
+ULONG SCARLETT_MS_ABI DsF_AddRef(DStorageFactoryImpl* This) {
+    return This ? (This->ref_count.fetch_add(1U, std::memory_order_relaxed) + 1U) : 0U;
+}
+ULONG SCARLETT_MS_ABI DsF_Release(DStorageFactoryImpl* This) {
+    if (!This) return 0U;
+    const ULONG rem = This->ref_count.fetch_sub(1U, std::memory_order_acq_rel) - 1U;
+    if (rem == 0U) delete This;
+    return rem;
+}
+HRESULT SCARLETT_MS_ABI DsF_CreateQueue(DStorageFactoryImpl*, const void* pDesc, REFIID, void** ppv) {
+    if (!ppv) return E_POINTER;
+    uint32_t cap = 2048U;
+    if (pDesc) {
+        const uint32_t candidate = *static_cast<const uint32_t*>(pDesc);
+        if (candidate > 0U && candidate <= 65536U) cap = candidate;
+    }
+    auto* q = new (std::nothrow) DStorageQueueComImpl();
+    if (!q) return E_OUTOFMEMORY;
+    q->vtbl  = &kDsQueueVtbl;
+    q->queue = new XboxDirectStorageQueue(cap);
+    *ppv = q;
+    return S_OK;
+}
+HRESULT SCARLETT_MS_ABI DsF_OpenFile(DStorageFactoryImpl*, LPCWSTR, REFIID, void** ppv) {
+    if (!ppv) return E_POINTER;
+    *ppv = reinterpret_cast<void*>(0x44534601ULL);
+    return S_OK;
+}
+HRESULT SCARLETT_MS_ABI DsF_CreateStatusArray(DStorageFactoryImpl*, uint32_t, const char*, REFIID, void** ppv) {
+    if (!ppv) return E_POINTER;
+    *ppv = reinterpret_cast<void*>(0x44535301ULL);
+    return S_OK;
+}
+HRESULT SCARLETT_MS_ABI DsF_SetStagingSize(DStorageFactoryImpl*, uint32_t) {
+    return S_OK;
+}
+
+const DStorageFactoryVtbl kDsFactoryVtbl = {
+    &DsF_QueryInterface,
+    &DsF_AddRef,
+    &DsF_Release,
+    &DsF_CreateQueue,
+    &DsF_OpenFile,
+    &DsF_CreateStatusArray,
+    &DsF_SetStagingSize
+};
+
+} // namespace
+
+HRESULT SCARLETT_MS_ABI HLE_DStorageGetFactory(REFIID /*riid*/, void** ppFactory) noexcept {
+    if (!ppFactory) return E_POINTER;
+    auto* fac = new (std::nothrow) DStorageFactoryImpl();
+    if (!fac) return E_OUTOFMEMORY;
+    fac->vtbl = &kDsFactoryVtbl;
+    *ppFactory = fac;
+    std::fprintf(stdout, "[XCRDAPI] DStorageGetFactory -> IDStorageFactoryX=%p.\n", static_cast<void*>(fac));
+    return S_OK;
+}
+
 }

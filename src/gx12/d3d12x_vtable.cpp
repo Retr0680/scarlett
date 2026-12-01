@@ -461,4 +461,166 @@ D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION GetConfiguredVirtualMemoryX() noexcept {
     return g_vm_cfg;
 }
 
+namespace {
+
+HRESULT SCARLETT_MS_ABI Blob_QueryInterface(GuestD3DBlobImpl* This, REFIID riid, void** ppv) {
+    if (!ppv) return E_POINTER;
+    if (!This) return E_INVALIDARG;
+    (void)riid;
+    *ppv = This;
+    This->ref_count.fetch_add(1U, std::memory_order_relaxed);
+    return S_OK;
+}
+
+ULONG SCARLETT_MS_ABI Blob_AddRef(GuestD3DBlobImpl* This) {
+    return This ? (This->ref_count.fetch_add(1U, std::memory_order_relaxed) + 1U) : 0U;
+}
+
+ULONG SCARLETT_MS_ABI Blob_Release(GuestD3DBlobImpl* This) {
+    if (!This) return 0U;
+    const ULONG rem = This->ref_count.fetch_sub(1U, std::memory_order_acq_rel) - 1U;
+    if (rem == 0U) {
+        delete[] This->data;
+        delete This;
+    }
+    return rem;
+}
+
+void* SCARLETT_MS_ABI Blob_GetBufferPointer(GuestD3DBlobImpl* This) {
+    return This ? This->data : nullptr;
+}
+
+SIZE_T SCARLETT_MS_ABI Blob_GetBufferSize(GuestD3DBlobImpl* This) {
+    return This ? static_cast<SIZE_T>(This->size) : 0U;
+}
+
+const GuestD3DBlobVtbl kBlobVtbl = {
+    &Blob_QueryInterface,
+    &Blob_AddRef,
+    &Blob_Release,
+    &Blob_GetBufferPointer,
+    &Blob_GetBufferSize
+};
+
+HRESULT SCARLETT_MS_ABI Xg_QueryInterface(GuestXGComputerImpl* This, REFIID, void** ppv) {
+    if (!ppv) return E_POINTER;
+    if (!This) return E_INVALIDARG;
+    *ppv = This;
+    This->ref_count.fetch_add(1U, std::memory_order_relaxed);
+    return S_OK;
+}
+
+ULONG SCARLETT_MS_ABI Xg_AddRef(GuestXGComputerImpl* This) {
+    return This ? (This->ref_count.fetch_add(1U, std::memory_order_relaxed) + 1U) : 0U;
+}
+
+ULONG SCARLETT_MS_ABI Xg_Release(GuestXGComputerImpl* This) {
+    if (!This) return 0U;
+    const ULONG rem = This->ref_count.fetch_sub(1U, std::memory_order_acq_rel) - 1U;
+    if (rem == 0U) {
+        delete This;
+    }
+    return rem;
+}
+
+uint64_t SCARLETT_MS_ABI Xg_GetOffset(GuestXGComputerImpl*, uint32_t, uint32_t, uint64_t x, uint32_t, uint32_t, uint32_t) {
+    return x * 4ULL;
+}
+
+HRESULT SCARLETT_MS_ABI Xg_GetLayout(GuestXGComputerImpl*, void* pLayout) {
+    if (pLayout) std::memset(pLayout, 0, 128U);
+    return S_OK;
+}
+
+HRESULT SCARLETT_MS_ABI Xg_CopySubresource(GuestXGComputerImpl*, void*, uint32_t, uint32_t, const void*, uint32_t, uint32_t) {
+    return S_OK;
+}
+
+const GuestXGComputerVtbl kXgComputerVtbl = {
+    &Xg_QueryInterface,
+    &Xg_AddRef,
+    &Xg_Release,
+    &Xg_GetOffset,
+    &Xg_GetOffset,
+    &Xg_GetLayout,
+    &Xg_CopySubresource,
+    &Xg_CopySubresource
+};
+
+} // namespace
+
+HRESULT SCARLETT_MS_ABI HLE_D3D12SerializeVersionedRootSignature(
+    const void* pRootSignature,
+    void** ppBlob,
+    void** ppErrorBlob) noexcept {
+    scarlett::cpu::RecordRecentHleCall("d3d12_xs.dll", "D3D12SerializeVersionedRootSignature");
+    if (ppErrorBlob) *ppErrorBlob = nullptr;
+    if (!pRootSignature || !ppBlob) return E_INVALIDARG;
+
+    struct SerializedRootSigPayload {
+        uint32_t magic;      // 'SCRS'
+        uint32_t version;
+        uint32_t num_params;
+        uint32_t num_samplers;
+        uint32_t flags;
+        uint32_t reserved;
+        uint64_t desc_hash;
+    };
+    const auto* raw_words = static_cast<const uint32_t*>(pRootSignature);
+    const uint32_t ver        = raw_words[0];
+    const uint32_t num_params = raw_words[2];
+    const uint32_t num_samp   = raw_words[6];
+    const uint32_t flags      = raw_words[10];
+
+    auto* blob = new (std::nothrow) GuestD3DBlobImpl();
+    if (!blob) return E_OUTOFMEMORY;
+    blob->vtbl = &kBlobVtbl;
+    blob->size = sizeof(SerializedRootSigPayload);
+    blob->data = new (std::nothrow) uint8_t[blob->size];
+    if (!blob->data) {
+        delete blob;
+        return E_OUTOFMEMORY;
+    }
+
+    SerializedRootSigPayload payload{
+        .magic        = 0x53524353U,
+        .version      = ver,
+        .num_params   = num_params,
+        .num_samplers = num_samp,
+        .flags        = flags,
+        .reserved     = 0U,
+        .desc_hash    = HashBlobFnv1a(pRootSignature, 48U)
+    };
+    std::memcpy(blob->data, &payload, sizeof(payload));
+    *ppBlob = blob;
+    std::fprintf(stdout,
+                 "[D3D12.XS] D3D12SerializeVersionedRootSignature(Ver=%u, Params=%u, Samplers=%u) -> Blob=%p (%zuB).\n",
+                 ver, num_params, num_samp, static_cast<void*>(blob), blob->size);
+    return S_OK;
+}
+
+HRESULT SCARLETT_MS_ABI HLE_XGCreateTextureComputer(
+    const void* /*pDescription*/,
+    void** ppComputer) noexcept {
+    scarlett::cpu::RecordRecentHleCall("xg_xs.dll", "XGCreateTextureComputer");
+    if (!ppComputer) return E_INVALIDARG;
+    auto* comp = new (std::nothrow) GuestXGComputerImpl();
+    if (!comp) return E_OUTOFMEMORY;
+    comp->vtbl = &kXgComputerVtbl;
+    *ppComputer = comp;
+    return S_OK;
+}
+
+HRESULT SCARLETT_MS_ABI HLE_XGSuggestSwizzleMode(
+    uint32_t /*resourceType*/,
+    uint32_t /*format*/,
+    uint32_t /*width*/,
+    uint32_t /*height*/,
+    uint32_t /*depthOrArraySize*/,
+    uint32_t* pSuggestedMode) noexcept {
+    scarlett::cpu::RecordRecentHleCall("xg_xs.dll", "XGSuggestSwizzleMode");
+    if (pSuggestedMode) *pSuggestedMode = 0U;
+    return S_OK;
+}
+
 }
