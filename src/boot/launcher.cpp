@@ -84,6 +84,8 @@ struct RuntimeSubsystems {
 } // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
     std::fprintf(stdout,
         "====================================================================\n"
         "  ScarlettHLE - Xbox Series X|S (Gen9) Compatibility Runtime (Linux)\n"

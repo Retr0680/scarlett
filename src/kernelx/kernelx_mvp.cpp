@@ -1,4 +1,5 @@
 #include "scarlett/kernelx/kernelx_mvp.hpp"
+#include "scarlett/kernelx/ucrt_win32_hle.hpp"
 #include <cstdio>
 #include <cstring>
 #include <sys/mman.h>
@@ -37,11 +38,11 @@ void SCARLETT_MS_ABI HLE_XMemFreeDefault(void* lpAddress, uint64_t /*dwAllocAttr
 }
 
 void* SCARLETT_MS_ABI HLE_VirtualAlloc(void* lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect) {
-    return ::VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect);
+    return GuestVirtualAllocLazy(lpAddress, dwSize, flAllocationType, flProtect);
 }
 
 BOOL SCARLETT_MS_ABI HLE_VirtualFree(void* lpAddress, SIZE_T dwSize, DWORD dwFreeType) {
-    return ::VirtualFree(lpAddress, dwSize, dwFreeType);
+    return GuestVirtualFreeLazy(lpAddress, dwSize, dwFreeType);
 }
 
 BOOL SCARLETT_MS_ABI HLE_MapTitlePhysicalPages(

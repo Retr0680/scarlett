@@ -3161,6 +3161,51 @@ int main() {
                      static_cast<unsigned>(hr_slot29));
     }
 
+    // =========================================================================
+    // STAGE 24: Lazy Demand-Paged VMEM (4 GB MEM_RESERVE) & Commit Budget Guard
+    // =========================================================================
+    {
+        using namespace scarlett::kernelx;
+
+        const uint64_t commit_before = QueryHostCommittedBytes();
+
+        // 1. Reserve 4 GB lazily via MAP_NORESERVE (zero commit budget consumed)
+        constexpr size_t kFourGb = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+        void* reserve_4gb = HLE_XMemVirtualAlloc(nullptr, kFourGb, MEM_RESERVE, PAGE_NOACCESS);
+        assert(reserve_4gb != nullptr);
+        assert(QueryHostCommittedBytes() == commit_before);
+
+        // 2. Commit a 64 KB sub-range inside the 4 GB reservation & verify read/write
+        void* sub_commit = HLE_XMemVirtualAlloc(
+            static_cast<uint8_t*>(reserve_4gb) + 0x100000ULL,
+            0x10000U,
+            MEM_COMMIT,
+            PAGE_READWRITE);
+        assert(sub_commit != nullptr);
+        assert(QueryHostCommittedBytes() == commit_before + 0x10000ULL);
+        auto* words = static_cast<volatile uint32_t*>(sub_commit);
+        words[0] = 0xCAFE2026U;
+        assert(words[0] == 0xCAFE2026U);
+        assert(HLE_VirtualFree(reserve_4gb, 0U, MEM_RELEASE) == TRUE);
+
+        // 3. Enforce SCARLETT_MAX_COMMIT_MB cap cleanly without Linux OOM
+        assert(::setenv("SCARLETT_MAX_COMMIT_MB", "64", 1) == 0);
+        assert(GetMaxCommitBudgetBytes() == 64ULL * 1024ULL * 1024ULL);
+        void* rejected_va = HLE_VirtualAlloc(
+            nullptr, 128ULL * 1024ULL * 1024ULL, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        assert(rejected_va == nullptr);
+        assert(HLE_GetLastError() == 8U); // ERROR_NOT_ENOUGH_MEMORY
+        std::vector<ULONG_PTR> rejected_phys(2048U, 0ULL);
+        assert(HLE_XMemAllocatePhysicalPages(0x10000U, rejected_phys.size(), rejected_phys.data(), 0U) == E_OUTOFMEMORY);
+        assert(::unsetenv("SCARLETT_MAX_COMMIT_MB") == 0);
+        (void)rejected_va;
+        (void)commit_before;
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 24 Lazy VMEM (4GB Reserve @ %p, 64KB SubCommit, SCARLETT_MAX_COMMIT_MB=64 Reject) Verified.\n\n",
+                     reserve_4gb);
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }

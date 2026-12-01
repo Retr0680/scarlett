@@ -1,4 +1,5 @@
 #include "scarlett/kernelx/ucrt_win32_hle.hpp"
+#include "scarlett/kernelx/kernelx_mvp.hpp"
 #include "scarlett/cpu/guest_thread_bridge.hpp"
 #include "scarlett/loader/pe_xvc_loader.hpp"
 #include "scarlett/xstorage/virtual_volume_router.hpp"
@@ -1013,25 +1014,273 @@ void SCARLETT_MS_ABI HLE_Sleep(DWORD dwMilliseconds) noexcept {
     ::Sleep(dwMilliseconds);
 }
 
+namespace {
+
+constexpr uint64_t kGuestLazyVmBaseVa   = 0x020400000000ULL;
+constexpr uint64_t kGuestLazyVmLimitVa  = 0x020F80000000ULL;
+constexpr uint64_t kArenaRangeStartVa   = 0x020000000000ULL;
+constexpr uint64_t kArenaRangeEndVa     = 0x021000000000ULL;
+constexpr uint64_t kDefaultCommitCapMb  = 8192ULL; // 8 GB default host commit guard
+constexpr size_t   kLargeAllocLogThresh = 16ULL * 1024ULL * 1024ULL;
+
+struct LazyVmAllocRecord {
+    size_t size_bytes = 0U;
+    size_t committed_bytes = 0U;
+    bool   in_arena = false;
+};
+
+std::mutex                                          g_lazy_vm_mtx;
+uint64_t                                            g_lazy_vm_cursor = kGuestLazyVmBaseVa;
+std::unordered_map<uint64_t, LazyVmAllocRecord>     g_lazy_vm_records;
+std::atomic<uint64_t>                               g_host_committed_bytes{0ULL};
+
+int Win32ProtectToPosix(DWORD flProtect) noexcept {
+    switch (flProtect & 0xFFU) {
+        case PAGE_NOACCESS:          return PROT_NONE;
+        case PAGE_READONLY:          return PROT_READ;
+        case PAGE_EXECUTE:           return PROT_EXEC;
+        case PAGE_EXECUTE_READ:      return PROT_READ | PROT_EXEC;
+        case PAGE_EXECUTE_READWRITE: return PROT_READ | PROT_WRITE | PROT_EXEC;
+        case PAGE_READWRITE:
+        default:                     return PROT_READ | PROT_WRITE;
+    }
+}
+
+void LogLargeVmAlloc(const void* addr, size_t size_bytes, DWORD type, DWORD prot) noexcept {
+    if (size_bytes >= kLargeAllocLogThresh) {
+        std::fprintf(stdout,
+                     "[VMEM] Alloc(addr=%p, size=%.2f MB, type=0x%X, protect=0x%X)\n",
+                     addr,
+                     static_cast<double>(size_bytes) / (1024.0 * 1024.0),
+                     type, prot);
+    }
+}
+
+} // namespace
+
+uint64_t GetMaxCommitBudgetBytes() noexcept {
+    const char* env = std::getenv("SCARLETT_MAX_COMMIT_MB");
+    if (env && env[0] != '\0') {
+        char* endp = nullptr;
+        const unsigned long long mb = std::strtoull(env, &endp, 10);
+        if (endp != env && mb > 0ULL) {
+            return static_cast<uint64_t>(mb) * 1024ULL * 1024ULL;
+        }
+    }
+    return kDefaultCommitCapMb * 1024ULL * 1024ULL;
+}
+
+uint64_t QueryHostCommittedBytes() noexcept {
+    return g_host_committed_bytes.load(std::memory_order_acquire);
+}
+
+bool TryReserveCommitBudget(size_t bytes) noexcept {
+    if (bytes == 0U) return true;
+    const uint64_t cap = GetMaxCommitBudgetBytes();
+    uint64_t cur = g_host_committed_bytes.load(std::memory_order_acquire);
+    for (;;) {
+        if (cur + static_cast<uint64_t>(bytes) > cap) {
+            return false;
+        }
+        if (g_host_committed_bytes.compare_exchange_weak(
+                cur, cur + static_cast<uint64_t>(bytes), std::memory_order_acq_rel)) {
+            return true;
+        }
+    }
+}
+
+void ReleaseCommitBudget(size_t bytes) noexcept {
+    if (bytes == 0U) return;
+    uint64_t cur = g_host_committed_bytes.load(std::memory_order_acquire);
+    for (;;) {
+        const uint64_t sub = std::min<uint64_t>(cur, static_cast<uint64_t>(bytes));
+        if (g_host_committed_bytes.compare_exchange_weak(
+                cur, cur - sub, std::memory_order_acq_rel)) {
+            return;
+        }
+    }
+}
+
+void* GuestVirtualAllocLazy(
+    void* lpAddress,
+    SIZE_T dwSize,
+    DWORD flAllocationType,
+    DWORD flProtect) noexcept {
+    if (dwSize == 0U) {
+        tl_win32_last_error = 87U;
+        return nullptr;
+    }
+
+    const bool reserve_only = (flAllocationType & MEM_RESERVE) != 0U && (flAllocationType & MEM_COMMIT) == 0U;
+    const bool wants_commit = (flAllocationType & MEM_COMMIT) != 0U || flAllocationType == 0U;
+    const int target_prot   = reserve_only ? PROT_NONE : Win32ProtectToPosix(flProtect);
+
+    uintptr_t req_start = reinterpret_cast<uintptr_t>(lpAddress) & ~uintptr_t(0xFFFULL);
+    size_t aligned_sz   = (static_cast<size_t>(dwSize) + 0xFFFULL) & ~size_t(0xFFFULL);
+    if (lpAddress != nullptr) {
+        const uintptr_t req_end = (reinterpret_cast<uintptr_t>(lpAddress) + static_cast<size_t>(dwSize) + 0xFFFULL) & ~uintptr_t(0xFFFULL);
+        aligned_sz = static_cast<size_t>(req_end - req_start);
+    }
+
+    if (wants_commit && !TryReserveCommitBudget(aligned_sz)) {
+        std::fprintf(stderr,
+                     "[VMEM] Commit rejected: request %.2f MB exceeds SCARLETT_MAX_COMMIT_MB (%.2f MB used / %.2f MB cap).\n",
+                     static_cast<double>(aligned_sz) / (1024.0 * 1024.0),
+                     static_cast<double>(QueryHostCommittedBytes()) / (1024.0 * 1024.0),
+                     static_cast<double>(GetMaxCommitBudgetBytes()) / (1024.0 * 1024.0));
+        tl_win32_last_error = 8U; // ERROR_NOT_ENOUGH_MEMORY
+        return nullptr;
+    }
+
+    void* result_ptr = nullptr;
+    bool mapped_in_arena = false;
+
+    if (lpAddress == nullptr) {
+        const bool has_arena = (GetGlobalUnifiedMemoryManager() != nullptr &&
+                                GetGlobalUnifiedMemoryManager()->GetArenaBase() != nullptr);
+        if (has_arena) {
+            const size_t gran_sz = (aligned_sz + 0xFFFFULL) & ~size_t(0xFFFFULL);
+            uint64_t candidate_va = 0ULL;
+            {
+                std::scoped_lock lock(g_lazy_vm_mtx);
+                const uint64_t aligned_cur = (g_lazy_vm_cursor + 0xFFFFULL) & ~0xFFFFULL;
+                if (aligned_cur + gran_sz <= kGuestLazyVmLimitVa) {
+                    candidate_va = aligned_cur;
+                    g_lazy_vm_cursor = aligned_cur + gran_sz;
+                }
+            }
+            if (candidate_va != 0ULL) {
+                void* p = ::mmap(
+                    reinterpret_cast<void*>(candidate_va),
+                    aligned_sz,
+                    target_prot,
+                    MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                    -1, 0);
+                if (p != MAP_FAILED) {
+                    result_ptr      = p;
+                    mapped_in_arena = true;
+                }
+            }
+        }
+        if (!result_ptr) {
+            void* p = ::mmap(nullptr, aligned_sz, target_prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (p == MAP_FAILED) {
+                if (wants_commit) ReleaseCommitBudget(aligned_sz);
+                tl_win32_last_error = 8U;
+                return nullptr;
+            }
+            result_ptr = p;
+        }
+    } else {
+        void* fixed_ptr = reinterpret_cast<void*>(req_start);
+        mapped_in_arena = (req_start >= kArenaRangeStartVa && req_start < kArenaRangeEndVa);
+        if ((flAllocationType & MEM_COMMIT) != 0U && (flAllocationType & MEM_RESERVE) == 0U) {
+            if (::mprotect(fixed_ptr, aligned_sz, target_prot) == 0) {
+                result_ptr = fixed_ptr;
+            }
+        }
+        if (!result_ptr) {
+            void* p = ::mmap(fixed_ptr, aligned_sz, target_prot, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (p == MAP_FAILED) {
+                if (wants_commit) ReleaseCommitBudget(aligned_sz);
+                tl_win32_last_error = 8U;
+                return nullptr;
+            }
+            result_ptr = p;
+        }
+    }
+
+    {
+        std::scoped_lock lock(g_lazy_vm_mtx);
+        auto& rec = g_lazy_vm_records[reinterpret_cast<uint64_t>(result_ptr)];
+        rec.size_bytes = std::max(rec.size_bytes, aligned_sz);
+        if (wants_commit) {
+            rec.committed_bytes += aligned_sz;
+        }
+        rec.in_arena = rec.in_arena || mapped_in_arena;
+    }
+
+    LogLargeVmAlloc(result_ptr, aligned_sz, flAllocationType, flProtect);
+    tl_win32_last_error = 0U;
+    return result_ptr;
+}
+
+BOOL GuestVirtualFreeLazy(void* lpAddress, SIZE_T dwSize, DWORD dwFreeType) noexcept {
+    if (!lpAddress) return FALSE;
+    const uint64_t addr = reinterpret_cast<uint64_t>(lpAddress) & ~0xFFFULL;
+    size_t release_sz = (dwSize + 0xFFFULL) & ~size_t(0xFFFULL);
+    size_t commit_to_return = 0U;
+    bool in_arena = (addr >= kArenaRangeStartVa && addr < kArenaRangeEndVa);
+
+    {
+        std::scoped_lock lock(g_lazy_vm_mtx);
+        auto it = g_lazy_vm_records.find(addr);
+        if (it != g_lazy_vm_records.end()) {
+            in_arena = it->second.in_arena;
+            if ((dwFreeType & MEM_RELEASE) != 0U || dwSize == 0U) {
+                release_sz = it->second.size_bytes;
+                commit_to_return = it->second.committed_bytes;
+                g_lazy_vm_records.erase(it);
+                // Also release any sub-commit records nested inside [addr, addr + release_sz)
+                const uint64_t range_end = addr + release_sz;
+                for (auto sub = g_lazy_vm_records.begin(); sub != g_lazy_vm_records.end(); ) {
+                    if (sub->first >= addr && sub->first < range_end) {
+                        commit_to_return += sub->second.committed_bytes;
+                        sub = g_lazy_vm_records.erase(sub);
+                    } else {
+                        ++sub;
+                    }
+                }
+            } else {
+                const size_t dec = std::min(release_sz, it->second.committed_bytes);
+                it->second.committed_bytes -= dec;
+                commit_to_return = dec;
+            }
+        }
+    }
+
+    ReleaseCommitBudget(commit_to_return);
+    if (release_sz > 0U) {
+        if (in_arena) {
+            ::mmap(reinterpret_cast<void*>(addr), release_sz, PROT_NONE,
+                   MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        } else if ((dwFreeType & MEM_DECOMMIT) != 0U && (dwFreeType & MEM_RELEASE) == 0U) {
+            ::mmap(reinterpret_cast<void*>(addr), release_sz, PROT_NONE,
+                   MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        } else {
+            ::munmap(reinterpret_cast<void*>(addr), release_sz);
+        }
+    }
+    return TRUE;
+}
+
 void* SCARLETT_MS_ABI HLE_XMemAlloc(SIZE_T dwSize, UINT64 /*dwAllocAttributes*/) noexcept {
     scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemAlloc");
+    if (dwSize >= 4ULL * 1024ULL * 1024ULL) {
+        return GuestVirtualAllocLazy(nullptr, dwSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    }
     void* p = GuestHeapAlloc(dwSize);
     if (p && dwSize > 0U) std::memset(p, 0, dwSize);
     return p;
 }
 
 void SCARLETT_MS_ABI HLE_XMemFree(void* pAddress, UINT64 /*dwAllocAttributes*/) noexcept {
+    if (!pAddress) return;
+    bool tracked_lazy = false;
+    {
+        std::scoped_lock lock(g_lazy_vm_mtx);
+        tracked_lazy = g_lazy_vm_records.contains(reinterpret_cast<uint64_t>(pAddress));
+    }
+    if (tracked_lazy) {
+        (void)GuestVirtualFreeLazy(pAddress, 0U, MEM_RELEASE);
+        return;
+    }
     GuestHeapFree(pAddress);
 }
 
 void* SCARLETT_MS_ABI HLE_XMemVirtualAlloc(void* lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect) noexcept {
     scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemVirtualAlloc");
-    if (!lpAddress && dwSize > 0U) {
-        void* p = GuestHeapAlloc(dwSize);
-        if (p) std::memset(p, 0, dwSize);
-        return p;
-    }
-    return ::VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect);
+    return GuestVirtualAllocLazy(lpAddress, dwSize, flAllocationType, flProtect);
 }
 
 namespace {
@@ -1128,10 +1377,18 @@ HRESULT SCARLETT_MS_ABI HLE_XMemAllocatePhysicalPages(
     const uint64_t align = (actual_page_sz >= 0x200000U) ? 0x200000ULL : 0x10000ULL;
     const size_t total_bytes = actual_page_sz * numberOfPages;
 
+    if (!TryReserveCommitBudget(total_bytes)) {
+        return E_OUTOFMEMORY;
+    }
+
     const int fd = static_cast<int>(syscall(SYS_memfd_create, "scarlett_xmem_phys", MFD_CLOEXEC));
-    if (fd < 0) return E_OUTOFMEMORY;
+    if (fd < 0) {
+        ReleaseCommitBudget(total_bytes);
+        return E_OUTOFMEMORY;
+    }
     if (::ftruncate(fd, static_cast<off_t>(total_bytes)) != 0) {
         ::close(fd);
+        ReleaseCommitBudget(total_bytes);
         return E_OUTOFMEMORY;
     }
 
@@ -1146,20 +1403,23 @@ HRESULT SCARLETT_MS_ABI HLE_XMemAllocatePhysicalPages(
         const uint64_t aligned_cur = (g_phys_pool_cursor + align - 1ULL) & ~(align - 1ULL);
         if (aligned_cur + total_bytes > kPhysPagePoolEndVa) {
             ::close(fd);
+            ReleaseCommitBudget(total_bytes);
             return E_OUTOFMEMORY;
         }
         void* mapped = ::mmap(
             reinterpret_cast<void*>(aligned_cur),
             total_bytes,
             PROT_READ | PROT_WRITE,
-            MAP_FIXED | MAP_SHARED,
+            MAP_FIXED | MAP_SHARED | MAP_NORESERVE,
             fd,
             0);
         if (mapped == MAP_FAILED) {
             ::close(fd);
+            ReleaseCommitBudget(total_bytes);
             return E_OUTOFMEMORY;
         }
-        std::memset(mapped, 0, total_bytes);
+        // Sparse memfd backing is demand-zeroed by the kernel on first touch; never touch all pages eagerly!
+        LogLargeVmAlloc(mapped, total_bytes, MEM_COMMIT, PAGE_READWRITE);
         base_va = aligned_cur;
         g_phys_pool_cursor = aligned_cur + total_bytes;
 
@@ -1199,7 +1459,7 @@ HRESULT SCARLETT_MS_ABI HLE_XMemMapPhysicalPages(
             dst_cursor,
             psz,
             PROT_READ | PROT_WRITE,
-            MAP_FIXED | MAP_SHARED,
+            MAP_FIXED | MAP_SHARED | MAP_NORESERVE,
             it->second.group->fd,
             static_cast<off_t>(it->second.offset));
         if (m == MAP_FAILED) {
@@ -1240,9 +1500,10 @@ HRESULT SCARLETT_MS_ABI HLE_XMemFreePhysicalPages(
         g_phys_committed_bytes.fetch_sub(
             std::min<uint64_t>(psz, g_phys_committed_bytes.load(std::memory_order_relaxed)),
             std::memory_order_relaxed);
+        ReleaseCommitBudget(psz);
         if (pool_va != 0ULL && psz > 0U) {
             ::mmap(reinterpret_cast<void*>(pool_va), psz, PROT_NONE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
         }
         if (grp && grp->active_pages.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
             if (grp->fd >= 0) {

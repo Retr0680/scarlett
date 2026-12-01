@@ -222,7 +222,9 @@ inline constexpr DWORD   PAGE_GUARD                 = 0x100;
 
 inline constexpr DWORD   MEM_COMMIT                 = 0x00001000;
 inline constexpr DWORD   MEM_RESERVE                = 0x00002000;
+inline constexpr DWORD   MEM_DECOMMIT               = 0x00004000;
 inline constexpr DWORD   MEM_RELEASE                = 0x00008000;
+inline constexpr DWORD   MEM_RESET                  = 0x00080000;
 
 inline constexpr DWORD   STATUS_GUARD_PAGE_VIOLATION   = 0x80000001;
 inline constexpr DWORD   EXCEPTION_ACCESS_VIOLATION    = 0xC0000005;
@@ -515,18 +517,22 @@ inline BOOL HeapFree(HANDLE, DWORD, void* lpMem) noexcept {
     return TRUE;
 }
 
-inline void* VirtualAlloc(void* lpAddress, SIZE_T dwSize, DWORD, DWORD flProtect) noexcept {
+inline void* VirtualAlloc(void* lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect) noexcept {
 #if defined(__linux__)
     int prot = PROT_READ | PROT_WRITE;
-    if (flProtect == PAGE_EXECUTE_READWRITE) prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+    if ((flAllocationType & MEM_RESERVE) != 0U && (flAllocationType & MEM_COMMIT) == 0U) {
+        prot = PROT_NONE;
+    } else if (flProtect == PAGE_EXECUTE_READWRITE) prot = PROT_READ | PROT_WRITE | PROT_EXEC;
     else if (flProtect == PAGE_EXECUTE_READ) prot = PROT_READ | PROT_EXEC;
     else if (flProtect == PAGE_READONLY)     prot = PROT_READ;
     else if (flProtect == PAGE_NOACCESS)     prot = PROT_NONE;
 
     const size_t aligned_sz = (dwSize + 0xFFFULL) & ~0xFFFULL;
-    void* p = mmap(lpAddress, aligned_sz, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* p = mmap(lpAddress, aligned_sz, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     return (p == MAP_FAILED) ? nullptr : p;
 #else
+    (void)flAllocationType;
+    (void)flProtect;
     return std::malloc(dwSize);
 #endif
 }

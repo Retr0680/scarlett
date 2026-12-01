@@ -2,6 +2,7 @@
 #include "scarlett/gx12/pso_cache.hpp"
 #include "scarlett/kernelx/kernelx_mvp.hpp"
 #include "scarlett/kernelx/sync_primitives.hpp"
+#include "scarlett/kernelx/ucrt_win32_hle.hpp"
 #include <algorithm>
 #include <asm/prctl.h>
 #include <atomic>
@@ -1521,18 +1522,36 @@ extern "C" __attribute__((ms_abi)) uint64_t HleMsAbi_VirtualAlloc(
     uint64_t dw_size,
     uint32_t fl_allocation_type,
     uint32_t fl_protect) {
-    (void)fl_allocation_type;
-    (void)fl_protect;
     if (tl_stats) ++tl_stats->kernelx_calls;
     const size_t aligned = (static_cast<size_t>(dw_size) + 0xFFFULL) & ~0xFFFULL;
     if (aligned == 0) return 0;
-    const uint64_t target = lp_address ? (lp_address & ~0xFFFULL) : tl_next_guest_alloc;
-    if (mprotect(reinterpret_cast<void*>(target), aligned, PROT_READ | PROT_WRITE) != 0) {
+
+    const bool reserve_only = (fl_allocation_type & MEM_RESERVE) != 0U && (fl_allocation_type & MEM_COMMIT) == 0U;
+    const bool wants_commit = (fl_allocation_type & MEM_COMMIT) != 0U || fl_allocation_type == 0U;
+
+    if (lp_address != 0ULL || aligned >= 4ULL * 1024ULL * 1024ULL) {
+        void* p = scarlett::kernelx::GuestVirtualAllocLazy(
+            reinterpret_cast<void*>(lp_address), dw_size, fl_allocation_type, fl_protect);
+        return reinterpret_cast<uint64_t>(p);
+    }
+
+    if (wants_commit && !scarlett::kernelx::TryReserveCommitBudget(aligned)) {
         return 0;
     }
-    if (!lp_address) {
-        tl_next_guest_alloc += aligned;
+
+    const uint64_t target = tl_next_guest_alloc;
+    if (!reserve_only) {
+        int prot = PROT_READ | PROT_WRITE;
+        if (fl_protect == PAGE_EXECUTE_READWRITE) prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+        else if (fl_protect == PAGE_EXECUTE_READ) prot = PROT_READ | PROT_EXEC;
+        else if (fl_protect == PAGE_READONLY) prot = PROT_READ;
+        else if (fl_protect == PAGE_NOACCESS) prot = PROT_NONE;
+        if (mprotect(reinterpret_cast<void*>(target), aligned, prot) != 0) {
+            if (wants_commit) scarlett::kernelx::ReleaseCommitBudget(aligned);
+            return 0;
+        }
     }
+    tl_next_guest_alloc += aligned;
     std::fprintf(stdout, "[HLE_ABI] kernelx!VirtualAlloc(size=0x%zx) -> 0x%012llX\n",
                  aligned, static_cast<unsigned long long>(target));
     return target;

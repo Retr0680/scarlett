@@ -152,7 +152,7 @@ std::expected<void*, MemoryError> UnifiedMemoryManager::MapVirtualPages(
                 virtual_addr,
                 size,
                 prot,
-                MAP_FIXED | MAP_SHARED,
+                MAP_FIXED | MAP_SHARED | MAP_NORESERVE,
                 mem_fd,
                 phys_offset);
 

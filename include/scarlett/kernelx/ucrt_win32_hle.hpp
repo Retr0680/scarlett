@@ -517,4 +517,12 @@ int32_t SCARLETT_MS_ABI HLE_MSVCP_StreambufSputc(void* self, char ch) noexcept;
 int64_t SCARLETT_MS_ABI HLE_MSVCP_StreambufSputn(void* self, const char* ptr, int64_t count) noexcept;
 int64_t SCARLETT_MS_ABI HLE_MSVCP_StreambufShowmanyc(void* self) noexcept;
 
+// --- Stage 24 Lazy Demand-Paged VMEM & Commit Budget Guard ---
+uint64_t GetMaxCommitBudgetBytes() noexcept;
+uint64_t QueryHostCommittedBytes() noexcept;
+bool     TryReserveCommitBudget(size_t bytes) noexcept;
+void     ReleaseCommitBudget(size_t bytes) noexcept;
+void*    GuestVirtualAllocLazy(void* lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect) noexcept;
+BOOL     GuestVirtualFreeLazy(void* lpAddress, SIZE_T dwSize, DWORD dwFreeType) noexcept;
+
 } // namespace scarlett::kernelx
