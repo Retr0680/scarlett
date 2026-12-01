@@ -2423,6 +2423,103 @@ int main() {
                      WEXITSTATUS(fault_status));
     }
 
+    // ---------------------------------------------------------
+    // 18. Native Main-Thread %gs TEB/PEB Machine-Code Execution Verification
+    // ---------------------------------------------------------
+    {
+        scarlett::gx12::Gx12Context ctx18;
+        assert(SUCCEEDED(ctx18.Initialize(arena_base, &dev_params)));
+
+        const uint64_t teb18_base = arena_base + 0x04500000ULL;
+        scarlett::cpu::GuestThreadContext thread18(teb18_base, &ctx18);
+        assert(thread18.InitializeThreadEnvironment());
+
+        // Verify TEB & PEB architectural fields before jumping to guest code
+        const auto* teb18 = reinterpret_cast<const scarlett::cpu::GuestTeb*>(thread18.teb_va());
+        const auto* peb18 = reinterpret_cast<const scarlett::cpu::GuestPeb*>(thread18.peb_va());
+        assert(teb18->exception_list == 0xFFFFFFFFFFFFFFFFULL);
+        assert(teb18->stack_base == thread18.stack_top_va());
+        assert(teb18->stack_limit < teb18->stack_base);
+        assert(teb18->self_teb == thread18.teb_va());
+        assert(teb18->process_id != 0ULL && teb18->thread_id != 0ULL);
+        assert(teb18->tls_array != 0ULL);
+        assert(teb18->peb_address == thread18.peb_va());
+        assert(peb18->ldr != 0ULL && peb18->process_parameters != 0ULL);
+
+        // Emit native x86-64 guest machine code at arena_base + 0x04700000:
+        //   mov rax, gs:[0x30]
+        //   mov rcx, [rax + 0x08]
+        //   mov rdx, gs:[0x60]
+        //   mov r8,  [rdx + 0x10]
+        //   lea r9,  [rip + disp32(out_buf)]
+        //   stores out_buf.{self_teb, stack_base, peb_addr, image_base, ldr, proc_params, tls_array}
+        //   mov eax, 0x1837; ret
+        struct GsVerifyOut {
+            uint64_t self_teb;
+            uint64_t stack_base;
+            uint64_t peb_addr;
+            uint64_t image_base;
+            uint64_t ldr;
+            uint64_t proc_params;
+            uint64_t tls_array;
+        };
+
+        const uint64_t code18_va = arena_base + 0x04700000ULL;
+        assert(mprotect(reinterpret_cast<void*>(code18_va), 0x10000U, PROT_READ | PROT_WRITE) == 0);
+        std::memset(reinterpret_cast<void*>(code18_va), 0, 0x10000U);
+
+        constexpr size_t kOutOff = 0x200U;
+        uint8_t* code = reinterpret_cast<uint8_t*>(code18_va);
+        std::vector<uint8_t> mc = {
+            0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, // mov rax, gs:[0x30]
+            0x48, 0x8B, 0x48, 0x08,                               // mov rcx, [rax+0x08]
+            0x65, 0x48, 0x8B, 0x14, 0x25, 0x60, 0x00, 0x00, 0x00, // mov rdx, gs:[0x60]
+            0x4C, 0x8B, 0x42, 0x10                                // mov r8,  [rdx+0x10]
+        };
+        const size_t lea_pos = mc.size();
+        mc.insert(mc.end(), {0x4C, 0x8D, 0x0D, 0, 0, 0, 0});     // lea r9, [rip+disp32]
+        const int32_t disp = static_cast<int32_t>(kOutOff - mc.size());
+        std::memcpy(&mc[lea_pos + 3], &disp, sizeof(disp));
+
+        mc.insert(mc.end(), {
+            0x49, 0x89, 0x01,                                     // mov [r9+0x00], rax
+            0x49, 0x89, 0x49, 0x08,                               // mov [r9+0x08], rcx
+            0x49, 0x89, 0x51, 0x10,                               // mov [r9+0x10], rdx
+            0x4D, 0x89, 0x41, 0x18,                               // mov [r9+0x18], r8
+            0x4C, 0x8B, 0x52, 0x18,                               // mov r10, [rdx+0x18]
+            0x4D, 0x89, 0x51, 0x20,                               // mov [r9+0x20], r10
+            0x4C, 0x8B, 0x5A, 0x20,                               // mov r11, [rdx+0x20]
+            0x4D, 0x89, 0x59, 0x28,                               // mov [r9+0x28], r11
+            0x4C, 0x8B, 0x50, 0x58,                               // mov r10, [rax+0x58]
+            0x4D, 0x89, 0x51, 0x30,                               // mov [r9+0x30], r10
+            0xB8, 0x37, 0x18, 0x00, 0x00,                         // mov eax, 0x1837
+            0xC3                                                  // ret
+        });
+        std::memcpy(code, mc.data(), mc.size());
+        assert(mprotect(reinterpret_cast<void*>(code18_va), 0x1000U, PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+        __builtin___clear_cache(reinterpret_cast<char*>(code), reinterpret_cast<char*>(code + mc.size()));
+
+        constexpr uint64_t kFakeGuestImage = 0x020100000000ULL;
+        const uint64_t ret = thread18.ExecuteEntryPoint(code18_va, kFakeGuestImage);
+        assert(ret == 0x1837ULL);
+
+        const auto* out = reinterpret_cast<const GsVerifyOut*>(code18_va + kOutOff);
+        assert(out->self_teb == thread18.teb_va());
+        assert(out->stack_base == thread18.stack_top_va());
+        assert(out->peb_addr == thread18.peb_va());
+        assert(out->image_base == kFakeGuestImage);
+        assert(out->ldr == teb18_base + 0x3000ULL);
+        assert(out->proc_params == teb18_base + 0x3400ULL);
+        assert(out->tls_array == teb18_base + 0x4000ULL);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 18 Main-Thread %%gs TEB/PEB (TEB=0x%012llX, StackBase=0x%012llX, PEB=0x%012llX, ImgBase=0x%012llX) Verified.\n\n",
+                     static_cast<unsigned long long>(out->self_teb),
+                     static_cast<unsigned long long>(out->stack_base),
+                     static_cast<unsigned long long>(out->peb_addr),
+                     static_cast<unsigned long long>(out->image_base));
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }

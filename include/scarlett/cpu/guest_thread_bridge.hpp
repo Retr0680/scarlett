@@ -29,6 +29,31 @@ struct GuestTeb {
     uint64_t tls_array;        // +0x58
     uint64_t peb_address;      // +0x60 (gs:[0x60])
 };
+static_assert(offsetof(GuestTeb, exception_list) == 0x00);
+static_assert(offsetof(GuestTeb, stack_base) == 0x08);
+static_assert(offsetof(GuestTeb, stack_limit) == 0x10);
+static_assert(offsetof(GuestTeb, self_teb) == 0x30);
+static_assert(offsetof(GuestTeb, process_id) == 0x40);
+static_assert(offsetof(GuestTeb, thread_id) == 0x48);
+static_assert(offsetof(GuestTeb, tls_array) == 0x58);
+static_assert(offsetof(GuestTeb, peb_address) == 0x60);
+
+struct GuestPeb {
+    uint8_t  inherited_address_space;      // +0x00
+    uint8_t  read_image_file_exec_options; // +0x01
+    uint8_t  being_debugged;               // +0x02
+    uint8_t  bit_field;                    // +0x03
+    uint32_t reserved0;                    // +0x04
+    uint64_t mutant;                       // +0x08
+    uint64_t image_base_address;           // +0x10
+    uint64_t ldr;                          // +0x18
+    uint64_t process_parameters;           // +0x20
+    uint64_t sub_system_data;              // +0x28
+    uint64_t process_heap;                 // +0x30
+};
+static_assert(offsetof(GuestPeb, image_base_address) == 0x10);
+static_assert(offsetof(GuestPeb, ldr) == 0x18);
+static_assert(offsetof(GuestPeb, process_parameters) == 0x20);
 
 struct HleBridgeStats {
     uint32_t kernelx_calls                  = 0;
@@ -124,6 +149,7 @@ public:
 
     [[nodiscard]] const HleBridgeStats& stats() const noexcept { return stats_; }
     [[nodiscard]] uint64_t teb_va() const noexcept { return teb_va_; }
+    [[nodiscard]] uint64_t peb_va() const noexcept { return peb_va_; }
     [[nodiscard]] uint64_t stack_top_va() const noexcept { return stack_top_va_; }
 
 private:

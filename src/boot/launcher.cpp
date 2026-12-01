@@ -232,7 +232,9 @@ int main(int argc, char** argv) {
     guest_thread.BindDefaultHleThunks(loader);
 
     // 9. Load PE32+ executable or XVC (`msft-xvd`) package into the 64 GB arena
-    constexpr uint64_t kDefaultImageBase = 0x020001800000ULL;
+    //    Place guest image well above TEB/PEB/COM/UCRT-heap reservations (0x020002000000..0x020090000000)
+    //    so multi-hundred-MB Gen9 executables never overwrite main-thread TEB/PEB memory.
+    constexpr uint64_t kDefaultImageBase = 0x020100000000ULL;
     scarlett::loader::LoadedImage image{};
     if (!loader.LoadFromFile(resolved_pkg.executable_path.string(), kDefaultImageBase, image)) {
         std::fprintf(stderr, "[BOOT] Fatal: Failed to load PE32+/XVC image: %s\n",

@@ -2031,17 +2031,42 @@ bool GuestThreadContext::InitializeThreadEnvironment() {
 
     teb_va_        = arena_base_;
     peb_va_        = arena_base_ + 0x2000ULL;
+    const uint64_t ldr_va       = arena_base_ + 0x3000ULL;
+    const uint64_t proc_prm_va  = arena_base_ + 0x3400ULL;
+    const uint64_t tls_ptr_va   = arena_base_ + 0x4000ULL;
+    const uint64_t tls_slot0_va = arena_base_ + 0x5000ULL;
     stack_base_va_ = arena_base_ + 0x10000ULL;
     stack_top_va_  = arena_base_ + kThreadRegionBytes - 0x40ULL;
 
+    // Seed TLS slot 0 pointer so _tls_index = 0 accesses via gs:[0x58] never dereference null
+    *reinterpret_cast<uint64_t*>(tls_ptr_va) = tls_slot0_va;
+
     auto* teb = reinterpret_cast<GuestTeb*>(teb_va_);
-    teb->stack_base  = stack_top_va_;
-    teb->stack_limit = stack_base_va_;
-    teb->self_teb    = teb_va_;
-    teb->process_id  = 0x169ULL;
-    teb->thread_id   = 0x1001ULL;
-    teb->tls_array   = arena_base_ + 0x4000ULL;
-    teb->peb_address = peb_va_;
+    teb->exception_list = 0xFFFFFFFFFFFFFFFFULL;
+    teb->stack_base     = stack_top_va_;
+    teb->stack_limit    = stack_base_va_;
+    teb->self_teb       = teb_va_;
+    teb->process_id     = static_cast<uint64_t>(::getpid());
+    teb->thread_id      = static_cast<uint64_t>(GetCurrentThreadId());
+    teb->tls_array      = tls_ptr_va;
+    teb->peb_address    = peb_va_;
+
+    // Minimal self-consistent PEB_LDR_DATA & RTL_USER_PROCESS_PARAMETERS stubs
+    *reinterpret_cast<uint32_t*>(ldr_va + 0x00ULL)      = 0x58U; // Length
+    *reinterpret_cast<uint8_t*>(ldr_va + 0x04ULL)       = 1U;    // Initialized
+    *reinterpret_cast<uint32_t*>(proc_prm_va + 0x00ULL) = 0x400U;// MaximumLength
+    *reinterpret_cast<uint32_t*>(proc_prm_va + 0x04ULL) = 0x100U;// Length
+    *reinterpret_cast<uint32_t*>(proc_prm_va + 0x08ULL) = 1U;    // Flags
+
+    auto* peb = reinterpret_cast<GuestPeb*>(peb_va_);
+    peb->mutant             = 0xFFFFFFFFFFFFFFFFULL;
+    peb->image_base_address = g_guest_img_base.load(std::memory_order_relaxed);
+    if (peb->image_base_address == 0ULL) {
+        peb->image_base_address = 0x020001800000ULL;
+    }
+    peb->ldr                = ldr_va;
+    peb->process_parameters = proc_prm_va;
+    peb->process_heap       = 0x020010000000ULL;
 
     tl_stats      = &stats_;
     tl_gx12_ctx   = gx12_ctx_;
@@ -2063,9 +2088,19 @@ bool GuestThreadContext::InitializeThreadEnvironment() {
 uint64_t GuestThreadContext::ExecuteEntryPoint(uint64_t entry_point_va, uint64_t hinstance_va) {
     if (!env_ready_ || entry_point_va == 0) return 0;
 
-    if (hinstance_va != 0ULL && g_guest_img_base.load(std::memory_order_relaxed) == 0ULL) {
-        SetActiveGuestImageBase(hinstance_va, 0ULL);
+    if (hinstance_va != 0ULL) {
+        if (g_guest_img_base.load(std::memory_order_relaxed) == 0ULL) {
+            SetActiveGuestImageBase(hinstance_va, 0ULL);
+        }
+        auto* peb = reinterpret_cast<GuestPeb*>(peb_va_);
+        peb->image_base_address = hinstance_va;
     }
+
+    // Re-sync critical TEB self/thread fields on the executing thread
+    auto* teb = reinterpret_cast<GuestTeb*>(teb_va_);
+    teb->self_teb    = teb_va_;
+    teb->peb_address = peb_va_;
+    teb->thread_id   = static_cast<uint64_t>(GetCurrentThreadId());
 
     struct FaultHandlerGuard {
         FaultHandlerGuard() noexcept { InstallGuestFaultHandlers(); }
@@ -2075,7 +2110,10 @@ uint64_t GuestThreadContext::ExecuteEntryPoint(uint64_t entry_point_va, uint64_t
     uint64_t prev_gs = 0;
     syscall(SYS_arch_prctl, ARCH_GET_GS, &prev_gs);
     saved_host_gs_ = prev_gs;
-    syscall(SYS_arch_prctl, ARCH_SET_GS, teb_va_);
+    if (syscall(SYS_arch_prctl, ARCH_SET_GS, teb_va_) != 0) {
+        std::fprintf(stderr, "[GUEST_CPU] Warning: ARCH_SET_GS(0x%012llX) failed!\n",
+                     static_cast<unsigned long long>(teb_va_));
+    }
 
     tl_stats    = &stats_;
     tl_gx12_ctx = gx12_ctx_;
