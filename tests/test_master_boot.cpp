@@ -3,6 +3,8 @@
 #include "scarlett/gx12/gx12_display.hpp"
 #include "scarlett/gx12/pso_cache.hpp"
 #include "scarlett/kernelx/sync_primitives.hpp"
+#include "scarlett/kernelx/ucrt_win32_hle.hpp"
+#include "scarlett/kernelx/kernelx_mvp.hpp"
 #include "scarlett/shader_lifter/xs2_cfg_parser.hpp"
 #include "scarlett/shader_lifter/xs2_divergence_emulator.hpp"
 #include "scarlett/shader_lifter/dxil_spirv_compiler.hpp"
@@ -23,8 +25,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <csignal>
 #include <filesystem>
 #include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 #if defined(SCARLETT_HAS_ZLIB)
@@ -2216,6 +2221,206 @@ int main() {
                      static_cast<unsigned long long>(diags[0].call_count),
                      thread16.stats().veh_dispatch_calls,
                      thread16.stats().thread_name_exceptions_handled);
+    }
+
+    // ---------------------------------------------------------
+    // 17. MSVC UCRT, VCRUNTIME140, Win32 Startup/Sync & SIGSEGV Fault Reporter
+    // ---------------------------------------------------------
+    {
+        // 1. Dynamic resolution across api-ms-win-crt-*, vcruntime140.dll, xmem.dll
+        HMODULE h_crt_rt  = scarlett::cpu::HleMsAbi_LoadLibraryA("api-ms-win-crt-runtime-l1-1-0.dll");
+        HMODULE h_crt_hp  = scarlett::cpu::HleMsAbi_LoadLibraryA("api-ms-win-crt-heap-l1-1-0.dll");
+        HMODULE h_crt_io  = scarlett::cpu::HleMsAbi_LoadLibraryA("api-ms-win-crt-stdio-l1-1-0.dll");
+        HMODULE h_vcr140  = scarlett::cpu::HleMsAbi_LoadLibraryA("VCRUNTIME140.dll");
+        HMODULE h_xmem    = scarlett::cpu::HleMsAbi_LoadLibraryA("xmem.dll");
+        assert(h_crt_rt && h_crt_hp && h_crt_io && h_vcr140 && h_xmem);
+        assert(scarlett::cpu::HleMsAbi_GetProcAddress(h_crt_rt, "_initterm") != nullptr);
+        assert(scarlett::cpu::HleMsAbi_GetProcAddress(h_crt_hp, "malloc") != nullptr);
+        assert(scarlett::cpu::HleMsAbi_GetProcAddress(h_crt_io, "__stdio_common_vsprintf") != nullptr);
+        assert(scarlett::cpu::HleMsAbi_GetProcAddress(h_vcr140, "memcpy") != nullptr);
+        assert(scarlett::cpu::HleMsAbi_GetProcAddress(h_xmem, "XMemAlloc") != nullptr);
+
+        // 2. Win32 startup / timing / processor / memory info
+        FILETIME ft{};
+        scarlett::kernelx::HLE_GetSystemTimeAsFileTime(&ft);
+        const uint64_t ft64 = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+        assert(ft64 > 130000000000000000ULL);
+        assert(scarlett::kernelx::HLE_GetCurrentProcessId() > 0U);
+        assert(scarlett::kernelx::HLE_GetCurrentThreadId() > 0U);
+
+        scarlett::kernelx::GuestStartupInfoW si{};
+        scarlett::kernelx::HLE_GetStartupInfoW(&si);
+        assert(si.cb == sizeof(scarlett::kernelx::GuestStartupInfoW));
+
+        scarlett::kernelx::GuestMemoryStatusEx memst{};
+        memst.dwLength = sizeof(memst);
+        assert(scarlett::kernelx::HLE_GlobalMemoryStatusEx(&memst) == TRUE);
+        assert(memst.ullTotalPhys == 16ULL * 1024ULL * 1024ULL * 1024ULL);
+        assert(scarlett::kernelx::HLE_IsProcessorFeaturePresent(40U) == TRUE); // AVX2
+
+        char mod_path_a[128]{};
+        assert(scarlett::kernelx::HLE_GetModuleFileNameA(nullptr, mod_path_a, sizeof(mod_path_a)) > 0U);
+        assert(std::strstr(mod_path_a, "G:\\") != nullptr);
+
+        // 3. MSVC CRT startup: __p___argc / __p___argv / _initterm_e / _initterm
+        assert(scarlett::kernelx::HLE__initialize_narrow_environment() == 0);
+        assert(scarlett::kernelx::HLE__configure_narrow_argv(1) == 0);
+        scarlett::kernelx::HLE__set_app_type(1);
+
+        int* guest_argc = scarlett::kernelx::HLE___p___argc();
+        char*** guest_argv = scarlett::kernelx::HLE___p___argv();
+        assert(guest_argc != nullptr && *guest_argc == 1);
+        assert(guest_argv != nullptr && *guest_argv != nullptr && (*guest_argv)[0] != nullptr);
+        assert(reinterpret_cast<uint64_t>(guest_argc) >= 0x020000000000ULL &&
+               reinterpret_cast<uint64_t>(guest_argc) < 0x021000000000ULL);
+
+        struct CtorState {
+            static int& PreCount() { static int v = 0; return v; }
+            static int& CtorSum()  { static int v = 0; return v; }
+            static int SCARLETT_MS_ABI PreInitOk()  { ++PreCount(); return 0; }
+            static int SCARLETT_MS_ABI PreInitErr() { ++PreCount(); return -7; }
+            static void SCARLETT_MS_ABI GlobalCtorA() { CtorSum() += 10; }
+            static void SCARLETT_MS_ABI GlobalCtorB() { CtorSum() += 32; }
+            static int SCARLETT_MS_ABI CmpI32(const void* a, const void* b) {
+                const int va = *static_cast<const int*>(a);
+                const int vb = *static_cast<const int*>(b);
+                return (va > vb) - (va < vb);
+            }
+        };
+
+        // Write initializer tables in guest VMEM and invoke _initterm_e / _initterm
+        auto* pifv_table = static_cast<scarlett::kernelx::GuestPifvFn*>(
+            scarlett::kernelx::HLE_malloc(sizeof(scarlett::kernelx::GuestPifvFn) * 4U));
+        auto* pvfv_table = static_cast<scarlett::kernelx::GuestPvfvFn*>(
+            scarlett::kernelx::HLE_malloc(sizeof(scarlett::kernelx::GuestPvfvFn) * 4U));
+        assert(pifv_table != nullptr && pvfv_table != nullptr);
+        assert(reinterpret_cast<uint64_t>(pifv_table) >= 0x020010000000ULL &&
+               reinterpret_cast<uint64_t>(pifv_table) < 0x021000000000ULL);
+
+        pifv_table[0] = &CtorState::PreInitOk;
+        pifv_table[1] = nullptr;
+        pifv_table[2] = &CtorState::PreInitOk;
+        assert(scarlett::kernelx::HLE__initterm_e(pifv_table, pifv_table + 3) == 0);
+        assert(CtorState::PreCount() == 2);
+
+        // Verify non-zero initializer stops early
+        pifv_table[1] = &CtorState::PreInitErr;
+        assert(scarlett::kernelx::HLE__initterm_e(pifv_table, pifv_table + 3) == -7);
+        assert(CtorState::PreCount() == 4);
+
+        pvfv_table[0] = &CtorState::GlobalCtorA;
+        pvfv_table[1] = nullptr;
+        pvfv_table[2] = &CtorState::GlobalCtorB;
+        scarlett::kernelx::HLE__initterm(pvfv_table, pvfv_table + 3);
+        assert(CtorState::CtorSum() == 42);
+
+        scarlett::kernelx::GuestOnexitTable onexit_tbl{};
+        assert(scarlett::kernelx::HLE__initialize_onexit_table(&onexit_tbl) == 0);
+        assert(scarlett::kernelx::HLE__register_onexit_function(
+            &onexit_tbl, &CtorState::PreInitOk) == 0);
+
+        // 4. Guest VMEM heap (malloc/calloc/realloc/free), XMemAlloc, strings, stdio, qsort
+        auto* buf_a = static_cast<char*>(scarlett::kernelx::HLE_malloc(64U));
+        auto* buf_b = static_cast<char*>(scarlett::kernelx::HLE_calloc(1U, 64U));
+        assert(buf_a != nullptr && buf_b != nullptr);
+        assert(scarlett::kernelx::HLE_strcpy_s(buf_a, 64U, "Scarlett") == 0);
+        assert(scarlett::kernelx::HLE_strcat_s(buf_a, 64U, "_CRT") == 0);
+        scarlett::kernelx::HLE_memcpy(buf_b, buf_a, 13U);
+        assert(scarlett::kernelx::HLE_memcmp(buf_a, buf_b, 13U) == 0);
+        assert(scarlett::kernelx::HLE__stricmp(buf_b, "scarlett_crt") == 0);
+
+        const uint64_t vsprintf_args[3] = {
+            reinterpret_cast<uint64_t>("Gen9"),
+            9001ULL,
+            reinterpret_cast<uint64_t>(u"OK")
+        };
+        char fmt_narrow[128]{};
+        const int flen = scarlett::kernelx::HLE___stdio_common_vsprintf(
+            0ULL, fmt_narrow, sizeof(fmt_narrow), "%s-%lld-%ls", nullptr, vsprintf_args);
+        assert(flen == 12 && std::strcmp(fmt_narrow, "Gen9-9001-OK") == 0);
+
+        char16_t fmt_wide[64]{};
+        const uint64_t vsw_args[2] = { 42ULL, reinterpret_cast<uint64_t>(u"Boot") };
+        const int wlen = scarlett::kernelx::HLE___stdio_common_vsnwprintf_s(
+            0ULL, fmt_wide, 64U, 63U, u"%u:%ls", nullptr, vsw_args);
+        assert(wlen == 7 && scarlett::kernelx::HLE_wcscmp(fmt_wide, u"42:Boot") == 0);
+
+        int sort_arr[4] = {40, 10, 30, 20};
+        scarlett::kernelx::HLE_qsort(sort_arr, 4U, sizeof(int), &CtorState::CmpI32);
+        assert(sort_arr[0] == 10 && sort_arr[1] == 20 && sort_arr[2] == 30 && sort_arr[3] == 40);
+        const int key_val = 30;
+        const int* found = static_cast<const int*>(
+            scarlett::kernelx::HLE_bsearch(&key_val, sort_arr, 4U, sizeof(int), &CtorState::CmpI32));
+        assert(found == &sort_arr[2]);
+
+        void* xmem_ptr = scarlett::kernelx::HLE_XMemAlloc(4096U, 0ULL);
+        assert(xmem_ptr != nullptr && reinterpret_cast<uint64_t>(xmem_ptr) >= 0x020010000000ULL);
+        scarlett::kernelx::HLE_XMemFree(xmem_ptr, 0ULL);
+        scarlett::kernelx::HLE_free(buf_b);
+        scarlett::kernelx::HLE_free(buf_a);
+        scarlett::kernelx::HLE_free(pvfv_table);
+        scarlett::kernelx::HLE_free(pifv_table);
+
+        // 5. SRWLock, Semaphore, Mutex sync primitives
+        SRWLOCK srw{nullptr};
+        scarlett::kernelx::HLE_AcquireSRWLockExclusive(&srw);
+        assert(srw.Ptr != nullptr);
+        scarlett::kernelx::HLE_ReleaseSRWLockExclusive(&srw);
+        assert(srw.Ptr == nullptr);
+
+        HANDLE h_sem = scarlett::kernelx::HLE_CreateSemaphoreW(nullptr, 0, 4, nullptr);
+        assert(h_sem != nullptr);
+        assert(scarlett::kernelx::HLE_WaitForSingleObject(h_sem, 0U) == WAIT_TIMEOUT);
+        LONG prev_sem = -1;
+        assert(scarlett::kernelx::HLE_ReleaseSemaphore(h_sem, 2, &prev_sem) == TRUE && prev_sem == 0);
+        assert(scarlett::kernelx::HLE_WaitForSingleObject(h_sem, 0U) == WAIT_OBJECT_0);
+        assert(scarlett::kernelx::HLE_CloseHandle(h_sem) == TRUE);
+
+        HANDLE h_mtx = scarlett::kernelx::HLE_CreateMutexA(nullptr, FALSE, nullptr);
+        assert(h_mtx != nullptr);
+        assert(scarlett::kernelx::HLE_WaitForSingleObject(h_mtx, 0U) == WAIT_OBJECT_0);
+        assert(scarlett::kernelx::HLE_ReleaseMutex(h_mtx) == TRUE);
+        assert(scarlett::kernelx::HLE_CloseHandle(h_mtx) == TRUE);
+
+        // 6. Forked SIGSEGV diagnostic test verifying RIP/RVA/registers/last-8-HLE-imports log
+        int pipefd[2]{};
+        assert(::pipe(pipefd) == 0);
+        const pid_t fault_pid = ::fork();
+        assert(fault_pid >= 0);
+        if (fault_pid == 0) {
+            ::close(pipefd[0]);
+            ::dup2(pipefd[1], STDERR_FILENO);
+            ::close(pipefd[1]);
+            scarlett::cpu::SetActiveGuestImageBase(0x020004400000ULL, 0x10000ULL);
+            scarlett::cpu::RecordRecentHleCall("api-ms-win-crt-runtime-l1-1-0.dll", "_initterm");
+            scarlett::cpu::RecordRecentHleCall("fake_unimpl.dll", "MissingFaultTrigger", true);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            auto* bad_ptr = reinterpret_cast<volatile uint64_t*>(0x0000000000001234ULL);
+            *bad_ptr = 0xDEADBEEFULL;
+            ::_exit(0);
+        }
+        ::close(pipefd[1]);
+        std::string fault_log;
+        char pipe_buf[512];
+        for (;;) {
+            const ssize_t n = ::read(pipefd[0], pipe_buf, sizeof(pipe_buf));
+            if (n <= 0) break;
+            fault_log.append(pipe_buf, static_cast<size_t>(n));
+        }
+        ::close(pipefd[0]);
+        int fault_status = 0;
+        assert(::waitpid(fault_pid, &fault_status, 0) == fault_pid);
+        assert(WIFEXITED(fault_status) && WEXITSTATUS(fault_status) == (128 + SIGSEGV));
+        assert(fault_log.find("[GUEST FAULT DIAGNOSTIC]") != std::string::npos);
+        assert(fault_log.find("SIGSEGV") != std::string::npos);
+        assert(fault_log.find("Fault Addr : 0x0000000000001234") != std::string::npos);
+        assert(fault_log.find("fake_unimpl.dll!MissingFaultTrigger [STUB]") != std::string::npos);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 17 UCRT/VCRUNTIME140/Win32/XMem/SigSegvReporter (Fmt='%s', WideFmt='42:Boot', CtorSum=%d, FaultChildExit=%d) Verified.\n\n",
+                     fmt_narrow,
+                     CtorState::CtorSum(),
+                     WEXITSTATUS(fault_status));
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");

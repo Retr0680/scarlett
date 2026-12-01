@@ -12,19 +12,25 @@ namespace scarlett::kernelx {
 namespace {
 
 enum class WaitableKind : uint8_t {
-    Event  = 1,
-    Thread = 2
+    Event     = 1,
+    Thread    = 2,
+    Semaphore = 3,
+    Mutex     = 4
 };
 
 struct WaitableObject {
-    WaitableKind           kind         = WaitableKind::Event;
-    bool                   manual_reset = false;
-    bool                   signaled     = false;
-    bool                   finished     = false;
-    bool                   suspended    = false;
-    DWORD                  exit_code    = STILL_ACTIVE;
-    DWORD                  tid          = 0;
-    uint32_t               suspend_cnt  = 0;
+    WaitableKind           kind           = WaitableKind::Event;
+    bool                   manual_reset   = false;
+    bool                   signaled       = false;
+    bool                   finished       = false;
+    bool                   suspended      = false;
+    DWORD                  exit_code      = STILL_ACTIVE;
+    DWORD                  tid            = 0;
+    uint32_t               suspend_cnt    = 0;
+    LONG                   sem_count      = 0;
+    LONG                   sem_max        = 1;
+    DWORD                  owner_tid      = 0;
+    uint32_t               mutex_depth    = 0;
     std::function<DWORD()> thread_fn;
     std::thread            worker;
 };
@@ -67,12 +73,24 @@ bool IsSignaledLocked(const WaitableObject& obj) noexcept {
     if (obj.kind == WaitableKind::Event) {
         return obj.signaled;
     }
+    if (obj.kind == WaitableKind::Semaphore) {
+        return obj.sem_count > 0;
+    }
+    if (obj.kind == WaitableKind::Mutex) {
+        const DWORD self_tid = GetCurrentThreadId();
+        return obj.owner_tid == 0U || obj.owner_tid == self_tid;
+    }
     return obj.finished;
 }
 
 void ConsumeSignalLocked(WaitableObject& obj) noexcept {
     if (obj.kind == WaitableKind::Event && !obj.manual_reset) {
         obj.signaled = false;
+    } else if (obj.kind == WaitableKind::Semaphore && obj.sem_count > 0) {
+        --obj.sem_count;
+    } else if (obj.kind == WaitableKind::Mutex) {
+        obj.owner_tid = GetCurrentThreadId();
+        ++obj.mutex_depth;
     }
 }
 
@@ -188,6 +206,104 @@ BOOL SCARLETT_MS_ABI HLE_ResetEvent(HANDLE hEvent) noexcept {
         return FALSE;
     }
     it->second->signaled = false;
+    return TRUE;
+}
+
+HANDLE SCARLETT_MS_ABI HLE_CreateSemaphoreW(
+    LPSECURITY_ATTRIBUTES /*lpSemaphoreAttributes*/,
+    LONG lInitialCount,
+    LONG lMaximumCount,
+    LPCWSTR /*lpName*/) noexcept {
+    if (lMaximumCount <= 0 || lInitialCount < 0 || lInitialCount > lMaximumCount) {
+        return nullptr;
+    }
+    auto obj = std::make_shared<WaitableObject>();
+    obj->kind      = WaitableKind::Semaphore;
+    obj->sem_count = lInitialCount;
+    obj->sem_max   = lMaximumCount;
+
+    auto& reg = GetWaitableRegistry();
+    std::scoped_lock lock(reg.mtx);
+    HANDLE h = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(reg.next_handle));
+    reg.next_handle += 8ULL;
+    reg.handles.emplace(h, std::move(obj));
+    return h;
+}
+
+HANDLE SCARLETT_MS_ABI HLE_CreateSemaphoreExW(
+    LPSECURITY_ATTRIBUTES lpSemaphoreAttributes,
+    LONG lInitialCount,
+    LONG lMaximumCount,
+    LPCWSTR lpName,
+    DWORD /*dwFlags*/,
+    DWORD /*dwDesiredAccess*/) noexcept {
+    return HLE_CreateSemaphoreW(lpSemaphoreAttributes, lInitialCount, lMaximumCount, lpName);
+}
+
+BOOL SCARLETT_MS_ABI HLE_ReleaseSemaphore(
+    HANDLE hSemaphore,
+    LONG lReleaseCount,
+    LONG* lpPreviousCount) noexcept {
+    if (!hSemaphore || hSemaphore == INVALID_HANDLE_VALUE || lReleaseCount <= 0) {
+        return FALSE;
+    }
+    auto& reg = GetWaitableRegistry();
+    {
+        std::scoped_lock lock(reg.mtx);
+        auto it = reg.handles.find(hSemaphore);
+        if (it == reg.handles.end() || it->second->kind != WaitableKind::Semaphore) {
+            return FALSE;
+        }
+        auto& obj = *it->second;
+        if (obj.sem_count + lReleaseCount > obj.sem_max) {
+            return FALSE;
+        }
+        if (lpPreviousCount) *lpPreviousCount = obj.sem_count;
+        obj.sem_count += lReleaseCount;
+    }
+    reg.cv.notify_all();
+    return TRUE;
+}
+
+HANDLE SCARLETT_MS_ABI HLE_CreateMutexA(
+    LPSECURITY_ATTRIBUTES /*lpMutexAttributes*/,
+    BOOL bInitialOwner,
+    LPCSTR /*lpName*/) noexcept {
+    auto obj = std::make_shared<WaitableObject>();
+    obj->kind        = WaitableKind::Mutex;
+    obj->owner_tid   = (bInitialOwner != FALSE) ? GetCurrentThreadId() : 0U;
+    obj->mutex_depth = (bInitialOwner != FALSE) ? 1U : 0U;
+
+    auto& reg = GetWaitableRegistry();
+    std::scoped_lock lock(reg.mtx);
+    HANDLE h = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(reg.next_handle));
+    reg.next_handle += 8ULL;
+    reg.handles.emplace(h, std::move(obj));
+    return h;
+}
+
+BOOL SCARLETT_MS_ABI HLE_ReleaseMutex(HANDLE hMutex) noexcept {
+    if (!hMutex || hMutex == INVALID_HANDLE_VALUE) return FALSE;
+    auto& reg = GetWaitableRegistry();
+    bool notify = false;
+    {
+        std::scoped_lock lock(reg.mtx);
+        auto it = reg.handles.find(hMutex);
+        if (it == reg.handles.end() || it->second->kind != WaitableKind::Mutex) {
+            return FALSE;
+        }
+        auto& obj = *it->second;
+        const DWORD self_tid = GetCurrentThreadId();
+        if (obj.owner_tid != self_tid || obj.mutex_depth == 0U) {
+            return FALSE;
+        }
+        --obj.mutex_depth;
+        if (obj.mutex_depth == 0U) {
+            obj.owner_tid = 0U;
+            notify = true;
+        }
+    }
+    if (notify) reg.cv.notify_all();
     return TRUE;
 }
 

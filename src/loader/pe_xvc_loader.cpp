@@ -1,4 +1,5 @@
 #include "scarlett/loader/pe_xvc_loader.hpp"
+#include "scarlett/cpu/guest_thread_bridge.hpp"
 #include "scarlett/kernelx/kernelx_mvp.hpp"
 #include "scarlett/xstorage/virtual_volume_router.hpp"
 #include <algorithm>
@@ -156,6 +157,7 @@ extern "C" uint64_t SCARLETT_MS_ABI UnresolvedImportBridge(uint32_t idx) {
     if (idx < st.unresolved.size()) {
         auto& rec = st.unresolved[idx];
         ++rec.call_count;
+        scarlett::cpu::RecordRecentHleCall(rec.module_name, rec.symbol_name, true);
         if (rec.call_count <= 5ULL) {
             std::fprintf(stderr,
                          "[UNRESOLVED_IMPORT_CALL #%llu] %s!%s -> Safe-return 0 (S_OK).\n",
@@ -274,7 +276,15 @@ void EnsureBuiltinHleModulesRegisteredLocked(LoaderGlobalState& st, const std::u
         "gameinput.dll",
         "xaudio2_9.dll",
         "mmdevapi.dll",
-        "xg_x.dll"
+        "xg_x.dll",
+        "xmem.dll",
+        "vcruntime140.dll",
+        "ucrtbase.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll"
     };
     for (const char* dll : kBuiltinDlls) {
         RegisterModuleLocked(st, dll, 0ULL, 0U, false, true);
@@ -541,6 +551,9 @@ bool PeXvcLoader::LoadFromMemory(
             !is_dll,
             false,
             &out_image.exports);
+        if (!is_dll) {
+            scarlett::cpu::SetActiveGuestImageBase(out_image.mapped_base, out_image.size_of_image);
+        }
     }
 
     std::fprintf(stdout, "[PE_XVC] Mapped %s Image @ 0x%012llX (Entry=0x%012llX, Sections=%zu, Relocs=%u, Imports=%u, Stubbed=%u)\n",
@@ -617,6 +630,12 @@ void* PeXvcLoader::GetLoadedModuleHandle(std::string_view module_name) const {
         if (m.module_name == norm || m.module_name == with_dll) {
             return m.handle;
         }
+    }
+    if (with_dll.rfind("api-ms-win-", 0) == 0 ||
+        with_dll.rfind("ext-ms-win-", 0) == 0 ||
+        with_dll == "vcruntime140_1.dll") {
+        RegisterModuleLocked(st, with_dll, 0ULL, 0U, false, true);
+        return st.modules.back().handle;
     }
     return nullptr;
 }

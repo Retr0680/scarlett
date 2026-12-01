@@ -31,6 +31,32 @@ HANDLE SCARLETT_MS_ABI HLE_CreateEventW(
 BOOL SCARLETT_MS_ABI HLE_SetEvent(HANDLE hEvent) noexcept;
 BOOL SCARLETT_MS_ABI HLE_ResetEvent(HANDLE hEvent) noexcept;
 
+HANDLE SCARLETT_MS_ABI HLE_CreateSemaphoreW(
+    LPSECURITY_ATTRIBUTES lpSemaphoreAttributes,
+    LONG lInitialCount,
+    LONG lMaximumCount,
+    LPCWSTR lpName) noexcept;
+
+HANDLE SCARLETT_MS_ABI HLE_CreateSemaphoreExW(
+    LPSECURITY_ATTRIBUTES lpSemaphoreAttributes,
+    LONG lInitialCount,
+    LONG lMaximumCount,
+    LPCWSTR lpName,
+    DWORD dwFlags,
+    DWORD dwDesiredAccess) noexcept;
+
+BOOL SCARLETT_MS_ABI HLE_ReleaseSemaphore(
+    HANDLE hSemaphore,
+    LONG lReleaseCount,
+    LONG* lpPreviousCount) noexcept;
+
+HANDLE SCARLETT_MS_ABI HLE_CreateMutexA(
+    LPSECURITY_ATTRIBUTES lpMutexAttributes,
+    BOOL bInitialOwner,
+    LPCSTR lpName) noexcept;
+
+BOOL SCARLETT_MS_ABI HLE_ReleaseMutex(HANDLE hMutex) noexcept;
+
 DWORD SCARLETT_MS_ABI HLE_WaitForSingleObject(
     HANDLE hHandle,
     DWORD dwMilliseconds) noexcept;

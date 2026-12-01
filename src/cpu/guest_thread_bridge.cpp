@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -14,6 +15,7 @@
 #include <sys/syscall.h>
 #include <thread>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -1835,6 +1837,163 @@ extern "C" __attribute__((ms_abi)) void HleMsAbi_RaiseException(
                  dwExceptionCode, dwExceptionFlags, nNumberOfArguments);
 }
 
+namespace {
+
+constexpr size_t kFaultTraceSlots = 8U;
+constexpr size_t kFaultTraceLen   = 96U;
+
+struct RecentImportTraceRing {
+    char                  slots[kFaultTraceSlots][kFaultTraceLen]{};
+    std::atomic<uint32_t> write_idx{0U};
+};
+
+RecentImportTraceRing     g_recent_hle_ring{};
+std::atomic<uint64_t>     g_guest_img_base{0ULL};
+std::atomic<uint64_t>     g_guest_img_size{0ULL};
+std::mutex                g_fault_sig_mtx;
+uint32_t                  g_fault_handler_depth = 0U;
+struct sigaction          g_prev_sigsegv{};
+struct sigaction          g_prev_sigill{};
+
+void SafeWriteStr(const char* s) noexcept {
+    if (!s) return;
+    size_t n = 0U;
+    while (s[n] != '\0') ++n;
+    if (n > 0U) {
+        const ssize_t ignored = ::write(STDERR_FILENO, s, n);
+        (void)ignored;
+    }
+}
+
+void SafeWriteHex64(uint64_t val) noexcept {
+    char buf[19];
+    buf[0] = '0';
+    buf[1] = 'x';
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    for (int i = 0; i < 16; ++i) {
+        buf[2 + i] = kHex[(val >> ((15 - i) * 4)) & 0xFU];
+    }
+    buf[18] = '\0';
+    SafeWriteStr(buf);
+}
+
+void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
+    SafeWriteStr("\n================ [GUEST FAULT DIAGNOSTIC] ================\n");
+    SafeWriteStr("Signal     : ");
+    if (sig == SIGSEGV) SafeWriteStr("SIGSEGV\n");
+    else if (sig == SIGILL) SafeWriteStr("SIGILL\n");
+    else SafeWriteStr("UNKNOWN\n");
+
+    const uint64_t img_base = g_guest_img_base.load(std::memory_order_relaxed);
+    const uint64_t img_size = g_guest_img_size.load(std::memory_order_relaxed);
+    const uint64_t fault_addr = info ? reinterpret_cast<uint64_t>(info->si_addr) : 0ULL;
+
+    uint64_t rip = 0, rsp = 0, rax = 0, rcx = 0, rdx = 0, r8 = 0, r9 = 0;
+#if defined(__linux__) && defined(__x86_64__)
+    if (const auto* uc = static_cast<const ucontext_t*>(uctx)) {
+        rip = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RIP]);
+        rsp = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RSP]);
+        rax = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RAX]);
+        rcx = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RCX]);
+        rdx = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RDX]);
+        r8  = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_R8]);
+        r9  = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_R9]);
+    }
+#else
+    (void)uctx;
+#endif
+
+    SafeWriteStr("ImageBase  : "); SafeWriteHex64(img_base); SafeWriteStr("\n");
+    SafeWriteStr("Fault RIP  : "); SafeWriteHex64(rip);
+    if (img_base != 0ULL && rip >= img_base && (img_size == 0ULL || rip < img_base + img_size)) {
+        SafeWriteStr(" (RVA +");
+        SafeWriteHex64(rip - img_base);
+        SafeWriteStr(")");
+    }
+    SafeWriteStr("\n");
+    SafeWriteStr("Fault Addr : "); SafeWriteHex64(fault_addr); SafeWriteStr("\n");
+    SafeWriteStr("RSP        : "); SafeWriteHex64(rsp);
+    SafeWriteStr("  RAX : "); SafeWriteHex64(rax); SafeWriteStr("\n");
+    SafeWriteStr("RCX        : "); SafeWriteHex64(rcx);
+    SafeWriteStr("  RDX : "); SafeWriteHex64(rdx); SafeWriteStr("\n");
+    SafeWriteStr("R8         : "); SafeWriteHex64(r8);
+    SafeWriteStr("  R9  : "); SafeWriteHex64(r9); SafeWriteStr("\n");
+
+    SafeWriteStr("Last 8 HLE / stubbed imports:\n");
+    const uint32_t cur = g_recent_hle_ring.write_idx.load(std::memory_order_acquire);
+    const uint32_t count = (cur < kFaultTraceSlots) ? cur : static_cast<uint32_t>(kFaultTraceSlots);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t slot = (cur - 1U - i) % static_cast<uint32_t>(kFaultTraceSlots);
+        SafeWriteStr("  - ");
+        SafeWriteStr(g_recent_hle_ring.slots[slot]);
+        SafeWriteStr("\n");
+    }
+    SafeWriteStr("==========================================================\n");
+    ::_exit(128 + sig);
+}
+
+} // namespace
+
+void SetActiveGuestImageBase(uint64_t image_base, uint64_t image_size) noexcept {
+    if (image_base != 0ULL) {
+        g_guest_img_base.store(image_base, std::memory_order_release);
+        g_guest_img_size.store(image_size, std::memory_order_release);
+    }
+}
+
+void RecordRecentHleCall(std::string_view dll_name, std::string_view symbol_name, bool is_stub) noexcept {
+    const uint32_t idx = g_recent_hle_ring.write_idx.fetch_add(1U, std::memory_order_acq_rel) %
+                         static_cast<uint32_t>(kFaultTraceSlots);
+    char* dst = g_recent_hle_ring.slots[idx];
+    size_t pos = 0U;
+    auto append = [&](std::string_view s) {
+        for (char c : s) {
+            if (pos + 1U >= kFaultTraceLen) break;
+            dst[pos++] = c;
+        }
+    };
+    append(dll_name);
+    append("!");
+    append(symbol_name);
+    if (is_stub) append(" [STUB]");
+    dst[pos] = '\0';
+}
+
+void InstallGuestFaultHandlers() noexcept {
+    std::scoped_lock lock(g_fault_sig_mtx);
+    if (g_fault_handler_depth == 0U) {
+        struct sigaction sa{};
+        sigemptyset(&sa.sa_mask);
+        sa.sa_sigaction = &GuestFaultSignalHandler;
+        sa.sa_flags     = SA_SIGINFO | SA_RESETHAND;
+        (void)::sigaction(SIGSEGV, &sa, &g_prev_sigsegv);
+        (void)::sigaction(SIGILL, &sa, &g_prev_sigill);
+    }
+    ++g_fault_handler_depth;
+}
+
+void UninstallGuestFaultHandlers() noexcept {
+    std::scoped_lock lock(g_fault_sig_mtx);
+    if (g_fault_handler_depth == 0U) return;
+    --g_fault_handler_depth;
+    if (g_fault_handler_depth == 0U) {
+        (void)::sigaction(SIGSEGV, &g_prev_sigsegv, nullptr);
+        (void)::sigaction(SIGILL, &g_prev_sigill, nullptr);
+    }
+}
+
+std::vector<std::string> GetRecentHleCallsSnapshot() noexcept {
+    std::vector<std::string> out;
+    const uint32_t cur = g_recent_hle_ring.write_idx.load(std::memory_order_acquire);
+    const uint32_t count = (cur < kFaultTraceSlots) ? cur : static_cast<uint32_t>(kFaultTraceSlots);
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t slot = (cur - 1U - i) % static_cast<uint32_t>(kFaultTraceSlots);
+        out.emplace_back(g_recent_hle_ring.slots[slot]);
+    }
+    return out;
+}
+
 GuestThreadContext::GuestThreadContext(uint64_t thread_arena_base, scarlett::gx12::Gx12Context* gx12_ctx)
     : arena_base_(thread_arena_base), gx12_ctx_(gx12_ctx) {}
 
@@ -1903,6 +2062,15 @@ bool GuestThreadContext::InitializeThreadEnvironment() {
 
 uint64_t GuestThreadContext::ExecuteEntryPoint(uint64_t entry_point_va, uint64_t hinstance_va) {
     if (!env_ready_ || entry_point_va == 0) return 0;
+
+    if (hinstance_va != 0ULL && g_guest_img_base.load(std::memory_order_relaxed) == 0ULL) {
+        SetActiveGuestImageBase(hinstance_va, 0ULL);
+    }
+
+    struct FaultHandlerGuard {
+        FaultHandlerGuard() noexcept { InstallGuestFaultHandlers(); }
+        ~FaultHandlerGuard() noexcept { UninstallGuestFaultHandlers(); }
+    } fault_guard;
 
     uint64_t prev_gs = 0;
     syscall(SYS_arch_prctl, ARCH_GET_GS, &prev_gs);

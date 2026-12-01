@@ -250,11 +250,14 @@ int main(int argc, char** argv) {
         image.imports_resolved,
         image.unresolved_count);
 
-    // 10. Execute Guest EntryPoint (`ms_abi` + GS TEB swap)
+    // 10. Execute Guest EntryPoint (`ms_abi` + GS TEB swap + SIGSEGV/SIGILL fault guard)
     std::fprintf(stdout, "[BOOT] Jumping to Guest EntryPoint...\n\n");
     std::fflush(stdout);
 
+    scarlett::cpu::SetActiveGuestImageBase(image.mapped_base, image.size_of_image);
+    scarlett::cpu::InstallGuestFaultHandlers();
     const uint64_t guest_exit = guest_thread.ExecuteEntryPoint(image.entry_point_va, image.mapped_base);
+    scarlett::cpu::UninstallGuestFaultHandlers();
     const int exit_code = static_cast<int>(static_cast<uint32_t>(guest_exit));
 
     std::fprintf(stdout, "\n[BOOT] Guest returned cleanly with exit code: %d (0x%llX)\n",

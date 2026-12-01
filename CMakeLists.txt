@@ -71,6 +71,7 @@ add_library(scarlett_runtime STATIC
     src/diag/cache_sync.cpp
     src/kernelx/kernelx_mvp.cpp
     src/kernelx/sync_primitives.cpp
+    src/kernelx/ucrt_win32_hle.cpp
     src/kernelx/registry_spoof.cpp
     src/kernelx/topology.cpp
     src/kernelx/memory_tracker.cpp
