@@ -194,6 +194,22 @@ HRESULT DispatchApiVtableSlot(
             *reinterpret_cast<uint32_t*>(a1) = scarlett::kernelx::HLE_XSystemGetDeviceType();
             return S_OK;
         }
+        if (a2 >= 16ULL && a2 <= 512ULL && IsWritableGuestRange(a1, static_cast<size_t>(a2))) {
+            static constexpr char kDefaultIdStr[] = "00000000.00000000.00000000.00000000.00";
+            const size_t max_chars = static_cast<size_t>(a2) - 1U;
+            const size_t copy_len = std::min(max_chars, sizeof(kDefaultIdStr) - 1U);
+            auto* dst = reinterpret_cast<char*>(a1);
+            std::memcpy(dst, kDefaultIdStr, copy_len);
+            dst[copy_len] = '\0';
+            const size_t written_len = copy_len + 1U;
+            if (IsWritableOutQword(a3)) {
+                *reinterpret_cast<size_t*>(a3) = written_len;
+            }
+            std::fprintf(stdout,
+                         "[XGR] QueryApiImpl(%s, Slot=%u) populated string=\"%s\" (len=%zu)\n",
+                         obj->guid_str.c_str(), slot, dst, written_len);
+            return S_OK;
+        }
         const uint64_t args[4] = {a1, a2, a3, a4};
         for (size_t i = 0; i < 4U; ++i) {
             const bool guest_only = (i == 3U);

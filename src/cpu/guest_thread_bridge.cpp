@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <sys/mman.h>
@@ -1932,11 +1933,22 @@ struct RecentImportTraceRing {
 RecentImportTraceRing     g_recent_hle_ring{};
 std::atomic<uint64_t>     g_guest_img_base{0ULL};
 std::atomic<uint64_t>     g_guest_img_size{0ULL};
+std::atomic<bool>         g_guest_trap_continue{false};
+std::atomic<bool>         g_env_trap_continue{false};
+std::atomic<uint64_t>     g_last_trap_rip{0ULL};
+std::atomic<uint32_t>     g_last_trap_hits{0U};
 std::mutex                g_fault_sig_mtx;
 uint32_t                  g_fault_handler_depth = 0U;
 struct sigaction          g_prev_sigsegv{};
 struct sigaction          g_prev_sigill{};
 struct sigaction          g_prev_sigtrap{};
+
+constexpr uint32_t kMaxConsecutiveTrapsSameRip = 64U;
+
+bool IsTrapContinuationEnabled() noexcept {
+    return g_guest_trap_continue.load(std::memory_order_acquire) ||
+           g_env_trap_continue.load(std::memory_order_acquire);
+}
 
 void SafeWriteStr(const char* s) noexcept {
     if (!s) return;
@@ -1961,6 +1973,72 @@ void SafeWriteHex64(uint64_t val) noexcept {
 }
 
 void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
+    const uint64_t img_base = g_guest_img_base.load(std::memory_order_relaxed);
+    const uint64_t img_size = g_guest_img_size.load(std::memory_order_relaxed);
+    const uint64_t fault_addr = info ? reinterpret_cast<uint64_t>(info->si_addr) : 0ULL;
+
+    uint64_t rip = 0, rsp = 0, rax = 0, rcx = 0, rdx = 0, r8 = 0, r9 = 0;
+    uint64_t resume_rip = 0ULL;
+#if defined(__linux__) && defined(__x86_64__)
+    auto* uc = static_cast<ucontext_t*>(uctx);
+    if (uc) {
+        const uint64_t raw_rip = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RIP]);
+        rip = raw_rip;
+        rsp = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RSP]);
+        rax = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RAX]);
+        rcx = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RCX]);
+        rdx = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RDX]);
+        r8  = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_R8]);
+        r9  = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_R9]);
+        if (sig == SIGTRAP && raw_rip >= 0x10000ULL && (!info || info->si_code > 0)) {
+            const auto* code = reinterpret_cast<const uint8_t*>(raw_rip);
+            if (code[-1] == 0xCCU) {
+                rip        = raw_rip - 1ULL; // Point Fault RIP directly at int3 (0xCC)
+                resume_rip = raw_rip;        // #BP trap RIP already points past 0xCC
+            } else if (code[0] == 0xCCU) {
+                rip        = raw_rip;
+                resume_rip = raw_rip + 1ULL;
+            }
+        }
+    }
+#else
+    (void)uctx;
+#endif
+
+    uint32_t consecutive_same_rip_hits = 0U;
+    if (sig == SIGTRAP && resume_rip != 0ULL && IsTrapContinuationEnabled()) {
+        const uint64_t prev_rip = g_last_trap_rip.exchange(rip, std::memory_order_acq_rel);
+        if (prev_rip == rip) {
+            consecutive_same_rip_hits = g_last_trap_hits.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+        } else {
+            g_last_trap_hits.store(1U, std::memory_order_release);
+            consecutive_same_rip_hits = 1U;
+        }
+
+        if (consecutive_same_rip_hits <= kMaxConsecutiveTrapsSameRip) {
+            const uint32_t hits = consecutive_same_rip_hits;
+            if (hits <= 4U || (hits & (hits - 1U)) == 0U) {
+                SafeWriteStr("[GUEST_TRAP] Resuming past int3 at RIP=");
+                SafeWriteHex64(rip);
+                if (img_base != 0ULL && rip >= img_base && (img_size == 0ULL || rip < img_base + img_size)) {
+                    SafeWriteStr(" (RVA +");
+                    SafeWriteHex64(rip - img_base);
+                    SafeWriteStr(")");
+                }
+                SafeWriteStr(", RAX="); SafeWriteHex64(rax);
+                SafeWriteStr(", RCX="); SafeWriteHex64(rcx);
+                SafeWriteStr(", RDX="); SafeWriteHex64(rdx);
+                SafeWriteStr("\n");
+            }
+#if defined(__linux__) && defined(__x86_64__)
+            if (uc) {
+                uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(resume_rip);
+                return;
+            }
+#endif
+        }
+    }
+
     SafeWriteStr("\n================ [GUEST FAULT DIAGNOSTIC] ================\n");
     SafeWriteStr("Signal     : ");
     if (sig == SIGSEGV) SafeWriteStr("SIGSEGV\n");
@@ -1968,28 +2046,9 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
     else if (sig == SIGTRAP) SafeWriteStr("SIGTRAP\n");
     else SafeWriteStr("UNKNOWN\n");
 
-    const uint64_t img_base = g_guest_img_base.load(std::memory_order_relaxed);
-    const uint64_t img_size = g_guest_img_size.load(std::memory_order_relaxed);
-    const uint64_t fault_addr = info ? reinterpret_cast<uint64_t>(info->si_addr) : 0ULL;
-
-    uint64_t rip = 0, rsp = 0, rax = 0, rcx = 0, rdx = 0, r8 = 0, r9 = 0;
-#if defined(__linux__) && defined(__x86_64__)
-    if (const auto* uc = static_cast<const ucontext_t*>(uctx)) {
-        rip = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RIP]);
-        rsp = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RSP]);
-        rax = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RAX]);
-        rcx = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RCX]);
-        rdx = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RDX]);
-        r8  = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_R8]);
-        r9  = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_R9]);
-        if (sig == SIGTRAP && rip >= 0x10000ULL &&
-            reinterpret_cast<const uint8_t*>(rip)[-1] == 0xCCU) {
-            --rip; // Point Fault RIP directly at the int3 (0xCC) instruction
-        }
+    if (sig == SIGTRAP && consecutive_same_rip_hits > kMaxConsecutiveTrapsSameRip) {
+        SafeWriteStr("TrapGuard  : Aborting after >64 consecutive SIGTRAP hits at identical RIP.\n");
     }
-#else
-    (void)uctx;
-#endif
 
     SafeWriteStr("ImageBase  : "); SafeWriteHex64(img_base); SafeWriteStr("\n");
     SafeWriteStr("Fault RIP  : "); SafeWriteHex64(rip);
@@ -2029,6 +2088,12 @@ void SetActiveGuestImageBase(uint64_t image_base, uint64_t image_size) noexcept 
     }
 }
 
+void SetGuestTrapContinuationEnabled(bool enabled) noexcept {
+    g_guest_trap_continue.store(enabled, std::memory_order_release);
+    g_last_trap_rip.store(0ULL, std::memory_order_release);
+    g_last_trap_hits.store(0U, std::memory_order_release);
+}
+
 void RecordRecentHleCall(std::string_view dll_name, std::string_view symbol_name, bool is_stub) noexcept {
     const uint32_t idx = g_recent_hle_ring.write_idx.fetch_add(1U, std::memory_order_acq_rel) %
                          static_cast<uint32_t>(kFaultTraceSlots);
@@ -2049,14 +2114,25 @@ void RecordRecentHleCall(std::string_view dll_name, std::string_view symbol_name
 
 void InstallGuestFaultHandlers() noexcept {
     std::scoped_lock lock(g_fault_sig_mtx);
+    const char* env_trap = std::getenv("SCARLETT_CONTINUE_ON_TRAP");
+    g_env_trap_continue.store(env_trap && env_trap[0] == '1' && env_trap[1] == '\0',
+                              std::memory_order_release);
     if (g_fault_handler_depth == 0U) {
-        struct sigaction sa{};
-        sigemptyset(&sa.sa_mask);
-        sa.sa_sigaction = &GuestFaultSignalHandler;
-        sa.sa_flags     = SA_SIGINFO | SA_RESETHAND;
-        (void)::sigaction(SIGSEGV, &sa, &g_prev_sigsegv);
-        (void)::sigaction(SIGILL, &sa, &g_prev_sigill);
-        (void)::sigaction(SIGTRAP, &sa, &g_prev_sigtrap);
+        g_last_trap_rip.store(0ULL, std::memory_order_release);
+        g_last_trap_hits.store(0U, std::memory_order_release);
+
+        struct sigaction sa_fatal{};
+        sigemptyset(&sa_fatal.sa_mask);
+        sa_fatal.sa_sigaction = &GuestFaultSignalHandler;
+        sa_fatal.sa_flags     = SA_SIGINFO | SA_RESETHAND;
+        (void)::sigaction(SIGSEGV, &sa_fatal, &g_prev_sigsegv);
+        (void)::sigaction(SIGILL, &sa_fatal, &g_prev_sigill);
+
+        struct sigaction sa_trap{};
+        sigemptyset(&sa_trap.sa_mask);
+        sa_trap.sa_sigaction = &GuestFaultSignalHandler;
+        sa_trap.sa_flags     = SA_SIGINFO | SA_RESTART;
+        (void)::sigaction(SIGTRAP, &sa_trap, &g_prev_sigtrap);
     }
     ++g_fault_handler_depth;
 }
@@ -2066,6 +2142,9 @@ void UninstallGuestFaultHandlers() noexcept {
     if (g_fault_handler_depth == 0U) return;
     --g_fault_handler_depth;
     if (g_fault_handler_depth == 0U) {
+        g_env_trap_continue.store(false, std::memory_order_release);
+        g_last_trap_rip.store(0ULL, std::memory_order_release);
+        g_last_trap_hits.store(0U, std::memory_order_release);
         (void)::sigaction(SIGSEGV, &g_prev_sigsegv, nullptr);
         (void)::sigaction(SIGILL, &g_prev_sigill, nullptr);
         (void)::sigaction(SIGTRAP, &g_prev_sigtrap, nullptr);

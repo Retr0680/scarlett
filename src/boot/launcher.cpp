@@ -262,9 +262,11 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
 
     scarlett::cpu::SetActiveGuestImageBase(image.mapped_base, image.size_of_image);
+    scarlett::cpu::SetGuestTrapContinuationEnabled(allow_unresolved_imports);
     scarlett::cpu::InstallGuestFaultHandlers();
     const uint64_t guest_exit = guest_thread.ExecuteEntryPoint(image.entry_point_va, image.mapped_base);
     scarlett::cpu::UninstallGuestFaultHandlers();
+    scarlett::cpu::SetGuestTrapContinuationEnabled(false);
     const int exit_code = static_cast<int>(static_cast<uint32_t>(guest_exit));
 
     std::fprintf(stdout, "\n[BOOT] Guest returned cleanly with exit code: %d (0x%llX)\n",

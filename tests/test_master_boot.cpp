@@ -28,10 +28,12 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <csignal>
 #include <filesystem>
 #include <string>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -3311,9 +3313,9 @@ int main() {
         void* sys_iface = nullptr;
         assert(pfn_query_api(&kSysApiGuid, &kSysApiRiid, &sys_iface) == S_OK && sys_iface != nullptr);
         void* const* sys_vt = *reinterpret_cast<void* const* const*>(sys_iface);
-        auto* pfn_sys_slot15 = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, uint64_t*)>(sys_vt[15]);
+        auto* pfn_sys_slot15 = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, uint64_t*, size_t, uint64_t*)>(sys_vt[15]);
         uint64_t out_handle = 0ULL;
-        const HRESULT hr_sys15 = pfn_sys_slot15(sys_iface, &out_handle);
+        const HRESULT hr_sys15 = pfn_sys_slot15(sys_iface, &out_handle, 0U, nullptr);
         assert(hr_sys15 == S_OK);
         assert(out_handle == 0x000000010000100FULL);
         (void)hr_tq;
@@ -3323,6 +3325,133 @@ int main() {
                      "[TEST] Stage 26 QueryApiImpl Out-Params (Queue=%p, SysSlot15=0x%012llX) Verified.\n\n",
                      static_cast<void*>(q_out),
                      static_cast<unsigned long long>(out_handle));
+    }
+
+    // =========================================================================
+    // STAGE 27: 64 GB Default Commit Cap & String-Buffer Safe Detection in Slot=15
+    // =========================================================================
+    {
+        using namespace scarlett::kernelx;
+
+        // 1. Default commit budget == 64 GB and multi-GB + 0x20003000 allocations succeed lazily
+        assert(GetMaxCommitBudgetBytes() == 65536ULL * 1024ULL * 1024ULL);
+        void* heap_multi_gb = HLE_XMemVirtualAlloc(
+            nullptr, 5ULL * 1024ULL * 1024ULL * 1024ULL, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        assert(heap_multi_gb != nullptr);
+        volatile uint32_t* p_gb = static_cast<volatile uint32_t*>(heap_multi_gb);
+        *p_gb = 0x51525354U;
+        assert(*p_gb == 0x51525354U);
+
+        void* heap_xmem_flag = HLE_XMemVirtualAlloc(nullptr, 0x20003000ULL, MEM_COMMIT | MEM_RESERVE, 0x183U);
+        assert(heap_xmem_flag != nullptr);
+        volatile uint32_t* p_xf = static_cast<volatile uint32_t*>(heap_xmem_flag);
+        *p_xf = 0x1234ABCDU;
+        assert(*p_xf == 0x1234ABCDU);
+
+        assert(HLE_VirtualFree(heap_xmem_flag, 0U, MEM_RELEASE) == TRUE);
+        assert(HLE_VirtualFree(heap_multi_gb, 0U, MEM_RELEASE) == TRUE);
+
+        // 2. {37E56907-2F10-41E8-B72F-36EDB185331A} Slot=15 string buffer detection
+        const HMODULE xgr_mod = HLE_LoadLibraryExW(u"xgameruntime.dll", nullptr, 0x800U);
+        auto* pfn_query_api = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(const GUID*, const GUID*, void**)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "QueryApiImpl"));
+        assert(pfn_query_api != nullptr);
+
+        constexpr GUID kSysApiGuid{0x37E56907, 0x2F10, 0x41E8, {0xB7, 0x2F, 0x36, 0xED, 0xB1, 0x85, 0x33, 0x1A}};
+        constexpr GUID kSysApiRiid{0xBF2346B2, 0x39AF, 0x4658, {0xB5, 0xEA, 0x44, 0x71, 0x3C, 0x7E, 0x83, 0xB3}};
+        void* sys_iface = nullptr;
+        assert(pfn_query_api(&kSysApiGuid, &kSysApiRiid, &sys_iface) == S_OK && sys_iface != nullptr);
+        void* const* sys_vt = *reinterpret_cast<void* const* const*>(sys_iface);
+        auto* pfn_sys_str = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, char*, size_t, size_t*)>(sys_vt[15]);
+
+        char id_buf[0x31]{};
+        size_t id_used = 0U;
+        const HRESULT hr_str = pfn_sys_str(sys_iface, id_buf, sizeof(id_buf), &id_used);
+        assert(hr_str == S_OK);
+        assert(id_used > 0U && id_used <= sizeof(id_buf));
+        assert(std::strcmp(id_buf, "00000000.00000000.00000000.00000000.00") == 0);
+        (void)hr_str;
+
+        // 3. Resumable SIGTRAP (int3) continuation & >64-repeat infinite-trap guard
+        // Case A: int3 followed by `mov eax, 42; ret` resumes cleanly under SCARLETT_CONTINUE_ON_TRAP=1
+        std::fflush(nullptr);
+        int resume_pipe[2]{-1, -1};
+        assert(::pipe(resume_pipe) == 0);
+        const pid_t resume_pid = ::fork();
+        assert(resume_pid >= 0);
+        if (resume_pid == 0) {
+            ::close(resume_pipe[0]);
+            ::dup2(resume_pipe[1], STDERR_FILENO);
+            ::close(resume_pipe[1]);
+            void* stub = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (stub == MAP_FAILED) ::_exit(200);
+            // int3; mov eax, 42; ret
+            const uint8_t code[7] = {0xCCU, 0xB8U, 0x2AU, 0x00U, 0x00U, 0x00U, 0xC3U};
+            std::memcpy(stub, code, sizeof(code));
+            ::setenv("SCARLETT_CONTINUE_ON_TRAP", "1", 1);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            const int rc = reinterpret_cast<int (*)()>(stub)();
+            scarlett::cpu::UninstallGuestFaultHandlers();
+            ::munmap(stub, 4096U);
+            ::_exit(rc);
+        }
+        ::close(resume_pipe[1]);
+        std::string resume_log;
+        {
+            char chunk[256]{};
+            for (;;) {
+                const ssize_t n = ::read(resume_pipe[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                resume_log.append(chunk, static_cast<size_t>(n));
+            }
+        }
+        ::close(resume_pipe[0]);
+        int resume_status = 0;
+        assert(::waitpid(resume_pid, &resume_status, 0) == resume_pid);
+        assert(WIFEXITED(resume_status) && WEXITSTATUS(resume_status) == 42);
+        assert(resume_log.find("[GUEST_TRAP] Resuming past int3") != std::string::npos);
+
+        // Case B: Tight loop hitting identical RIP > 64 times aborts with 128 + SIGTRAP
+        std::fflush(nullptr);
+        int guard_pipe[2]{-1, -1};
+        assert(::pipe(guard_pipe) == 0);
+        const pid_t guard_pid = ::fork();
+        assert(guard_pid >= 0);
+        if (guard_pid == 0) {
+            ::close(guard_pipe[0]);
+            ::dup2(guard_pipe[1], STDERR_FILENO);
+            ::close(guard_pipe[1]);
+            void* loop_stub = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (loop_stub == MAP_FAILED) ::_exit(201);
+            // int3; jmp $-3
+            const uint8_t loop_code[3] = {0xCCU, 0xEBU, 0xFDU};
+            std::memcpy(loop_stub, loop_code, sizeof(loop_code));
+            ::setenv("SCARLETT_CONTINUE_ON_TRAP", "1", 1);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            reinterpret_cast<void (*)()>(loop_stub)();
+            ::_exit(0);
+        }
+        ::close(guard_pipe[1]);
+        std::string guard_log;
+        {
+            char chunk[512]{};
+            for (;;) {
+                const ssize_t n = ::read(guard_pipe[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                guard_log.append(chunk, static_cast<size_t>(n));
+            }
+        }
+        ::close(guard_pipe[0]);
+        int guard_status = 0;
+        assert(::waitpid(guard_pid, &guard_status, 0) == guard_pid);
+        assert(WIFEXITED(guard_status) && WEXITSTATUS(guard_status) == (128 + SIGTRAP));
+        assert(guard_log.find("TrapGuard") != std::string::npos);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 27 64GB-CommitCap, QueryApiImpl StringBuf (CapMB=65536, Id='%s', Used=%zu) & SIGTRAP Resume/Guard Verified.\n\n",
+                     id_buf, id_used);
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");

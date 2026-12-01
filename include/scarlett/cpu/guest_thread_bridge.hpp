@@ -132,6 +132,7 @@ extern "C" __attribute__((ms_abi)) LPTOP_LEVEL_EXCEPTION_FILTER HleMsAbi_SetUnha
 extern "C" __attribute__((ms_abi)) void    HleMsAbi_RaiseException(
     DWORD dwExceptionCode, DWORD dwExceptionFlags, DWORD nNumberOfArguments, const ULONG_PTR* lpArguments);
 void SetActiveGuestImageBase(uint64_t image_base, uint64_t image_size = 0) noexcept;
+void SetGuestTrapContinuationEnabled(bool enabled) noexcept;
 void RecordRecentHleCall(std::string_view dll_name, std::string_view symbol_name, bool is_stub = false) noexcept;
 void InstallGuestFaultHandlers() noexcept;
 void UninstallGuestFaultHandlers() noexcept;

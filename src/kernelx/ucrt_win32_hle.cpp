@@ -1020,7 +1020,7 @@ constexpr uint64_t kGuestLazyVmBaseVa   = 0x020400000000ULL;
 constexpr uint64_t kGuestLazyVmLimitVa  = 0x020F80000000ULL;
 constexpr uint64_t kArenaRangeStartVa   = 0x020000000000ULL;
 constexpr uint64_t kArenaRangeEndVa     = 0x021000000000ULL;
-constexpr uint64_t kDefaultCommitCapMb  = 8192ULL; // 8 GB default host commit guard
+constexpr uint64_t kDefaultCommitCapMb  = 65536ULL; // 64 GB demand-paged virtual commit cap
 constexpr size_t   kLargeAllocLogThresh = 16ULL * 1024ULL * 1024ULL;
 
 struct LazyVmAllocRecord {
