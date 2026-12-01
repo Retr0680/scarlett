@@ -2825,11 +2825,22 @@ int main() {
     // STAGE 21: GDK xgameruntime.dll XGameRuntimeInitialize* & LoadLibraryExW
     // =========================================================================
     {
-        const HMODULE xgr_mod = scarlett::kernelx::HLE_LoadLibraryExW(u"xgameruntime.dll", nullptr, 0U);
+        const HMODULE xgr_mod = scarlett::kernelx::HLE_LoadLibraryExW(u"xgameruntime.dll", nullptr, 0x800U);
+        const HMODULE xgr_sys32_w = scarlett::kernelx::HLE_LoadLibraryExW(u"C:\\Windows\\System32\\xgameruntime.dll", nullptr, 0x800U);
+        const HMODULE xgr_sys32_a = scarlett::kernelx::HLE_LoadLibraryExA("System32\\xgameruntime.dll", nullptr, 0x800U);
+        const HMODULE xgr_direct_sys32 = scarlett::cpu::HleMsAbi_LoadLibraryW(u"System32\\xgameruntime.dll");
+        const HMODULE xgr_direct_full = scarlett::cpu::HleMsAbi_LoadLibraryW(u"C:\\Windows\\System32\\xgameruntime.dll");
         const HMODULE d3d12xs_mod = scarlett::kernelx::HLE_LoadLibraryExW(u"d3d12_xs.dll", nullptr, 0U);
         const HMODULE xmem_mod = scarlett::kernelx::HLE_LoadLibraryExW(u"xmem.dll", nullptr, 0U);
         assert(xgr_mod != nullptr && d3d12xs_mod != nullptr && xmem_mod != nullptr);
+        assert(xgr_sys32_w == xgr_mod && xgr_sys32_a == xgr_mod);
+        assert(xgr_direct_sys32 == xgr_mod && xgr_direct_full == xgr_mod);
         assert(scarlett::cpu::HleMsAbi_GetModuleHandleW(u"xgameruntime.dll") == xgr_mod);
+        assert(scarlett::cpu::HleMsAbi_GetProcAddress(xgr_sys32_w, "XGameRuntimeInitializeWithOptions") != nullptr);
+        (void)xgr_sys32_w;
+        (void)xgr_sys32_a;
+        (void)xgr_direct_sys32;
+        (void)xgr_direct_full;
         (void)d3d12xs_mod;
         (void)xmem_mod;
 

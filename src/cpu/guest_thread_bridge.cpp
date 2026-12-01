@@ -1688,6 +1688,30 @@ scarlett::loader::PeXvcLoader& ActiveOrFallbackLoader() {
     return FallbackLoader();
 }
 
+std::string_view ExtractBaseDllName(std::string_view path) noexcept {
+    const size_t pos = path.find_last_of("\\/");
+    if (pos != std::string_view::npos && pos + 1 < path.size()) {
+        return path.substr(pos + 1);
+    }
+    return path;
+}
+
+HMODULE ResolveOrLoadModule(std::string_view lib_name) {
+    if (lib_name.empty()) return nullptr;
+    auto& ldr = ActiveOrFallbackLoader();
+    const std::string_view base = ExtractBaseDllName(lib_name);
+    if (void* builtin = ldr.GetLoadedModuleHandle(base)) {
+        return static_cast<HMODULE>(builtin);
+    }
+    if (void* loaded = ldr.LoadDynamicModule(lib_name)) {
+        return static_cast<HMODULE>(loaded);
+    }
+    if (base.size() != lib_name.size()) {
+        return static_cast<HMODULE>(ldr.LoadDynamicModule(base));
+    }
+    return nullptr;
+}
+
 } // namespace
 
 extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_GetModuleHandleA(LPCSTR lpModuleName) {
@@ -1709,14 +1733,14 @@ extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_GetModuleHandleW(LPCWSTR lpM
 extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_LoadLibraryA(LPCSTR lpLibFileName) {
     if (tl_stats) ++tl_stats->module_lookup_calls;
     if (!lpLibFileName) return nullptr;
-    return static_cast<HMODULE>(ActiveOrFallbackLoader().LoadDynamicModule(lpLibFileName));
+    return ResolveOrLoadModule(lpLibFileName);
 }
 
 extern "C" __attribute__((ms_abi)) HMODULE HleMsAbi_LoadLibraryW(LPCWSTR lpLibFileName) {
     if (tl_stats) ++tl_stats->module_lookup_calls;
     if (!lpLibFileName) return nullptr;
     const std::string utf8 = scarlett::utf::ToUtf8(lpLibFileName);
-    return static_cast<HMODULE>(ActiveOrFallbackLoader().LoadDynamicModule(utf8));
+    return ResolveOrLoadModule(utf8);
 }
 
 extern "C" __attribute__((ms_abi)) void* HleMsAbi_GetProcAddress(HMODULE hModule, LPCSTR lpProcName) {

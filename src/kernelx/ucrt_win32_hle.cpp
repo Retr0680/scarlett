@@ -841,12 +841,45 @@ DWORD SCARLETT_MS_ABI HLE_GetModuleFileNameW(HMODULE /*hModule*/, LPWSTR lpFilen
     return static_cast<DWORD>(copy_len);
 }
 
-HMODULE SCARLETT_MS_ABI HLE_LoadLibraryExA(LPCSTR lpLibFileName, HANDLE, DWORD) {
-    return scarlett::cpu::HleMsAbi_LoadLibraryA(lpLibFileName);
+template <typename CharT>
+const CharT* FindDllBaseName(const CharT* path, CharT sep1, CharT sep2) noexcept {
+    const CharT* base = path;
+    for (const CharT* p = path; *p != CharT{0}; ++p) {
+        if (*p == sep1 || *p == sep2) {
+            base = p + 1;
+        }
+    }
+    return (*base != CharT{0}) ? base : path;
 }
 
-HMODULE SCARLETT_MS_ABI HLE_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE, DWORD) {
-    return scarlett::cpu::HleMsAbi_LoadLibraryW(lpLibFileName);
+HMODULE SCARLETT_MS_ABI HLE_LoadLibraryExA(LPCSTR lpLibFileName, HANDLE /*hFile*/, DWORD /*dwFlags*/) {
+    scarlett::cpu::RecordRecentHleCall("kernel32.dll", "LoadLibraryExA");
+    if (!lpLibFileName || lpLibFileName[0] == '\0') {
+        tl_win32_last_error = 87U;
+        return nullptr;
+    }
+    const char* base = FindDllBaseName(lpLibFileName, '\\', '/');
+    HMODULE mod = scarlett::cpu::HleMsAbi_LoadLibraryA(base);
+    if (!mod && base != lpLibFileName) {
+        mod = scarlett::cpu::HleMsAbi_LoadLibraryA(lpLibFileName);
+    }
+    tl_win32_last_error = mod ? 0U : 126U; // ERROR_MOD_NOT_FOUND
+    return mod;
+}
+
+HMODULE SCARLETT_MS_ABI HLE_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE /*hFile*/, DWORD /*dwFlags*/) {
+    scarlett::cpu::RecordRecentHleCall("kernel32.dll", "LoadLibraryExW");
+    if (!lpLibFileName || lpLibFileName[0] == u'\0') {
+        tl_win32_last_error = 87U;
+        return nullptr;
+    }
+    const char16_t* base = FindDllBaseName(lpLibFileName, u'\\', u'/');
+    HMODULE mod = scarlett::cpu::HleMsAbi_LoadLibraryW(base);
+    if (!mod && base != lpLibFileName) {
+        mod = scarlett::cpu::HleMsAbi_LoadLibraryW(lpLibFileName);
+    }
+    tl_win32_last_error = mod ? 0U : 126U; // ERROR_MOD_NOT_FOUND
+    return mod;
 }
 
 void SCARLETT_MS_ABI HLE_GetSystemTimeAsFileTime(FILETIME* lpSystemTimeAsFileTime) noexcept {
