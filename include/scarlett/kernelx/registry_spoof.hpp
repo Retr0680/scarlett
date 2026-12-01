@@ -20,4 +20,11 @@ LSTATUS __stdcall HLE_RegQueryValueExW(
     LPBYTE lpData,
     LPDWORD lpcbData) noexcept;
 
+LSTATUS __stdcall HLE_RegOpenKeyW(
+    HKEY hKey,
+    LPCWSTR lpSubKey,
+    PHKEY phkResult) noexcept;
+
+LSTATUS __stdcall HLE_RegCloseKey(HKEY hKey) noexcept;
+
 }

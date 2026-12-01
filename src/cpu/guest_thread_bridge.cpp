@@ -1854,6 +1854,7 @@ std::mutex                g_fault_sig_mtx;
 uint32_t                  g_fault_handler_depth = 0U;
 struct sigaction          g_prev_sigsegv{};
 struct sigaction          g_prev_sigill{};
+struct sigaction          g_prev_sigtrap{};
 
 void SafeWriteStr(const char* s) noexcept {
     if (!s) return;
@@ -1882,6 +1883,7 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
     SafeWriteStr("Signal     : ");
     if (sig == SIGSEGV) SafeWriteStr("SIGSEGV\n");
     else if (sig == SIGILL) SafeWriteStr("SIGILL\n");
+    else if (sig == SIGTRAP) SafeWriteStr("SIGTRAP\n");
     else SafeWriteStr("UNKNOWN\n");
 
     const uint64_t img_base = g_guest_img_base.load(std::memory_order_relaxed);
@@ -1968,6 +1970,7 @@ void InstallGuestFaultHandlers() noexcept {
         sa.sa_flags     = SA_SIGINFO | SA_RESETHAND;
         (void)::sigaction(SIGSEGV, &sa, &g_prev_sigsegv);
         (void)::sigaction(SIGILL, &sa, &g_prev_sigill);
+        (void)::sigaction(SIGTRAP, &sa, &g_prev_sigtrap);
     }
     ++g_fault_handler_depth;
 }
@@ -1979,6 +1982,7 @@ void UninstallGuestFaultHandlers() noexcept {
     if (g_fault_handler_depth == 0U) {
         (void)::sigaction(SIGSEGV, &g_prev_sigsegv, nullptr);
         (void)::sigaction(SIGILL, &g_prev_sigill, nullptr);
+        (void)::sigaction(SIGTRAP, &g_prev_sigtrap, nullptr);
     }
 }
 

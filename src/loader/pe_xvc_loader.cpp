@@ -289,7 +289,11 @@ void EnsureBuiltinHleModulesRegisteredLocked(LoaderGlobalState& st, const std::u
         "api-ms-win-crt-stdio-l1-1-0.dll",
         "api-ms-win-crt-utility-l1-1-0.dll",
         "api-ms-win-crt-math-l1-1-0.dll",
-        "api-ms-win-crt-time-l1-1-0.dll"
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-core-synch-l1-1-0.dll",
+        "advapi32.dll"
     };
     for (const char* dll : kBuiltinDlls) {
         RegisterModuleLocked(st, dll, 0ULL, 0U, false, true);

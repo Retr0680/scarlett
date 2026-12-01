@@ -1,22 +1,29 @@
 #include "scarlett/kernelx/ucrt_win32_hle.hpp"
 #include "scarlett/cpu/guest_thread_bridge.hpp"
 #include "scarlett/loader/pe_xvc_loader.hpp"
+#include "scarlett/xstorage/virtual_volume_router.hpp"
 #include <algorithm>
 #include <asm/prctl.h>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <pthread.h>
 #include <random>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
@@ -1479,6 +1486,902 @@ int64_t SCARLETT_MS_ABI HLE__Xtime_get_ticks() noexcept {
     const auto now = std::chrono::system_clock::now();
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
     return static_cast<int64_t>(ns / 100LL);
+}
+
+// --- MSVCP140.dll & VCRUNTIME140.dll Utilities / Throwers ---
+
+namespace {
+
+std::atomic<PurecallHandlerFn> g_purecall_handler{nullptr};
+
+constexpr uint64_t kWin32FileTimeEpochDiff100Ns = 116444736000000000ULL;
+
+FILETIME UnixTimespecToFileTime(const struct timespec& ts) noexcept {
+    const int64_t total_100ns =
+        static_cast<int64_t>(ts.tv_sec) * 10'000'000LL +
+        static_cast<int64_t>(ts.tv_nsec) / 100LL +
+        static_cast<int64_t>(kWin32FileTimeEpochDiff100Ns);
+    const uint64_t val = total_100ns > 0 ? static_cast<uint64_t>(total_100ns) : 0ULL;
+    FILETIME ft{};
+    ft.dwLowDateTime  = static_cast<DWORD>(val & 0xFFFFFFFFULL);
+    ft.dwHighDateTime = static_cast<DWORD>(val >> 32);
+    return ft;
+}
+
+bool FileTimeToUnixTimespec(const FILETIME& ft, struct timespec* out) noexcept {
+    if (!out) return false;
+    const uint64_t raw =
+        (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | static_cast<uint64_t>(ft.dwLowDateTime);
+    if (raw < kWin32FileTimeEpochDiff100Ns) return false;
+    const uint64_t since_unix_100ns = raw - kWin32FileTimeEpochDiff100Ns;
+    out->tv_sec  = static_cast<time_t>(since_unix_100ns / 10'000'000ULL);
+    out->tv_nsec = static_cast<long>((since_unix_100ns % 10'000'000ULL) * 100ULL);
+    return true;
+}
+
+uint32_t HostErrnoToWin32(int err) noexcept {
+    switch (err) {
+        case ENOENT:  return 2U;  // ERROR_FILE_NOT_FOUND
+        case EACCES:
+        case EPERM:   return 5U;  // ERROR_ACCESS_DENIED
+        case EBADF:   return 6U;  // ERROR_INVALID_HANDLE
+        case ENOMEM:  return 8U;  // ERROR_NOT_ENOUGH_MEMORY
+        case EEXIST:  return 183U; // ERROR_ALREADY_EXISTS
+        case EINVAL:  return 87U; // ERROR_INVALID_PARAMETER
+        case ENOSPC:  return 112U; // ERROR_DISK_FULL
+        default:      return 31U; // ERROR_GEN_FAILURE
+    }
+}
+
+uint32_t UnixPermsToWin32Protect(bool r, bool w, bool x) noexcept {
+    if (!r && !w && !x) return 0x01U; // PAGE_NOACCESS
+    if (x) {
+        if (w) return 0x40U; // PAGE_EXECUTE_READWRITE
+        return 0x20U;        // PAGE_EXECUTE_READ
+    }
+    if (w) return 0x04U; // PAGE_READWRITE
+    return 0x02U;        // PAGE_READONLY
+}
+
+std::string TranslateGuestPathUtf8Safe(LPCWSTR path_w) {
+    if (!path_w) return {};
+    const char16_t* translated = scarlett::xstorage::VirtualVolumeRouter::TranslateGuestPath(path_w);
+    return utf::ToUtf8(translated ? translated : path_w);
+}
+
+int16_t ClassifyFp(int fp_class) noexcept {
+    switch (fp_class) {
+        case FP_NAN:       return 2;  // _NANCODE
+        case FP_INFINITE:  return 1;  // _INFCODE
+        case FP_ZERO:      return 0;  // zero
+        case FP_SUBNORMAL: return -2; // _DENORM
+        default:           return -1; // _FINITE
+    }
+}
+
+char16_t Utf16ToLowerAscii(char16_t c) noexcept {
+    if (c >= u'A' && c <= u'Z') {
+        return static_cast<char16_t>(c - u'A' + u'a');
+    }
+    return c;
+}
+
+} // namespace
+
+uint32_t SCARLETT_MS_ABI HLE_MSVCP_Random_device() noexcept {
+    scarlett::cpu::RecordRecentHleCall("msvcp140.dll", "?_Random_device@std@@YAIXZ");
+    uint32_t val = 0U;
+    if (HLE_BCryptGenRandom(nullptr, reinterpret_cast<uint8_t*>(&val), sizeof(val), 0x00000002U) == 0) {
+        return val;
+    }
+    std::random_device rd;
+    return rd();
+}
+
+const char* SCARLETT_MS_ABI HLE_MSVCP_Syserror_map(int err) noexcept {
+    switch (err) {
+        case 0:            return "success";
+        case EPERM:        return "operation not permitted";
+        case ENOENT:       return "no such file or directory";
+        case ESRCH:        return "no such process";
+        case EINTR:        return "interrupted function call";
+        case EIO:          return "io error";
+        case EBADF:        return "bad file descriptor";
+        case EAGAIN:       return "resource unavailable try again";
+        case ENOMEM:       return "not enough memory";
+        case EACCES:       return "permission denied";
+        case EFAULT:       return "bad address";
+        case EBUSY:        return "device or resource busy";
+        case EEXIST:       return "file exists";
+        case ENODEV:       return "no such device";
+        case ENOTDIR:      return "not a directory";
+        case EISDIR:       return "is a directory";
+        case EINVAL:       return "invalid argument";
+        case EMFILE:       return "too many files open";
+        case ENOSPC:       return "no space on device";
+        case EPIPE:        return "broken pipe";
+        case ERANGE:       return "result out of range";
+        case ETIMEDOUT:    return "timed out";
+        default:           return "unknown error";
+    }
+}
+
+int SCARLETT_MS_ABI HLE_MSVCP_Winerror_map(int err) noexcept {
+    switch (err) {
+        case 0:    return 0;
+        case 2:
+        case 3:    return ENOENT;
+        case 4:    return EMFILE;
+        case 5:    return EACCES;
+        case 6:    return EBADF;
+        case 8:
+        case 14:   return ENOMEM;
+        case 15:   return ENODEV;
+        case 16:   return EBUSY;
+        case 80:
+        case 183:  return EEXIST;
+        case 87:   return EINVAL;
+        case 112:  return ENOSPC;
+        case 258:
+        case 1460: return ETIMEDOUT;
+        default:   return EINVAL;
+    }
+}
+
+void SCARLETT_MS_ABI HLE_MSVCP_Xbad_alloc() noexcept {
+    scarlett::cpu::RecordRecentHleCall("msvcp140.dll", "?_Xbad_alloc@std@@YAXXZ");
+    std::fprintf(stderr, "[MSVCP140] std::_Xbad_alloc invoked!\n");
+    scarlett::cpu::HleMsAbi_RaiseException(0xE06D7363U, 1U, 0U, nullptr);
+}
+
+void SCARLETT_MS_ABI HLE_MSVCP_Xlength_error(const char* msg) noexcept {
+    scarlett::cpu::RecordRecentHleCall("msvcp140.dll", "?_Xlength_error@std@@YAXPEBD@Z");
+    std::fprintf(stderr, "[MSVCP140] std::_Xlength_error: %s\n", msg ? msg : "(null)");
+    scarlett::cpu::HleMsAbi_RaiseException(0xE06D7363U, 1U, 0U, nullptr);
+}
+
+void SCARLETT_MS_ABI HLE_MSVCP_Xout_of_range(const char* msg) noexcept {
+    scarlett::cpu::RecordRecentHleCall("msvcp140.dll", "?_Xout_of_range@std@@YAXPEBD@Z");
+    std::fprintf(stderr, "[MSVCP140] std::_Xout_of_range: %s\n", msg ? msg : "(null)");
+    scarlett::cpu::HleMsAbi_RaiseException(0xE06D7363U, 1U, 0U, nullptr);
+}
+
+void SCARLETT_MS_ABI HLE_MSVCP_Xruntime_error(const char* msg) noexcept {
+    scarlett::cpu::RecordRecentHleCall("msvcp140.dll", "?_Xruntime_error@std@@YAXPEBD@Z");
+    std::fprintf(stderr, "[MSVCP140] std::_Xruntime_error: %s\n", msg ? msg : "(null)");
+    scarlett::cpu::HleMsAbi_RaiseException(0xE06D7363U, 1U, 0U, nullptr);
+}
+
+void SCARLETT_MS_ABI HLE_MSVCP_Xinvalid_argument(const char* msg) noexcept {
+    scarlett::cpu::RecordRecentHleCall("msvcp140.dll", "?_Xinvalid_argument@std@@YAXPEBD@Z");
+    std::fprintf(stderr, "[MSVCP140] std::_Xinvalid_argument: %s\n", msg ? msg : "(null)");
+    scarlett::cpu::HleMsAbi_RaiseException(0xE06D7363U, 1U, 0U, nullptr);
+}
+
+void SCARLETT_MS_ABI HLE_MSVCP_Throw_C_error(int err) noexcept {
+    scarlett::cpu::RecordRecentHleCall("msvcp140.dll", "?_Throw_C_error@std@@YAXH@Z");
+    std::fprintf(stderr, "[MSVCP140] std::_Throw_C_error(%d: %s)\n", err, HLE_MSVCP_Syserror_map(err));
+    scarlett::cpu::HleMsAbi_RaiseException(0xE06D7363U, 1U, 0U, nullptr);
+}
+
+int SCARLETT_MS_ABI HLE__purecall() noexcept {
+    scarlett::cpu::RecordRecentHleCall("vcruntime140.dll", "_purecall");
+    const PurecallHandlerFn handler = g_purecall_handler.load(std::memory_order_acquire);
+    if (handler) {
+        handler();
+        return 0;
+    }
+    std::fprintf(stderr, "[VCRUNTIME140] Pure virtual function call (_purecall)!\n");
+    scarlett::cpu::HleMsAbi_RaiseException(0xC0000025U, 1U, 0U, nullptr);
+    return 0;
+}
+
+PurecallHandlerFn SCARLETT_MS_ABI HLE__set_purecall_handler(PurecallHandlerFn handler) noexcept {
+    return g_purecall_handler.exchange(handler, std::memory_order_acq_rel);
+}
+
+// --- Win32 Debug, Error, File, Time, Locale, FormatMessage & VM Queries ---
+
+BOOL SCARLETT_MS_ABI HLE_IsDebuggerPresent() noexcept {
+    return FALSE;
+}
+
+LONG SCARLETT_MS_ABI HLE_UnhandledExceptionFilter(PEXCEPTION_POINTERS ExceptionInfo) noexcept {
+    uint32_t code = 0U;
+    void* addr = nullptr;
+    if (ExceptionInfo && ExceptionInfo->ExceptionRecord) {
+        code = static_cast<uint32_t>(ExceptionInfo->ExceptionRecord->ExceptionCode);
+        addr = ExceptionInfo->ExceptionRecord->ExceptionAddress;
+    }
+    std::fprintf(stderr, "[WIN32] UnhandledExceptionFilter(code=0x%08X, addr=%p)\n", code, addr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+BOOL SCARLETT_MS_ABI HLE_TerminateProcess(HANDLE hProcess, uint32_t uExitCode) noexcept {
+    scarlett::cpu::RecordRecentHleCall("kernel32.dll", "TerminateProcess");
+    const HANDLE self = HLE_GetCurrentProcess();
+    if (hProcess == self || hProcess == reinterpret_cast<HANDLE>(static_cast<uintptr_t>(-1))) {
+        std::fprintf(stderr, "[WIN32] TerminateProcess(self, exit_code=%u)\n", uExitCode);
+        std::fflush(stderr);
+        std::_Exit(static_cast<int>(uExitCode));
+    }
+    tl_win32_last_error = 6U; // ERROR_INVALID_HANDLE
+    return FALSE;
+}
+
+BOOL SCARLETT_MS_ABI HLE_DeleteFileW(LPCWSTR lpFileName) noexcept {
+    if (!lpFileName) {
+        tl_win32_last_error = 87U;
+        return FALSE;
+    }
+    const std::string host = TranslateGuestPathUtf8Safe(lpFileName);
+    if (::unlink(host.c_str()) == 0) {
+        return TRUE;
+    }
+    tl_win32_last_error = HostErrnoToWin32(errno);
+    return FALSE;
+}
+
+BOOL SCARLETT_MS_ABI HLE_FlushFileBuffers(HANDLE hFile) noexcept {
+    if (!hFile || hFile == INVALID_HANDLE_VALUE) {
+        tl_win32_last_error = 6U;
+        return FALSE;
+    }
+    const int fd = static_cast<int>(reinterpret_cast<intptr_t>(hFile));
+    if (fd < 0) {
+        tl_win32_last_error = 6U;
+        return FALSE;
+    }
+    if (::fsync(fd) == 0 || errno == EINVAL) {
+        return TRUE;
+    }
+    tl_win32_last_error = HostErrnoToWin32(errno);
+    return FALSE;
+}
+
+BOOL SCARLETT_MS_ABI HLE_GetDiskFreeSpaceExW(
+    LPCWSTR lpDirectoryName,
+    uint64_t* lpFreeBytesAvailableToCaller,
+    uint64_t* lpTotalNumberOfBytes,
+    uint64_t* lpTotalNumberOfFreeBytes) noexcept {
+    std::string host = lpDirectoryName ? TranslateGuestPathUtf8Safe(lpDirectoryName)
+                                       : TranslateGuestPathUtf8Safe(u"G:\\");
+    struct statvfs vfs{};
+    if (::statvfs(host.c_str(), &vfs) != 0) {
+        if (::statvfs(".", &vfs) != 0) {
+            constexpr uint64_t kFallbackTotal = 256ULL * 1024ULL * 1024ULL * 1024ULL;
+            constexpr uint64_t kFallbackFree  = 128ULL * 1024ULL * 1024ULL * 1024ULL;
+            if (lpFreeBytesAvailableToCaller) *lpFreeBytesAvailableToCaller = kFallbackFree;
+            if (lpTotalNumberOfBytes)         *lpTotalNumberOfBytes         = kFallbackTotal;
+            if (lpTotalNumberOfFreeBytes)     *lpTotalNumberOfFreeBytes     = kFallbackFree;
+            return TRUE;
+        }
+    }
+    const uint64_t unit = vfs.f_frsize != 0 ? static_cast<uint64_t>(vfs.f_frsize)
+                                            : static_cast<uint64_t>(vfs.f_bsize);
+    const uint64_t avail = static_cast<uint64_t>(vfs.f_bavail) * unit;
+    const uint64_t total = static_cast<uint64_t>(vfs.f_blocks) * unit;
+    const uint64_t freeb = static_cast<uint64_t>(vfs.f_bfree) * unit;
+    if (lpFreeBytesAvailableToCaller) *lpFreeBytesAvailableToCaller = avail;
+    if (lpTotalNumberOfBytes)         *lpTotalNumberOfBytes         = total;
+    if (lpTotalNumberOfFreeBytes)     *lpTotalNumberOfFreeBytes     = freeb;
+    return TRUE;
+}
+
+uint32_t SCARLETT_MS_ABI HLE_GetFileAttributesA(LPCSTR lpFileName) noexcept {
+    if (!lpFileName) {
+        tl_win32_last_error = 87U;
+        return INVALID_FILE_ATTRIBUTES;
+    }
+    const std::u16string path_w = utf::ToUtf16(lpFileName);
+    return scarlett::xstorage::VirtualVolumeRouter::HLE_GetFileAttributesW(path_w.c_str());
+}
+
+BOOL SCARLETT_MS_ABI HLE_GetFileTime(
+    HANDLE hFile,
+    FILETIME* lpCreationTime,
+    FILETIME* lpLastAccessTime,
+    FILETIME* lpLastWriteTime) noexcept {
+    if (!hFile || hFile == INVALID_HANDLE_VALUE) {
+        tl_win32_last_error = 6U;
+        return FALSE;
+    }
+    const int fd = static_cast<int>(reinterpret_cast<intptr_t>(hFile));
+    struct stat st{};
+    if (fd < 0 || ::fstat(fd, &st) != 0) {
+        tl_win32_last_error = HostErrnoToWin32(errno);
+        return FALSE;
+    }
+    if (lpCreationTime)   *lpCreationTime   = UnixTimespecToFileTime(st.st_mtim);
+    if (lpLastAccessTime) *lpLastAccessTime = UnixTimespecToFileTime(st.st_atim);
+    if (lpLastWriteTime)  *lpLastWriteTime  = UnixTimespecToFileTime(st.st_mtim);
+    return TRUE;
+}
+
+BOOL SCARLETT_MS_ABI HLE_SetEndOfFile(HANDLE hFile) noexcept {
+    if (!hFile || hFile == INVALID_HANDLE_VALUE) {
+        tl_win32_last_error = 6U;
+        return FALSE;
+    }
+    const int fd = static_cast<int>(reinterpret_cast<intptr_t>(hFile));
+    if (fd < 0) {
+        tl_win32_last_error = 6U;
+        return FALSE;
+    }
+    const off_t pos = ::lseek(fd, 0, SEEK_CUR);
+    if (pos == static_cast<off_t>(-1) || ::ftruncate(fd, pos) != 0) {
+        tl_win32_last_error = HostErrnoToWin32(errno);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+BOOL SCARLETT_MS_ABI HLE_SetFileAttributesW(LPCWSTR lpFileName, uint32_t dwFileAttributes) noexcept {
+    if (!lpFileName) {
+        tl_win32_last_error = 87U;
+        return FALSE;
+    }
+    const std::string host = TranslateGuestPathUtf8Safe(lpFileName);
+    struct stat st{};
+    if (::stat(host.c_str(), &st) != 0) {
+        tl_win32_last_error = HostErrnoToWin32(errno);
+        return FALSE;
+    }
+    mode_t mode = st.st_mode & 07777;
+    if ((dwFileAttributes & 0x1U) != 0U) { // FILE_ATTRIBUTE_READONLY
+        mode &= ~mode_t(0222);
+    } else {
+        mode |= mode_t(0200);
+    }
+    (void)::chmod(host.c_str(), mode);
+    return TRUE;
+}
+
+BOOL SCARLETT_MS_ABI HLE_SetFileTime(
+    HANDLE hFile,
+    const FILETIME* /*lpCreationTime*/,
+    const FILETIME* lpLastAccessTime,
+    const FILETIME* lpLastWriteTime) noexcept {
+    if (!hFile || hFile == INVALID_HANDLE_VALUE) {
+        tl_win32_last_error = 6U;
+        return FALSE;
+    }
+    const int fd = static_cast<int>(reinterpret_cast<intptr_t>(hFile));
+    if (fd < 0) {
+        tl_win32_last_error = 6U;
+        return FALSE;
+    }
+    struct timespec times[2]{};
+    if (lpLastAccessTime) {
+        if (!FileTimeToUnixTimespec(*lpLastAccessTime, &times[0])) {
+            tl_win32_last_error = 87U;
+            return FALSE;
+        }
+    } else {
+        times[0].tv_nsec = UTIME_OMIT;
+    }
+    if (lpLastWriteTime) {
+        if (!FileTimeToUnixTimespec(*lpLastWriteTime, &times[1])) {
+            tl_win32_last_error = 87U;
+            return FALSE;
+        }
+    } else {
+        times[1].tv_nsec = UTIME_OMIT;
+    }
+    if (::futimens(fd, times) != 0) {
+        tl_win32_last_error = HostErrnoToWin32(errno);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+BOOL SCARLETT_MS_ABI HLE_MoveFileExW(
+    LPCWSTR lpExistingFileName,
+    LPCWSTR lpNewFileName,
+    uint32_t dwFlags) noexcept {
+    if (!lpExistingFileName || !lpNewFileName) {
+        tl_win32_last_error = 87U;
+        return FALSE;
+    }
+    const std::string src = TranslateGuestPathUtf8Safe(lpExistingFileName);
+    const std::string dst = TranslateGuestPathUtf8Safe(lpNewFileName);
+    constexpr uint32_t kMoveFileReplaceExisting = 0x1U;
+    if ((dwFlags & kMoveFileReplaceExisting) == 0U && ::access(dst.c_str(), F_OK) == 0) {
+        tl_win32_last_error = 183U; // ERROR_ALREADY_EXISTS
+        return FALSE;
+    }
+    if (::rename(src.c_str(), dst.c_str()) == 0) {
+        return TRUE;
+    }
+    tl_win32_last_error = HostErrnoToWin32(errno);
+    return FALSE;
+}
+
+BOOL SCARLETT_MS_ABI HLE_FileTimeToLocalFileTime(const FILETIME* lpFileTime, FILETIME* lpLocalFileTime) noexcept {
+    if (!lpFileTime || !lpLocalFileTime) {
+        tl_win32_last_error = 87U;
+        return FALSE;
+    }
+    struct timespec ts{};
+    if (!FileTimeToUnixTimespec(*lpFileTime, &ts)) {
+        *lpLocalFileTime = *lpFileTime;
+        return TRUE;
+    }
+    struct tm local_tm{};
+    if (!::localtime_r(&ts.tv_sec, &local_tm)) {
+        *lpLocalFileTime = *lpFileTime;
+        return TRUE;
+    }
+    const int64_t val =
+        (static_cast<int64_t>(ts.tv_sec) + static_cast<int64_t>(local_tm.tm_gmtoff)) * 10'000'000LL +
+        static_cast<int64_t>(ts.tv_nsec) / 100LL +
+        static_cast<int64_t>(kWin32FileTimeEpochDiff100Ns);
+    const uint64_t uval = val > 0 ? static_cast<uint64_t>(val) : 0ULL;
+    lpLocalFileTime->dwLowDateTime  = static_cast<DWORD>(uval & 0xFFFFFFFFULL);
+    lpLocalFileTime->dwHighDateTime = static_cast<DWORD>(uval >> 32);
+    return TRUE;
+}
+
+BOOL SCARLETT_MS_ABI HLE_LocalFileTimeToFileTime(const FILETIME* lpLocalFileTime, FILETIME* lpFileTime) noexcept {
+    if (!lpLocalFileTime || !lpFileTime) {
+        tl_win32_last_error = 87U;
+        return FALSE;
+    }
+    struct timespec ts{};
+    if (!FileTimeToUnixTimespec(*lpLocalFileTime, &ts)) {
+        *lpFileTime = *lpLocalFileTime;
+        return TRUE;
+    }
+    struct tm local_tm{};
+    if (!::localtime_r(&ts.tv_sec, &local_tm)) {
+        *lpFileTime = *lpLocalFileTime;
+        return TRUE;
+    }
+    const int64_t val =
+        (static_cast<int64_t>(ts.tv_sec) - static_cast<int64_t>(local_tm.tm_gmtoff)) * 10'000'000LL +
+        static_cast<int64_t>(ts.tv_nsec) / 100LL +
+        static_cast<int64_t>(kWin32FileTimeEpochDiff100Ns);
+    const uint64_t uval = val > 0 ? static_cast<uint64_t>(val) : 0ULL;
+    lpFileTime->dwLowDateTime  = static_cast<DWORD>(uval & 0xFFFFFFFFULL);
+    lpFileTime->dwHighDateTime = static_cast<DWORD>(uval >> 32);
+    return TRUE;
+}
+
+BOOL SCARLETT_MS_ABI HLE_FileTimeToSystemTime(const FILETIME* lpFileTime, GuestSystemTime* lpSystemTime) noexcept {
+    if (!lpFileTime || !lpSystemTime) {
+        tl_win32_last_error = 87U;
+        return FALSE;
+    }
+    struct timespec ts{};
+    if (!FileTimeToUnixTimespec(*lpFileTime, &ts)) {
+        tl_win32_last_error = 87U;
+        return FALSE;
+    }
+    struct tm utc_tm{};
+    if (!::gmtime_r(&ts.tv_sec, &utc_tm)) {
+        tl_win32_last_error = 87U;
+        return FALSE;
+    }
+    const uint16_t ms = static_cast<uint16_t>((ts.tv_nsec / 1'000'000L) % 1000L);
+    FillSystemTimeFromTm(utc_tm, ms, lpSystemTime);
+    return TRUE;
+}
+
+BOOL SCARLETT_MS_ABI HLE_SystemTimeToFileTime(const GuestSystemTime* lpSystemTime, FILETIME* lpFileTime) noexcept {
+    if (!lpSystemTime || !lpFileTime) {
+        tl_win32_last_error = 87U;
+        return FALSE;
+    }
+    if (lpSystemTime->wYear < 1601 || lpSystemTime->wMonth < 1 || lpSystemTime->wMonth > 12 ||
+        lpSystemTime->wDay < 1 || lpSystemTime->wDay > 31 || lpSystemTime->wHour > 23 ||
+        lpSystemTime->wMinute > 59 || lpSystemTime->wSecond > 59 || lpSystemTime->wMilliseconds > 999) {
+        tl_win32_last_error = 87U;
+        return FALSE;
+    }
+    struct tm utc_tm{};
+    utc_tm.tm_year = static_cast<int>(lpSystemTime->wYear) - 1900;
+    utc_tm.tm_mon  = static_cast<int>(lpSystemTime->wMonth) - 1;
+    utc_tm.tm_mday = static_cast<int>(lpSystemTime->wDay);
+    utc_tm.tm_hour = static_cast<int>(lpSystemTime->wHour);
+    utc_tm.tm_min  = static_cast<int>(lpSystemTime->wMinute);
+    utc_tm.tm_sec  = static_cast<int>(lpSystemTime->wSecond);
+    const time_t sec = ::timegm(&utc_tm);
+    if (sec == static_cast<time_t>(-1)) {
+        tl_win32_last_error = 87U;
+        return FALSE;
+    }
+    struct timespec ts{};
+    ts.tv_sec  = sec;
+    ts.tv_nsec = static_cast<long>(lpSystemTime->wMilliseconds) * 1'000'000L;
+    *lpFileTime = UnixTimespecToFileTime(ts);
+    return TRUE;
+}
+
+int SCARLETT_MS_ABI HLE_GetUserDefaultLocaleName(LPWSTR lpLocaleName, int cchLocaleName) noexcept {
+    constexpr char16_t kDefaultLocale[] = u"en-US";
+    constexpr int kLenWithNul = 6;
+    if (cchLocaleName == 0) {
+        return kLenWithNul;
+    }
+    if (!lpLocaleName || cchLocaleName < kLenWithNul) {
+        tl_win32_last_error = 122U; // ERROR_INSUFFICIENT_BUFFER
+        return 0;
+    }
+    std::memcpy(lpLocaleName, kDefaultLocale, sizeof(kDefaultLocale));
+    return kLenWithNul;
+}
+
+uint32_t SCARLETT_MS_ABI HLE_LocaleNameToLCID(LPCWSTR lpName, uint32_t /*dwFlags*/) noexcept {
+    if (!lpName || lpName[0] == u'\0') {
+        return 0x007FU; // LOCALE_INVARIANT
+    }
+    if (HLE__wcsnicmp(lpName, u"en", 2) == 0) {
+        return 0x0409U; // en-US
+    }
+    return 0x0409U;
+}
+
+uint32_t SCARLETT_MS_ABI HLE_FormatMessageA(
+    uint32_t dwFlags,
+    const void* /*lpSource*/,
+    uint32_t dwMessageId,
+    uint32_t /*dwLanguageId*/,
+    char* lpBuffer,
+    uint32_t nSize,
+    void* /*Arguments*/) noexcept {
+    constexpr uint32_t kFormatAllocateBuffer = 0x00000100U;
+    if (!lpBuffer) {
+        tl_win32_last_error = 87U;
+        return 0U;
+    }
+
+    char msg[256]{};
+    const char* text = nullptr;
+    switch (dwMessageId) {
+        case 0U:   text = "The operation completed successfully."; break;
+        case 2U:   text = "The system cannot find the file specified."; break;
+        case 3U:   text = "The system cannot find the path specified."; break;
+        case 5U:   text = "Access is denied."; break;
+        case 6U:   text = "The handle is invalid."; break;
+        case 8U:   text = "Not enough memory resources are available."; break;
+        case 87U:  text = "The parameter is incorrect."; break;
+        case 183U: text = "Cannot create a file when that file already exists."; break;
+        default: {
+            std::snprintf(msg, sizeof(msg), "System error 0x%08X (%u).", dwMessageId, dwMessageId);
+            text = msg;
+            break;
+        }
+    }
+
+    const size_t len = std::strlen(text);
+    if ((dwFlags & kFormatAllocateBuffer) != 0U) {
+        auto* out_buf = static_cast<char*>(GuestHeapAlloc(len + 1U));
+        if (!out_buf) {
+            tl_win32_last_error = 8U;
+            return 0U;
+        }
+        std::memcpy(out_buf, text, len + 1U);
+        *reinterpret_cast<char**>(lpBuffer) = out_buf;
+        return static_cast<uint32_t>(len);
+    }
+
+    if (nSize == 0U) {
+        tl_win32_last_error = 122U;
+        return 0U;
+    }
+    const size_t copy_len = std::min<size_t>(len, static_cast<size_t>(nSize) - 1U);
+    std::memcpy(lpBuffer, text, copy_len);
+    lpBuffer[copy_len] = '\0';
+    return static_cast<uint32_t>(copy_len);
+}
+
+void* SCARLETT_MS_ABI HLE_LocalFree(void* hMem) noexcept {
+    GuestHeapFree(hMem);
+    return nullptr;
+}
+
+uint64_t SCARLETT_MS_ABI HLE_VirtualQueryEx(
+    HANDLE /*hProcess*/,
+    const void* lpAddress,
+    GuestMemoryBasicInfo* lpBuffer,
+    uint64_t dwLength) noexcept {
+    if (!lpBuffer || dwLength < sizeof(GuestMemoryBasicInfo)) {
+        tl_win32_last_error = 87U;
+        return 0ULL;
+    }
+    const uintptr_t query_addr = reinterpret_cast<uintptr_t>(lpAddress) & ~uintptr_t(0xFFFULL);
+    std::memset(lpBuffer, 0, sizeof(GuestMemoryBasicInfo));
+
+    FILE* fp = std::fopen("/proc/self/maps", "r");
+    if (!fp) {
+        tl_win32_last_error = 87U;
+        return 0ULL;
+    }
+
+    char line[512]{};
+    uintptr_t next_start = 0;
+    bool found = false;
+    while (std::fgets(line, sizeof(line), fp) != nullptr) {
+        unsigned long long s = 0, e = 0;
+        char perms[8]{};
+        if (std::sscanf(line, "%llx-%llx %4s", &s, &e, perms) != 3) {
+            continue;
+        }
+        const uintptr_t start = static_cast<uintptr_t>(s);
+        const uintptr_t end   = static_cast<uintptr_t>(e);
+        if (query_addr >= start && query_addr < end) {
+            const bool r = (perms[0] == 'r');
+            const bool w = (perms[1] == 'w');
+            const bool x = (perms[2] == 'x');
+            const uint32_t prot = UnixPermsToWin32Protect(r, w, x);
+            lpBuffer->BaseAddress       = reinterpret_cast<void*>(query_addr);
+            lpBuffer->AllocationBase    = reinterpret_cast<void*>(start);
+            lpBuffer->AllocationProtect = prot;
+            lpBuffer->RegionSize        = static_cast<uint64_t>(end - query_addr);
+            lpBuffer->State             = (!r && !w && !x) ? 0x2000U : 0x1000U; // MEM_RESERVE vs MEM_COMMIT
+            lpBuffer->Protect           = prot;
+            lpBuffer->Type              = 0x20000U; // MEM_PRIVATE
+            found = true;
+            break;
+        }
+        if (start > query_addr) {
+            next_start = start;
+            break;
+        }
+    }
+    std::fclose(fp);
+
+    if (!found) {
+        lpBuffer->BaseAddress       = reinterpret_cast<void*>(query_addr);
+        lpBuffer->AllocationBase    = nullptr;
+        lpBuffer->AllocationProtect = 0U;
+        lpBuffer->RegionSize        = (next_start > query_addr)
+                                          ? static_cast<uint64_t>(next_start - query_addr)
+                                          : 0x10000ULL;
+        lpBuffer->State             = 0x10000U; // MEM_FREE
+        lpBuffer->Protect           = 0x01U;    // PAGE_NOACCESS
+        lpBuffer->Type              = 0U;
+    }
+    return sizeof(GuestMemoryBasicInfo);
+}
+
+// --- UCRT Conversion, Ctype, String, Locale & Math Extensions ---
+
+int32_t SCARLETT_MS_ABI HLE_atoi(const char* str) noexcept {
+    if (!str) return 0;
+    return static_cast<int32_t>(std::strtol(str, nullptr, 10));
+}
+
+int64_t SCARLETT_MS_ABI HLE_atoll(const char* str) noexcept {
+    if (!str) return 0;
+    return static_cast<int64_t>(std::strtoll(str, nullptr, 10));
+}
+
+double SCARLETT_MS_ABI HLE_atof(const char* str) noexcept {
+    if (!str) return 0.0;
+    return std::strtod(str, nullptr);
+}
+
+char* SCARLETT_MS_ABI HLE__itoa(int32_t value, char* buffer, int radix) noexcept {
+    if (!buffer || radix < 2 || radix > 36) return nullptr;
+    char tmp[36]{};
+    int idx = 0;
+    uint32_t uval = 0;
+    bool neg = false;
+    if (radix == 10 && value < 0) {
+        neg = true;
+        uval = static_cast<uint32_t>(-static_cast<int64_t>(value));
+    } else {
+        uval = static_cast<uint32_t>(value);
+    }
+    do {
+        const uint32_t rem = uval % static_cast<uint32_t>(radix);
+        tmp[idx++] = static_cast<char>(rem < 10U ? ('0' + rem) : ('a' + (rem - 10U)));
+        uval /= static_cast<uint32_t>(radix);
+    } while (uval != 0U);
+    if (neg) tmp[idx++] = '-';
+
+    int out = 0;
+    while (idx > 0) {
+        buffer[out++] = tmp[--idx];
+    }
+    buffer[out] = '\0';
+    return buffer;
+}
+
+int32_t SCARLETT_MS_ABI HLE_strtol(const char* str, char** endptr, int base) noexcept {
+    if (!str) {
+        if (endptr) *endptr = nullptr;
+        tl_crt_errno = EINVAL;
+        return 0;
+    }
+    errno = 0;
+    const long val = std::strtol(str, endptr, base);
+    if (errno == ERANGE || val > std::numeric_limits<int32_t>::max()) {
+        tl_crt_errno = ERANGE;
+        return std::numeric_limits<int32_t>::max();
+    }
+    if (val < std::numeric_limits<int32_t>::min()) {
+        tl_crt_errno = ERANGE;
+        return std::numeric_limits<int32_t>::min();
+    }
+    return static_cast<int32_t>(val);
+}
+
+int64_t SCARLETT_MS_ABI HLE_strtoll(const char* str, char** endptr, int base) noexcept {
+    if (!str) {
+        if (endptr) *endptr = nullptr;
+        tl_crt_errno = EINVAL;
+        return 0;
+    }
+    errno = 0;
+    const long long val = std::strtoll(str, endptr, base);
+    if (errno != 0) tl_crt_errno = errno;
+    return static_cast<int64_t>(val);
+}
+
+uint32_t SCARLETT_MS_ABI HLE_strtoul(const char* str, char** endptr, int base) noexcept {
+    if (!str) {
+        if (endptr) *endptr = nullptr;
+        tl_crt_errno = EINVAL;
+        return 0U;
+    }
+    errno = 0;
+    const unsigned long val = std::strtoul(str, endptr, base);
+    if (errno == ERANGE || val > std::numeric_limits<uint32_t>::max()) {
+        tl_crt_errno = ERANGE;
+        return std::numeric_limits<uint32_t>::max();
+    }
+    return static_cast<uint32_t>(val);
+}
+
+uint64_t SCARLETT_MS_ABI HLE_strtoull(const char* str, char** endptr, int base) noexcept {
+    if (!str) {
+        if (endptr) *endptr = nullptr;
+        tl_crt_errno = EINVAL;
+        return 0ULL;
+    }
+    errno = 0;
+    const unsigned long long val = std::strtoull(str, endptr, base);
+    if (errno != 0) tl_crt_errno = errno;
+    return static_cast<uint64_t>(val);
+}
+
+int64_t SCARLETT_MS_ABI HLE__strtoi64(const char* str, char** endptr, int base) noexcept {
+    return HLE_strtoll(str, endptr, base);
+}
+
+uint64_t SCARLETT_MS_ABI HLE__strtoui64(const char* str, char** endptr, int base) noexcept {
+    return HLE_strtoull(str, endptr, base);
+}
+
+float SCARLETT_MS_ABI HLE_strtof(const char* str, char** endptr) noexcept {
+    if (!str) {
+        if (endptr) *endptr = nullptr;
+        tl_crt_errno = EINVAL;
+        return 0.0f;
+    }
+    errno = 0;
+    const float val = std::strtof(str, endptr);
+    if (errno != 0) tl_crt_errno = errno;
+    return val;
+}
+
+double SCARLETT_MS_ABI HLE_strtod(const char* str, char** endptr) noexcept {
+    if (!str) {
+        if (endptr) *endptr = nullptr;
+        tl_crt_errno = EINVAL;
+        return 0.0;
+    }
+    errno = 0;
+    const double val = std::strtod(str, endptr);
+    if (errno != 0) tl_crt_errno = errno;
+    return val;
+}
+
+int SCARLETT_MS_ABI HLE_isalnum(int c) noexcept  { return (c == -1) ? 0 : std::isalnum(c & 0xFF); }
+int SCARLETT_MS_ABI HLE_isalpha(int c) noexcept  { return (c == -1) ? 0 : std::isalpha(c & 0xFF); }
+int SCARLETT_MS_ABI HLE_isdigit(int c) noexcept  { return (c == -1) ? 0 : std::isdigit(c & 0xFF); }
+int SCARLETT_MS_ABI HLE_islower(int c) noexcept  { return (c == -1) ? 0 : std::islower(c & 0xFF); }
+int SCARLETT_MS_ABI HLE_isspace(int c) noexcept  { return (c == -1) ? 0 : std::isspace(c & 0xFF); }
+int SCARLETT_MS_ABI HLE_isxdigit(int c) noexcept { return (c == -1) ? 0 : std::isxdigit(c & 0xFF); }
+int SCARLETT_MS_ABI HLE_tolower(int c) noexcept  { return (c == -1) ? -1 : std::tolower(c & 0xFF); }
+int SCARLETT_MS_ABI HLE_toupper(int c) noexcept  { return (c == -1) ? -1 : std::toupper(c & 0xFF); }
+
+size_t SCARLETT_MS_ABI HLE_strcspn(const char* str1, const char* str2) noexcept {
+    if (!str1 || !str2) return 0U;
+    return std::strcspn(str1, str2);
+}
+
+const char* SCARLETT_MS_ABI HLE_strpbrk(const char* str1, const char* str2) noexcept {
+    if (!str1 || !str2) return nullptr;
+    return std::strpbrk(str1, str2);
+}
+
+char* SCARLETT_MS_ABI HLE_strtok(char* str, const char* delim) noexcept {
+    static thread_local char* tl_strtok_ctx = nullptr;
+    return HLE_strtok_s(str, delim, &tl_strtok_ctx);
+}
+
+char* SCARLETT_MS_ABI HLE_strtok_s(char* str, const char* delim, char** context) noexcept {
+    if (!delim || !context) return nullptr;
+    return ::strtok_r(str, delim, context);
+}
+
+char* SCARLETT_MS_ABI HLE_strncat(char* dst, const char* src, size_t count) noexcept {
+    if (!dst || !src) return dst;
+    return std::strncat(dst, src, count);
+}
+
+int SCARLETT_MS_ABI HLE__wcsnicmp(const char16_t* s1, const char16_t* s2, size_t count) noexcept {
+    if (count == 0U || s1 == s2) return 0;
+    if (!s1) return -1;
+    if (!s2) return 1;
+    for (size_t i = 0; i < count; ++i) {
+        const char16_t c1 = Utf16ToLowerAscii(s1[i]);
+        const char16_t c2 = Utf16ToLowerAscii(s2[i]);
+        if (c1 != c2) return static_cast<int>(c1) - static_cast<int>(c2);
+        if (c1 == u'\0') return 0;
+    }
+    return 0;
+}
+
+int SCARLETT_MS_ABI HLE__wcsicoll(const char16_t* s1, const char16_t* s2) noexcept {
+    if (s1 == s2) return 0;
+    if (!s1) return -1;
+    if (!s2) return 1;
+    for (size_t i = 0;; ++i) {
+        const char16_t c1 = Utf16ToLowerAscii(s1[i]);
+        const char16_t c2 = Utf16ToLowerAscii(s2[i]);
+        if (c1 != c2) return static_cast<int>(c1) - static_cast<int>(c2);
+        if (c1 == u'\0') return 0;
+    }
+}
+
+GuestLconv* SCARLETT_MS_ABI HLE_localeconv() noexcept {
+    static char s_dot[]   = ".";
+    static char s_empty[] = "";
+    static GuestLconv s_lconv{
+        s_dot,   // decimal_point
+        s_empty, // thousands_sep
+        s_empty, // grouping
+        s_empty, // int_curr_symbol
+        s_empty, // currency_symbol
+        s_empty, // mon_decimal_point
+        s_empty, // mon_thousands_sep
+        s_empty, // mon_grouping
+        s_empty, // positive_sign
+        s_empty, // negative_sign
+        CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX,
+        CHAR_MAX, CHAR_MAX, CHAR_MAX, CHAR_MAX
+    };
+    return &s_lconv;
+}
+
+float SCARLETT_MS_ABI HLE_nextafterf(float x, float y) noexcept {
+    return std::nextafterf(x, y);
+}
+
+float SCARLETT_MS_ABI HLE_remainderf(float x, float y) noexcept {
+    return std::remainderf(x, y);
+}
+
+float SCARLETT_MS_ABI HLE_sinhf(float x) noexcept {
+    return std::sinhf(x);
+}
+
+int16_t SCARLETT_MS_ABI HLE__dtest(double* px) noexcept {
+    if (!px) return 0;
+    return ClassifyFp(std::fpclassify(*px));
+}
+
+int16_t SCARLETT_MS_ABI HLE__fdtest(float* px) noexcept {
+    if (!px) return 0;
+    return ClassifyFp(std::fpclassify(*px));
+}
+
+int32_t SCARLETT_MS_ABI HLE__fdsign(float x) noexcept {
+    return std::signbit(x) ? 0x8000 : 0;
 }
 
 } // namespace scarlett::kernelx

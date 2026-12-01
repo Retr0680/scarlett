@@ -6,6 +6,7 @@
 #include "scarlett/kernelx/sync_primitives.hpp"
 #include "scarlett/kernelx/ucrt_win32_hle.hpp"
 #include "scarlett/kernelx/kernelx_mvp.hpp"
+#include "scarlett/kernelx/registry_spoof.hpp"
 #include "scarlett/shader_lifter/xs2_cfg_parser.hpp"
 #include "scarlett/shader_lifter/xs2_divergence_emulator.hpp"
 #include "scarlett/shader_lifter/dxil_spirv_compiler.hpp"
@@ -2649,6 +2650,174 @@ int main() {
                      static_cast<double>(pow23),
                      static_cast<long long>(t_now),
                      tm_str);
+    }
+
+    // =========================================================================
+    // STAGE 20: CreateEventA, Thread/Affinity/Time/File HLEs, MSVCP140/UCRT & SIGTRAP
+    // =========================================================================
+    {
+        using namespace scarlett::kernelx;
+
+        // 1. CreateEventA via both direct HLE and GetProcAddress("api-ms-win-core-synch-l1-1-0.dll")
+        const HMODULE synch_mod = scarlett::cpu::HleMsAbi_LoadLibraryA("api-ms-win-core-synch-l1-1-0.dll");
+        assert(synch_mod != nullptr);
+        auto* pfn_create_event_a = reinterpret_cast<HANDLE(SCARLETT_MS_ABI*)(void*, BOOL, BOOL, LPCSTR)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(synch_mod, "CreateEventA"));
+        assert(pfn_create_event_a != nullptr);
+        HANDLE evt_a = pfn_create_event_a(nullptr, TRUE, FALSE, "Stage20EventA");
+        assert(evt_a != nullptr && evt_a != INVALID_HANDLE_VALUE);
+        assert(HLE_WaitForSingleObject(evt_a, 0U) == WAIT_TIMEOUT);
+        assert(HLE_SetEvent(evt_a) == TRUE);
+        assert(HLE_WaitForSingleObject(evt_a, 100U) == WAIT_OBJECT_0);
+        assert(HLE_CloseHandle(evt_a) == TRUE);
+
+        // 2. OpenThread, Priority, SuspendThread & ThreadGroupAffinity
+        const uint32_t self_tid = static_cast<uint32_t>(::getpid());
+        HANDLE self_thread = HLE_OpenThread(0x001F03FFU, FALSE, self_tid);
+        assert(self_thread != nullptr);
+        assert(HLE_SetThreadPriority(self_thread, 1) == TRUE);
+        assert(HLE_GetThreadPriority(self_thread) == 1);
+        assert(HLE_SuspendThread(self_thread) == 0U);
+        GuestGroupAffinity aff_set{};
+        aff_set.Mask  = 0x0FULL;
+        aff_set.Group = 0U;
+        GuestGroupAffinity aff_prev{};
+        assert(HLE_SetThreadGroupAffinity(self_thread, &aff_set, &aff_prev) == TRUE);
+        assert(aff_prev.Mask != 0ULL);
+        GuestGroupAffinity aff_cur{};
+        assert(HLE_GetThreadGroupAffinity(self_thread, &aff_cur) == TRUE);
+        assert(aff_cur.Mask == 0x0FULL && aff_cur.Group == 0U);
+
+        // 3. MSVCP140._Random_device / _Syserror_map / _Winerror_map
+        const HMODULE msvcp_mod = scarlett::cpu::HleMsAbi_LoadLibraryA("msvcp140.dll");
+        assert(msvcp_mod != nullptr);
+        auto* pfn_rand_dev = reinterpret_cast<uint32_t(SCARLETT_MS_ABI*)()>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(msvcp_mod, "?_Random_device@std@@YAIXZ"));
+        auto* pfn_syserr = reinterpret_cast<const char*(SCARLETT_MS_ABI*)(int)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(msvcp_mod, "?_Syserror_map@std@@YAPEBDH@Z"));
+        auto* pfn_winerr = reinterpret_cast<int(SCARLETT_MS_ABI*)(int)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(msvcp_mod, "?_Winerror_map@std@@YAHH@Z"));
+        assert(pfn_rand_dev != nullptr && pfn_syserr != nullptr && pfn_winerr != nullptr);
+        const uint32_t rng0 = pfn_rand_dev();
+        const uint32_t rng1 = pfn_rand_dev();
+        assert(rng0 != 0U || rng1 != 0U);
+        (void)rng1;
+        assert(std::strcmp(pfn_syserr(2), "no such file or directory") == 0);
+        assert(pfn_winerr(2) == 2); // ENOENT
+
+        // 4. GetDiskFreeSpaceExW, FileTime<->SystemTime, MoveFileExW, DeleteFileW, FormatMessageA/LocalFree, VirtualQueryEx, RegOpenKeyW/RegCloseKey
+        const std::filesystem::path stage20_pkg =
+            std::filesystem::temp_directory_path() / ("scarlett_stage20_fs_" + std::to_string(::getpid()));
+        std::error_code s20_ec;
+        std::filesystem::create_directories(stage20_pkg, s20_ec);
+        scarlett::xstorage::VirtualVolumeRouter::Initialize(stage20_pkg);
+
+        uint64_t avail_bytes = 0, total_bytes = 0, free_bytes = 0;
+        assert(HLE_GetDiskFreeSpaceExW(u"G:\\", &avail_bytes, &total_bytes, &free_bytes) == TRUE);
+        assert(total_bytes > 0ULL && avail_bytes <= total_bytes && free_bytes <= total_bytes);
+
+        GuestSystemTime sys_in{2026, 12, 2, 1, 14, 30, 45, 250};
+        FILETIME ft_utc{}, ft_local{}, ft_utc_back{};
+        assert(HLE_SystemTimeToFileTime(&sys_in, &ft_utc) == TRUE);
+        assert(HLE_FileTimeToLocalFileTime(&ft_utc, &ft_local) == TRUE);
+        assert(HLE_LocalFileTimeToFileTime(&ft_local, &ft_utc_back) == TRUE);
+        assert(ft_utc_back.dwLowDateTime == ft_utc.dwLowDateTime &&
+               ft_utc_back.dwHighDateTime == ft_utc.dwHighDateTime);
+        GuestSystemTime sys_out{};
+        assert(HLE_FileTimeToSystemTime(&ft_utc, &sys_out) == TRUE);
+        assert(sys_out.wYear == 2026 && sys_out.wMonth == 12 && sys_out.wDay == 1 &&
+               sys_out.wHour == 14 && sys_out.wMinute == 30 && sys_out.wSecond == 45 &&
+               sys_out.wMilliseconds == 250);
+
+        HANDLE tmp_f = scarlett::xstorage::VirtualVolumeRouter::HLE_CreateFileW(
+            u"T:\\stage20_tmp.bin", GENERIC_WRITE | GENERIC_READ, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        assert(tmp_f != INVALID_HANDLE_VALUE);
+        const char payload[] = "scarlett20";
+        DWORD written = 0;
+        assert(scarlett::xstorage::VirtualVolumeRouter::HLE_WriteFile(tmp_f, payload, 10U, &written, nullptr) == TRUE);
+        assert(written == 10U);
+        assert(HLE_FlushFileBuffers(tmp_f) == TRUE);
+        assert(HLE_SetEndOfFile(tmp_f) == TRUE);
+        FILETIME ft_c{}, ft_a{}, ft_w{};
+        assert(HLE_GetFileTime(tmp_f, &ft_c, &ft_a, &ft_w) == TRUE);
+        assert(HLE_SetFileTime(tmp_f, nullptr, &ft_utc, &ft_utc) == TRUE);
+        assert(HLE_CloseHandle(tmp_f) == TRUE);
+        (void)ft_c;
+        (void)ft_a;
+        (void)ft_w;
+        assert(HLE_SetFileAttributesW(u"T:\\stage20_tmp.bin", FILE_ATTRIBUTE_NORMAL) == TRUE);
+        assert(HLE_MoveFileExW(u"T:\\stage20_tmp.bin", u"T:\\stage20_moved.bin", 1U) == TRUE);
+        assert(HLE_GetFileAttributesA("T:\\stage20_moved.bin") != INVALID_FILE_ATTRIBUTES);
+        assert(HLE_DeleteFileW(u"T:\\stage20_moved.bin") == TRUE);
+        std::filesystem::remove_all(stage20_pkg, s20_ec);
+
+        char* alloc_msg = nullptr;
+        const uint32_t fmt_len = HLE_FormatMessageA(0x00001100U, nullptr, 2U, 0U, reinterpret_cast<char*>(&alloc_msg), 0U, nullptr);
+        assert(fmt_len > 0U && alloc_msg != nullptr);
+        assert(HLE_LocalFree(alloc_msg) == nullptr);
+
+        GuestMemoryBasicInfo mbi{};
+        assert(HLE_VirtualQueryEx(HLE_GetCurrentProcess(), reinterpret_cast<const void*>(&sys_in), &mbi, sizeof(mbi)) == sizeof(mbi));
+        assert(mbi.State == 0x1000U && mbi.RegionSize >= 4096ULL);
+
+        HKEY reg_key = nullptr;
+        assert(HLE_RegOpenKeyW(reinterpret_cast<HKEY>(0x80000002ULL), u"Software\\Microsoft\\GameCore", &reg_key) == 0);
+        assert(reg_key != nullptr);
+        assert(HLE_RegCloseKey(reg_key) == 0);
+        assert(HLE_RegOpenKeyW(reinterpret_cast<HKEY>(0x80000002ULL), u"SOFTWARE\\ScarlettMissingKey", &reg_key) == ERROR_FILE_NOT_FOUND);
+
+        // 5. UCRT conversions, tokens, locale & fp helpers
+        char* end_u64 = nullptr;
+        assert(HLE_strtoull("0xCAFEBABE1234", &end_u64, 0) == 0xCAFEBABE1234ULL);
+        assert(end_u64 != nullptr && *end_u64 == '\0');
+        assert(HLE_strtod("3.5", nullptr) == 3.5);
+        char itoa_buf[32]{};
+        assert(std::strcmp(HLE__itoa(-42, itoa_buf, 10), "-42") == 0);
+        char tok_buf[] = "alpha,beta;gamma";
+        char* tok_ctx = nullptr;
+        assert(std::strcmp(HLE_strtok_s(tok_buf, ",;", &tok_ctx), "alpha") == 0);
+        assert(std::strcmp(HLE_strtok_s(nullptr, ",;", &tok_ctx), "beta") == 0);
+        assert(HLE__wcsnicmp(u"XboxOne", u"xboxoneX", 7U) == 0);
+        assert(std::strcmp(HLE_localeconv()->decimal_point, ".") == 0);
+        assert(HLE_nextafterf(1.0f, 2.0f) > 1.0f);
+        float f_zero = -0.0f;
+        assert(HLE__fdtest(&f_zero) == 0);
+        assert(HLE__fdsign(-1.0f) == 0x8000);
+
+        // 6. Forked SIGTRAP (int3) Guest Fault Reporter verification
+        int trap_pipe[2]{-1, -1};
+        assert(::pipe(trap_pipe) == 0);
+        const pid_t trap_pid = ::fork();
+        assert(trap_pid >= 0);
+        if (trap_pid == 0) {
+            ::close(trap_pipe[0]);
+            ::dup2(trap_pipe[1], STDERR_FILENO);
+            ::close(trap_pipe[1]);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            scarlett::cpu::RecordRecentHleCall("kernel32.dll", "CreateEventA");
+            asm volatile("int3");
+            std::_Exit(0);
+        }
+        ::close(trap_pipe[1]);
+        std::string trap_log;
+        char pipe_chunk[512]{};
+        for (;;) {
+            const ssize_t n = ::read(trap_pipe[0], pipe_chunk, sizeof(pipe_chunk));
+            if (n <= 0) break;
+            trap_log.append(pipe_chunk, static_cast<size_t>(n));
+        }
+        ::close(trap_pipe[0]);
+        int trap_status = 0;
+        assert(::waitpid(trap_pid, &trap_status, 0) == trap_pid);
+        assert(WIFEXITED(trap_status) && WEXITSTATUS(trap_status) == (128 + SIGTRAP));
+        assert(trap_log.find("[GUEST FAULT DIAGNOSTIC]") != std::string::npos);
+        assert(trap_log.find("SIGTRAP") != std::string::npos);
+        assert(trap_log.find("Fault RIP") != std::string::npos);
+        assert(trap_log.find("kernel32.dll!CreateEventA") != std::string::npos);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 20 CreateEventA/ThreadAffinity/FS/MSVCP140/UCRT/SIGTRAP (Rng=0x%08X, SIGTRAP exit=%d) Verified.\n\n",
+                     rng0, WEXITSTATUS(trap_status));
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");

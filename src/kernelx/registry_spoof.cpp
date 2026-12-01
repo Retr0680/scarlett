@@ -58,4 +58,15 @@ LSTATUS SCARLETT_MS_ABI HLE_RegQueryValueExW(
     return ERROR_FILE_NOT_FOUND;
 }
 
+LSTATUS SCARLETT_MS_ABI HLE_RegOpenKeyW(
+    HKEY hKey,
+    LPCWSTR lpSubKey,
+    PHKEY phkResult) noexcept {
+    return HLE_RegOpenKeyExW(hKey, lpSubKey, 0U, 0x20019U, phkResult);
+}
+
+LSTATUS SCARLETT_MS_ABI HLE_RegCloseKey(HKEY /*hKey*/) noexcept {
+    return ERROR_SUCCESS;
+}
+
 }

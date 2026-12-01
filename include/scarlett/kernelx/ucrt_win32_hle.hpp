@@ -304,4 +304,118 @@ int64_t SCARLETT_MS_ABI HLE__Query_perf_counter() noexcept;
 int64_t SCARLETT_MS_ABI HLE__Query_perf_frequency() noexcept;
 int64_t SCARLETT_MS_ABI HLE__Xtime_get_ticks() noexcept;
 
+// --- MSVCP140.dll & VCRUNTIME140.dll Utilities / Throwers ---
+uint32_t    SCARLETT_MS_ABI HLE_MSVCP_Random_device() noexcept;
+const char* SCARLETT_MS_ABI HLE_MSVCP_Syserror_map(int err) noexcept;
+int         SCARLETT_MS_ABI HLE_MSVCP_Winerror_map(int err) noexcept;
+void        SCARLETT_MS_ABI HLE_MSVCP_Xbad_alloc() noexcept;
+void        SCARLETT_MS_ABI HLE_MSVCP_Xlength_error(const char* msg) noexcept;
+void        SCARLETT_MS_ABI HLE_MSVCP_Xout_of_range(const char* msg) noexcept;
+void        SCARLETT_MS_ABI HLE_MSVCP_Xruntime_error(const char* msg) noexcept;
+void        SCARLETT_MS_ABI HLE_MSVCP_Xinvalid_argument(const char* msg) noexcept;
+void        SCARLETT_MS_ABI HLE_MSVCP_Throw_C_error(int err) noexcept;
+int         SCARLETT_MS_ABI HLE__purecall() noexcept;
+using PurecallHandlerFn = void(SCARLETT_MS_ABI*)();
+PurecallHandlerFn SCARLETT_MS_ABI HLE__set_purecall_handler(PurecallHandlerFn handler) noexcept;
+
+// --- Win32 Debug, Error, File, Time, Locale, FormatMessage & VM Queries ---
+struct alignas(8) GuestMemoryBasicInfo {
+    void*     BaseAddress;
+    void*     AllocationBase;
+    uint32_t  AllocationProtect;
+    uint16_t  PartitionId;
+    uint16_t  ReservedPad;
+    uint64_t  RegionSize;
+    uint32_t  State;
+    uint32_t  Protect;
+    uint32_t  Type;
+};
+static_assert(sizeof(GuestMemoryBasicInfo) == 48);
+
+BOOL     SCARLETT_MS_ABI HLE_IsDebuggerPresent() noexcept;
+LONG     SCARLETT_MS_ABI HLE_UnhandledExceptionFilter(PEXCEPTION_POINTERS ExceptionInfo) noexcept;
+BOOL     SCARLETT_MS_ABI HLE_TerminateProcess(HANDLE hProcess, uint32_t uExitCode) noexcept;
+BOOL     SCARLETT_MS_ABI HLE_DeleteFileW(LPCWSTR lpFileName) noexcept;
+BOOL     SCARLETT_MS_ABI HLE_FlushFileBuffers(HANDLE hFile) noexcept;
+BOOL     SCARLETT_MS_ABI HLE_GetDiskFreeSpaceExW(LPCWSTR lpDirectoryName,
+                                                   uint64_t* lpFreeBytesAvailableToCaller,
+                                                   uint64_t* lpTotalNumberOfBytes,
+                                                   uint64_t* lpTotalNumberOfFreeBytes) noexcept;
+uint32_t SCARLETT_MS_ABI HLE_GetFileAttributesA(LPCSTR lpFileName) noexcept;
+BOOL     SCARLETT_MS_ABI HLE_GetFileTime(HANDLE hFile, FILETIME* lpCreationTime,
+                                           FILETIME* lpLastAccessTime, FILETIME* lpLastWriteTime) noexcept;
+BOOL     SCARLETT_MS_ABI HLE_SetEndOfFile(HANDLE hFile) noexcept;
+BOOL     SCARLETT_MS_ABI HLE_SetFileAttributesW(LPCWSTR lpFileName, uint32_t dwFileAttributes) noexcept;
+BOOL     SCARLETT_MS_ABI HLE_SetFileTime(HANDLE hFile, const FILETIME* lpCreationTime,
+                                           const FILETIME* lpLastAccessTime, const FILETIME* lpLastWriteTime) noexcept;
+BOOL     SCARLETT_MS_ABI HLE_MoveFileExW(LPCWSTR lpExistingFileName, LPCWSTR lpNewFileName, uint32_t dwFlags) noexcept;
+BOOL     SCARLETT_MS_ABI HLE_FileTimeToLocalFileTime(const FILETIME* lpFileTime, FILETIME* lpLocalFileTime) noexcept;
+BOOL     SCARLETT_MS_ABI HLE_LocalFileTimeToFileTime(const FILETIME* lpLocalFileTime, FILETIME* lpFileTime) noexcept;
+BOOL     SCARLETT_MS_ABI HLE_FileTimeToSystemTime(const FILETIME* lpFileTime, GuestSystemTime* lpSystemTime) noexcept;
+BOOL     SCARLETT_MS_ABI HLE_SystemTimeToFileTime(const GuestSystemTime* lpSystemTime, FILETIME* lpFileTime) noexcept;
+int      SCARLETT_MS_ABI HLE_GetUserDefaultLocaleName(LPWSTR lpLocaleName, int cchLocaleName) noexcept;
+uint32_t SCARLETT_MS_ABI HLE_LocaleNameToLCID(LPCWSTR lpName, uint32_t dwFlags) noexcept;
+uint32_t SCARLETT_MS_ABI HLE_FormatMessageA(uint32_t dwFlags, const void* lpSource, uint32_t dwMessageId,
+                                              uint32_t dwLanguageId, char* lpBuffer, uint32_t nSize, void* Arguments) noexcept;
+void*    SCARLETT_MS_ABI HLE_LocalFree(void* hMem) noexcept;
+uint64_t SCARLETT_MS_ABI HLE_VirtualQueryEx(HANDLE hProcess, const void* lpAddress,
+                                            GuestMemoryBasicInfo* lpBuffer, uint64_t dwLength) noexcept;
+
+// --- UCRT Conversion, Ctype, String, Locale & Math Extensions ---
+struct GuestLconv {
+    char* decimal_point;
+    char* thousands_sep;
+    char* grouping;
+    char* int_curr_symbol;
+    char* currency_symbol;
+    char* mon_decimal_point;
+    char* mon_thousands_sep;
+    char* mon_grouping;
+    char* positive_sign;
+    char* negative_sign;
+    char  int_frac_digits;
+    char  frac_digits;
+    char  p_cs_precedes;
+    char  p_sep_by_space;
+    char  n_cs_precedes;
+    char  n_sep_by_space;
+    char  p_sign_posn;
+    char  n_sign_posn;
+};
+
+int32_t     SCARLETT_MS_ABI HLE_atoi(const char* str) noexcept;
+int64_t     SCARLETT_MS_ABI HLE_atoll(const char* str) noexcept;
+double      SCARLETT_MS_ABI HLE_atof(const char* str) noexcept;
+char*       SCARLETT_MS_ABI HLE__itoa(int32_t value, char* buffer, int radix) noexcept;
+int32_t     SCARLETT_MS_ABI HLE_strtol(const char* str, char** endptr, int base) noexcept;
+int64_t     SCARLETT_MS_ABI HLE_strtoll(const char* str, char** endptr, int base) noexcept;
+uint32_t    SCARLETT_MS_ABI HLE_strtoul(const char* str, char** endptr, int base) noexcept;
+uint64_t    SCARLETT_MS_ABI HLE_strtoull(const char* str, char** endptr, int base) noexcept;
+int64_t     SCARLETT_MS_ABI HLE__strtoi64(const char* str, char** endptr, int base) noexcept;
+uint64_t    SCARLETT_MS_ABI HLE__strtoui64(const char* str, char** endptr, int base) noexcept;
+float       SCARLETT_MS_ABI HLE_strtof(const char* str, char** endptr) noexcept;
+double      SCARLETT_MS_ABI HLE_strtod(const char* str, char** endptr) noexcept;
+int         SCARLETT_MS_ABI HLE_isalnum(int c) noexcept;
+int         SCARLETT_MS_ABI HLE_isalpha(int c) noexcept;
+int         SCARLETT_MS_ABI HLE_isdigit(int c) noexcept;
+int         SCARLETT_MS_ABI HLE_islower(int c) noexcept;
+int         SCARLETT_MS_ABI HLE_isspace(int c) noexcept;
+int         SCARLETT_MS_ABI HLE_isxdigit(int c) noexcept;
+int         SCARLETT_MS_ABI HLE_tolower(int c) noexcept;
+int         SCARLETT_MS_ABI HLE_toupper(int c) noexcept;
+size_t      SCARLETT_MS_ABI HLE_strcspn(const char* str1, const char* str2) noexcept;
+const char* SCARLETT_MS_ABI HLE_strpbrk(const char* str1, const char* str2) noexcept;
+char*       SCARLETT_MS_ABI HLE_strtok(char* str, const char* delim) noexcept;
+char*       SCARLETT_MS_ABI HLE_strtok_s(char* str, const char* delim, char** context) noexcept;
+char*       SCARLETT_MS_ABI HLE_strncat(char* dst, const char* src, size_t count) noexcept;
+int         SCARLETT_MS_ABI HLE__wcsnicmp(const char16_t* s1, const char16_t* s2, size_t count) noexcept;
+int         SCARLETT_MS_ABI HLE__wcsicoll(const char16_t* s1, const char16_t* s2) noexcept;
+GuestLconv* SCARLETT_MS_ABI HLE_localeconv() noexcept;
+float       SCARLETT_MS_ABI HLE_nextafterf(float x, float y) noexcept;
+float       SCARLETT_MS_ABI HLE_remainderf(float x, float y) noexcept;
+float       SCARLETT_MS_ABI HLE_sinhf(float x) noexcept;
+int16_t     SCARLETT_MS_ABI HLE__dtest(double* px) noexcept;
+int16_t     SCARLETT_MS_ABI HLE__fdtest(float* px) noexcept;
+int32_t     SCARLETT_MS_ABI HLE__fdsign(float x) noexcept;
+
 } // namespace scarlett::kernelx

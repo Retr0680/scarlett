@@ -27,6 +27,8 @@ struct WaitableObject {
     DWORD                  exit_code      = STILL_ACTIVE;
     DWORD                  tid            = 0;
     uint32_t               suspend_cnt    = 0;
+    int                    priority       = 0;
+    GuestGroupAffinity     affinity{0xFFULL, 0U, {}};
     LONG                   sem_count      = 0;
     LONG                   sem_max        = 1;
     DWORD                  owner_tid      = 0;
@@ -180,6 +182,18 @@ HANDLE SCARLETT_MS_ABI HLE_CreateEventW(
     reg.next_handle += 8ULL;
     reg.handles.emplace(h, std::move(obj));
     return h;
+}
+
+HANDLE SCARLETT_MS_ABI HLE_CreateEventA(
+    LPSECURITY_ATTRIBUTES lpEventAttributes,
+    BOOL bManualReset,
+    BOOL bInitialState,
+    LPCSTR lpName) noexcept {
+    if (!lpName) {
+        return HLE_CreateEventW(lpEventAttributes, bManualReset, bInitialState, nullptr);
+    }
+    const std::u16string wname = scarlett::utf::ToUtf16(lpName);
+    return HLE_CreateEventW(lpEventAttributes, bManualReset, bInitialState, wname.c_str());
 }
 
 BOOL SCARLETT_MS_ABI HLE_SetEvent(HANDLE hEvent) noexcept {
@@ -546,6 +560,123 @@ HANDLE CreateTrackedThreadHandle(
     }
     if (out_tid) *out_tid = obj->tid;
     return handle;
+}
+
+DWORD SCARLETT_MS_ABI HLE_SuspendThread(HANDLE hThread) noexcept {
+    if (!hThread) return static_cast<DWORD>(-1);
+    auto& reg = GetWaitableRegistry();
+    std::scoped_lock lock(reg.mtx);
+    if (hThread == GetCurrentThread()) {
+        return 0U;
+    }
+    auto it = reg.handles.find(hThread);
+    if (it == reg.handles.end() || it->second->kind != WaitableKind::Thread) {
+        return static_cast<DWORD>(-1);
+    }
+    const DWORD prev = it->second->suspend_cnt;
+    ++it->second->suspend_cnt;
+    return prev;
+}
+
+HANDLE SCARLETT_MS_ABI HLE_OpenThread(
+    DWORD /*dwDesiredAccess*/,
+    BOOL /*bInheritHandle*/,
+    DWORD dwThreadId) noexcept {
+    auto& reg = GetWaitableRegistry();
+    std::scoped_lock lock(reg.mtx);
+    for (const auto& [h, obj] : reg.handles) {
+        if (obj->kind == WaitableKind::Thread && obj->tid == dwThreadId) {
+            auto clone = std::make_shared<WaitableObject>();
+            clone->kind     = WaitableKind::Thread;
+            clone->tid      = obj->tid;
+            clone->finished = obj->finished;
+            clone->exit_code= obj->exit_code;
+            clone->priority = obj->priority;
+            clone->affinity = obj->affinity;
+            HANDLE out = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(reg.next_handle));
+            reg.next_handle += 8ULL;
+            reg.handles.emplace(out, std::move(clone));
+            return out;
+        }
+    }
+    auto self_obj = std::make_shared<WaitableObject>();
+    self_obj->kind = WaitableKind::Thread;
+    self_obj->tid  = dwThreadId ? dwThreadId : GetCurrentThreadId();
+    HANDLE out = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(reg.next_handle));
+    reg.next_handle += 8ULL;
+    reg.handles.emplace(out, std::move(self_obj));
+    return out;
+}
+
+int SCARLETT_MS_ABI HLE_GetThreadPriority(HANDLE hThread) noexcept {
+    if (!hThread) return 0x7FFFFFFF; // THREAD_PRIORITY_ERROR_RETURN
+    if (hThread == GetCurrentThread()) return 0;
+    auto& reg = GetWaitableRegistry();
+    std::scoped_lock lock(reg.mtx);
+    auto it = reg.handles.find(hThread);
+    if (it == reg.handles.end() || it->second->kind != WaitableKind::Thread) {
+        return 0x7FFFFFFF;
+    }
+    return it->second->priority;
+}
+
+BOOL SCARLETT_MS_ABI HLE_SetThreadPriority(HANDLE hThread, int nPriority) noexcept {
+    if (!hThread) return FALSE;
+    if (hThread == GetCurrentThread()) return TRUE;
+    auto& reg = GetWaitableRegistry();
+    std::scoped_lock lock(reg.mtx);
+    auto it = reg.handles.find(hThread);
+    if (it == reg.handles.end() || it->second->kind != WaitableKind::Thread) {
+        return FALSE;
+    }
+    it->second->priority = nPriority;
+    return TRUE;
+}
+
+namespace {
+std::mutex g_cur_thread_aff_mtx;
+GuestGroupAffinity g_cur_thread_aff{0xFFULL, 0U, {}};
+} // namespace
+
+BOOL SCARLETT_MS_ABI HLE_GetThreadGroupAffinity(
+    HANDLE hThread,
+    GuestGroupAffinity* GroupAffinity) noexcept {
+    if (!hThread || !GroupAffinity) return FALSE;
+    if (hThread == GetCurrentThread()) {
+        std::scoped_lock lock(g_cur_thread_aff_mtx);
+        *GroupAffinity = g_cur_thread_aff;
+        return TRUE;
+    }
+    auto& reg = GetWaitableRegistry();
+    std::scoped_lock lock(reg.mtx);
+    auto it = reg.handles.find(hThread);
+    if (it == reg.handles.end() || it->second->kind != WaitableKind::Thread) {
+        return FALSE;
+    }
+    *GroupAffinity = it->second->affinity;
+    return TRUE;
+}
+
+BOOL SCARLETT_MS_ABI HLE_SetThreadGroupAffinity(
+    HANDLE hThread,
+    const GuestGroupAffinity* GroupAffinity,
+    GuestGroupAffinity* PreviousGroupAffinity) noexcept {
+    if (!hThread || !GroupAffinity || GroupAffinity->Mask == 0ULL) return FALSE;
+    if (hThread == GetCurrentThread()) {
+        std::scoped_lock lock(g_cur_thread_aff_mtx);
+        if (PreviousGroupAffinity) *PreviousGroupAffinity = g_cur_thread_aff;
+        g_cur_thread_aff = *GroupAffinity;
+        return TRUE;
+    }
+    auto& reg = GetWaitableRegistry();
+    std::scoped_lock lock(reg.mtx);
+    auto it = reg.handles.find(hThread);
+    if (it == reg.handles.end() || it->second->kind != WaitableKind::Thread) {
+        return FALSE;
+    }
+    if (PreviousGroupAffinity) *PreviousGroupAffinity = it->second->affinity;
+    it->second->affinity = *GroupAffinity;
+    return TRUE;
 }
 
 }

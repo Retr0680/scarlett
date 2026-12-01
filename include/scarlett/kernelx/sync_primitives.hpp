@@ -21,12 +21,25 @@ inline void CpuYield() noexcept {
 #endif
 }
 
+struct GuestGroupAffinity {
+    ULONG_PTR Mask;
+    WORD      Group;
+    WORD      Reserved[3];
+};
+static_assert(sizeof(GuestGroupAffinity) == 16);
+
 // Win32 / KernelX Event, Wait, Thread, and CriticalSection HLE primitives
 HANDLE SCARLETT_MS_ABI HLE_CreateEventW(
     LPSECURITY_ATTRIBUTES lpEventAttributes,
     BOOL bManualReset,
     BOOL bInitialState,
     LPCWSTR lpName) noexcept;
+
+HANDLE SCARLETT_MS_ABI HLE_CreateEventA(
+    LPSECURITY_ATTRIBUTES lpEventAttributes,
+    BOOL bManualReset,
+    BOOL bInitialState,
+    LPCSTR lpName) noexcept;
 
 BOOL SCARLETT_MS_ABI HLE_SetEvent(HANDLE hEvent) noexcept;
 BOOL SCARLETT_MS_ABI HLE_ResetEvent(HANDLE hEvent) noexcept;
@@ -83,8 +96,17 @@ BOOL SCARLETT_MS_ABI HLE_TryEnterCriticalSection(LPCRITICAL_SECTION lpCriticalSe
 void SCARLETT_MS_ABI HLE_LeaveCriticalSection(LPCRITICAL_SECTION lpCriticalSection) noexcept;
 void SCARLETT_MS_ABI HLE_DeleteCriticalSection(LPCRITICAL_SECTION lpCriticalSection) noexcept;
 
-BOOL SCARLETT_MS_ABI HLE_GetExitCodeThread(HANDLE hThread, LPDWORD lpExitCode) noexcept;
+BOOL  SCARLETT_MS_ABI HLE_GetExitCodeThread(HANDLE hThread, LPDWORD lpExitCode) noexcept;
 DWORD SCARLETT_MS_ABI HLE_ResumeThread(HANDLE hThread) noexcept;
+DWORD SCARLETT_MS_ABI HLE_SuspendThread(HANDLE hThread) noexcept;
+HANDLE SCARLETT_MS_ABI HLE_OpenThread(DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwThreadId) noexcept;
+int   SCARLETT_MS_ABI HLE_GetThreadPriority(HANDLE hThread) noexcept;
+BOOL  SCARLETT_MS_ABI HLE_SetThreadPriority(HANDLE hThread, int nPriority) noexcept;
+BOOL  SCARLETT_MS_ABI HLE_GetThreadGroupAffinity(HANDLE hThread, GuestGroupAffinity* GroupAffinity) noexcept;
+BOOL  SCARLETT_MS_ABI HLE_SetThreadGroupAffinity(
+    HANDLE hThread,
+    const GuestGroupAffinity* GroupAffinity,
+    GuestGroupAffinity* PreviousGroupAffinity) noexcept;
 
 // Internal thread-handle registration used by GuestThreadContext / HLE_CreateThread
 HANDLE CreateTrackedThreadHandle(
