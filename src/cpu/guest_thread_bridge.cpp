@@ -1982,6 +1982,10 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
         rdx = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RDX]);
         r8  = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_R8]);
         r9  = static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_R9]);
+        if (sig == SIGTRAP && rip >= 0x10000ULL &&
+            reinterpret_cast<const uint8_t*>(rip)[-1] == 0xCCU) {
+            --rip; // Point Fault RIP directly at the int3 (0xCC) instruction
+        }
     }
 #else
     (void)uctx;

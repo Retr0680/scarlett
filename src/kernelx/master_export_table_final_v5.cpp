@@ -565,6 +565,7 @@ static const ExportEntry kMasterExports[] = {
     {"ole32.dll", "CoTaskMemFree",    reinterpret_cast<void*>(&HLE_CoTaskMemFree)},
     {"ole32.dll", "PropVariantClear", reinterpret_cast<void*>(&HLE_PropVariantClear)},
     {"ole32.dll", "StringFromGUID2",  reinterpret_cast<void*>(&HLE_StringFromGUID2)},
+    {"rpcrt4.dll","UuidCreate",       reinterpret_cast<void*>(&HLE_UuidCreate)},
 
     {"api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlCaptureContext",      reinterpret_cast<void*>(&HLE_RtlCaptureContext)},
     {"api-ms-win-core-rtlsupport-l1-1-0.dll", "RtlLookupFunctionEntry", reinterpret_cast<void*>(&HLE_RtlLookupFunctionEntry)},

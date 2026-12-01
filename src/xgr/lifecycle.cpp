@@ -114,9 +114,16 @@ HRESULT SCARLETT_MS_ABI ApiSlotThunk(
     uint64_t a1,
     uint64_t a2,
     uint64_t a3) noexcept {
-    if (This && !This->logged_slots[Slot].exchange(true, std::memory_order_acq_rel)) {
-        std::fprintf(stdout, "[XGR] ApiVtableCall(GUID=%s, Slot=%zu)\n",
-                     This->guid_str.c_str(), Slot);
+    if (This) {
+        const bool first_hit = !This->logged_slots[Slot].exchange(true, std::memory_order_acq_rel);
+        if (Slot < 64U || first_hit) {
+            std::fprintf(stdout,
+                         "[XGR] ApiVtableCall(GUID=%s, Slot=%zu, Rax=%p, Rcx=%p)\n",
+                         This->guid_str.c_str(),
+                         Slot,
+                         static_cast<const void*>(This->vtable),
+                         static_cast<const void*>(This));
+        }
     }
     scarlett::cpu::RecordRecentHleCall("xgameruntime.dll", "QueryApiImplSlot");
     if (!This) return S_OK;

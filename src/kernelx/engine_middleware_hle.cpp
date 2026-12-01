@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <unistd.h>
 
 namespace scarlett::kernelx {
@@ -96,6 +97,37 @@ HRESULT SCARLETT_MS_ABI HLE_CoCreateGuid(void* pguid) noexcept {
     bytes[6] = static_cast<uint8_t>((bytes[6] & 0x0FU) | 0x40U); // UUID v4
     bytes[8] = static_cast<uint8_t>((bytes[8] & 0x3FU) | 0x80U); // RFC 4122 variant
     return S_OK;
+}
+
+uint32_t SCARLETT_MS_ABI HLE_UuidCreate(GUID* outUuid) noexcept {
+    scarlett::cpu::RecordRecentHleCall("rpcrt4.dll", "UuidCreate");
+    if (!outUuid) {
+        std::fprintf(stdout, "[RPC] UuidCreate(null) -> RPC_S_OK\n");
+        return 0U;
+    }
+
+    static thread_local std::mt19937_64 tl_rng([]() {
+        std::random_device rd;
+        const uint64_t hi = static_cast<uint64_t>(rd());
+        const uint64_t lo = static_cast<uint64_t>(rd());
+        return (hi << 32) ^ lo ^ static_cast<uint64_t>(::getpid());
+    }());
+
+    const uint64_t hi = tl_rng();
+    const uint64_t lo = tl_rng();
+    uint8_t raw[16]{};
+    std::memcpy(raw, &hi, 8U);
+    std::memcpy(raw + 8U, &lo, 8U);
+    std::memcpy(outUuid, raw, sizeof(GUID));
+    outUuid->Data3    = static_cast<uint16_t>((outUuid->Data3 & 0x0FFFU) | 0x4000U); // RFC 4122 v4
+    outUuid->Data4[0] = static_cast<uint8_t>((outUuid->Data4[0] & 0x3FU) | 0x80U);  // RFC 4122 variant
+
+    std::fprintf(stdout,
+                 "[RPC] UuidCreate({%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}) -> RPC_S_OK\n",
+                 outUuid->Data1, outUuid->Data2, outUuid->Data3,
+                 outUuid->Data4[0], outUuid->Data4[1], outUuid->Data4[2], outUuid->Data4[3],
+                 outUuid->Data4[4], outUuid->Data4[5], outUuid->Data4[6], outUuid->Data4[7]);
+    return 0U; // RPC_S_OK
 }
 
 HRESULT SCARLETT_MS_ABI HLE_CoCreateInstance(

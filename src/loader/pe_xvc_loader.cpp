@@ -312,6 +312,7 @@ void EnsureBuiltinHleModulesRegisteredLocked(LoaderGlobalState& st, const std::u
         "mfreadwrite.dll",
         "user32.dll",
         "ole32.dll",
+        "rpcrt4.dll",
         "vcruntime140_1.dll"
     };
     for (const char* dll : kBuiltinDlls) {

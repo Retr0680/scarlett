@@ -3206,6 +3206,83 @@ int main() {
                      reserve_4gb);
     }
 
+    // =========================================================================
+    // STAGE 25: rpcrt4.dll!UuidCreate, QueryApiImpl Slot[28] Tracing & int3 RIP-1
+    // =========================================================================
+    {
+        using namespace scarlett::kernelx;
+
+        // 1. rpcrt4.dll!UuidCreate via GetProcAddress
+        const HMODULE rpc_mod = HLE_LoadLibraryExW(u"rpcrt4.dll", nullptr, 0U);
+        assert(rpc_mod != nullptr);
+        using FnUuidCreate = uint32_t(SCARLETT_MS_ABI*)(GUID*);
+        auto* pfn_uuid_create = reinterpret_cast<FnUuidCreate>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(rpc_mod, "UuidCreate"));
+        assert(pfn_uuid_create != nullptr);
+
+        GUID uid{};
+        assert(pfn_uuid_create(&uid) == 0U);
+        const bool non_zero = (uid.Data1 != 0U || uid.Data2 != 0U || uid.Data3 != 0U);
+        assert(non_zero);
+        assert((uid.Data3 & 0xF000U) == 0x4000U);
+        assert((uid.Data4[0] & 0xC0U) == 0x80U);
+        (void)non_zero;
+
+        // 2. QueryApiImpl vtable[28] (+0xE0) invocation
+        const HMODULE xgr_mod = HLE_LoadLibraryExW(u"xgameruntime.dll", nullptr, 0x800U);
+        auto* pfn_query_api = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(const GUID*, const GUID*, void**)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "QueryApiImpl"));
+        assert(pfn_query_api != nullptr);
+        void* iface28 = nullptr;
+        assert(pfn_query_api(&uid, &uid, &iface28) == S_OK && iface28 != nullptr);
+        void* const* vt28 = *reinterpret_cast<void* const* const*>(iface28);
+        auto* pfn_slot28 = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, uint64_t)>(vt28[28]);
+        assert(pfn_slot28(iface28, 0x11223344ULL) == S_OK);
+        assert(pfn_slot28(iface28, 0x55667788ULL) == S_OK);
+
+        // 3. Exact SIGTRAP int3 RIP-1 reporting (int3 at +0x10 inside fake image)
+        void* trap_page = HLE_VirtualAlloc(nullptr, 4096U, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        assert(trap_page != nullptr);
+        auto* code = static_cast<uint8_t*>(trap_page);
+        std::memset(code, 0x90, 64U); // NOP sled
+        code[0x10] = 0xCCU;           // int3 at exact RVA +0x10
+        code[0x11] = 0xC3U;           // ret
+
+        int pipe_fds[2]{-1, -1};
+        assert(::pipe(pipe_fds) == 0);
+        const pid_t child = ::fork();
+        assert(child >= 0);
+        if (child == 0) {
+            ::close(pipe_fds[0]);
+            ::dup2(pipe_fds[1], STDERR_FILENO);
+            ::close(pipe_fds[1]);
+            scarlett::cpu::SetActiveGuestImageBase(reinterpret_cast<uint64_t>(trap_page), 4096U);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            using FnTrap = void(*)();
+            reinterpret_cast<FnTrap>(code + 0x10)();
+            std::_Exit(0);
+        }
+        ::close(pipe_fds[1]);
+        std::string diag;
+        char buf[512]{};
+        for (;;) {
+            const ssize_t n = ::read(pipe_fds[0], buf, sizeof(buf));
+            if (n <= 0) break;
+            diag.append(buf, static_cast<size_t>(n));
+        }
+        ::close(pipe_fds[0]);
+        int status = 0;
+        assert(::waitpid(child, &status, 0) == child);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == (128 + SIGTRAP));
+        assert(diag.find("SIGTRAP") != std::string::npos);
+        assert(diag.find("(RVA +0x0000000000000010)") != std::string::npos);
+        assert(HLE_VirtualFree(trap_page, 0U, MEM_RELEASE) == TRUE);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 25 UuidCreate/QueryApiVtbl[28]/SIGTRAP-RIP-1 (UuidData1=0x%08X, RVA=+0x10) Verified.\n\n",
+                     uid.Data1);
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }

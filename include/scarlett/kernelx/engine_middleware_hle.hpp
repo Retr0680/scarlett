@@ -101,4 +101,7 @@ HRESULT SCARLETT_MS_ABI HLE_MFShutdown() noexcept;
 HRESULT SCARLETT_MS_ABI HLE_MFCreateOutHandle(void** ppOut) noexcept;
 HRESULT SCARLETT_MS_ABI HLE_MFCreateSourceReaderFromMediaSource(void* pMediaSource, void* pAttributes, void** ppSourceReader) noexcept;
 
+// --- RPCRT4.dll ---
+uint32_t SCARLETT_MS_ABI HLE_UuidCreate(GUID* outUuid) noexcept;
+
 } // namespace scarlett::kernelx
