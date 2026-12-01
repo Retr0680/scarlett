@@ -2873,6 +2873,21 @@ int main() {
         assert(hr_uninit1 == S_OK && hr_uninit2 == S_OK);
         assert(!scarlett::xgr::IsXGameRuntimeInitialized());
         scarlett::xgr::HLE_XTaskQueueCloseHandle(q_handle);
+
+        // Verify LoadLibraryExW + GetProcAddress + XGameRuntimeInitializeWithOptions work even when GetActiveLoader() is null
+        scarlett::loader::PeXvcLoader* prev_active_loader = scarlett::loader::PeXvcLoader::GetActiveLoader();
+        scarlett::loader::PeXvcLoader::SetActiveLoader(nullptr);
+        const HMODULE xgr_no_active = scarlett::kernelx::HLE_LoadLibraryExW(u"xgameruntime.dll", nullptr, 0x800U);
+        assert(xgr_no_active != nullptr);
+        auto* pfn_init_opts_no_active = reinterpret_cast<FnXgrInitWithOpts>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(xgr_no_active, "XGameRuntimeInitializeWithOptions"));
+        auto* pfn_uninit_no_active = reinterpret_cast<FnXgrUninit>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(xgr_no_active, "XGameRuntimeUninitialize"));
+        assert(pfn_init_opts_no_active != nullptr && pfn_uninit_no_active != nullptr);
+        assert(pfn_init_opts_no_active(nullptr) == S_OK);
+        assert(pfn_uninit_no_active() == S_OK);
+        scarlett::loader::PeXvcLoader::SetActiveLoader(prev_active_loader);
+
         (void)hr_opts;
         (void)hr_init;
         (void)hr_uninit1;

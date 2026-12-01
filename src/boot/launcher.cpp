@@ -252,6 +252,9 @@ int main(int argc, char** argv) {
         image.imports_resolved,
         image.unresolved_count);
 
+    // Ensure the main image loader remains active for dynamic LoadLibrary/GetProcAddress calls
+    scarlett::loader::PeXvcLoader::SetActiveLoader(&loader);
+
     // 10. Execute Guest EntryPoint (`ms_abi` + GS TEB swap + SIGSEGV/SIGILL fault guard)
     std::fprintf(stdout, "[BOOT] Jumping to Guest EntryPoint...\n\n");
     std::fflush(stdout);

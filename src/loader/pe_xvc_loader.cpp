@@ -269,6 +269,9 @@ void EnsureBuiltinHleModulesRegisteredLocked(LoaderGlobalState& st, const std::u
     static constexpr const char* kBuiltinDlls[] = {
         "kernelx.dll",
         "kernel32.dll",
+        "kernelbase.dll",
+        "api-ms-win-core-libraryloader-l1-2-0.dll",
+        "api-ms-win-core-libraryloader-l1-1-0.dll",
         "xgameruntime.dll",
         "d3d12_x.dll",
         "d3d12.dll",

@@ -1676,8 +1676,30 @@ std::vector<VehEntry>         g_veh_handlers;
 uint64_t                      g_next_veh_cookie = 0x56454800ULL;
 LPTOP_LEVEL_EXCEPTION_FILTER  g_unhandled_filter = nullptr;
 
+void PopulateDefaultHleThunks(scarlett::loader::PeXvcLoader& loader) {
+    scarlett::kernelx::ForEachMasterScarlettExport(
+        [](std::string_view mod, std::string_view fn, void* ptr, void* ctx) {
+            if (!ptr || !ctx) return;
+            auto* ldr = static_cast<scarlett::loader::PeXvcLoader*>(ctx);
+            ldr->RegisterHleThunk(std::string(mod), std::string(fn), reinterpret_cast<uint64_t>(ptr));
+        },
+        &loader);
+
+    loader.RegisterHleThunk("kernelx.dll", "VirtualAlloc", reinterpret_cast<uint64_t>(&HleMsAbi_VirtualAlloc));
+    loader.RegisterHleThunk("kernelx.dll", "QueryPerformanceCounter", reinterpret_cast<uint64_t>(&HleMsAbi_QueryPerformanceCounter));
+    using FnDeviceCreate = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
+    loader.RegisterHleThunk("d3d12_x.dll", "D3D12XboxCreateDevice", reinterpret_cast<uint64_t>(static_cast<FnDeviceCreate>(&HleMsAbi_D3D12XboxCreateDevice)));
+    loader.RegisterHleThunk("d3d12.dll",   "D3D12CreateDevice", reinterpret_cast<uint64_t>(static_cast<FnDeviceCreate>(&Hle_D3D12CreateDevice)));
+    loader.RegisterHleThunk("dxgi.dll",    "CreateDXGIFactory1",    reinterpret_cast<uint64_t>(&Hle_CreateDXGIFactory1));
+    loader.RegisterHleThunk("dxgi.dll",    "CreateDXGIFactory2",    reinterpret_cast<uint64_t>(&Hle_CreateDXGIFactory2));
+}
+
 scarlett::loader::PeXvcLoader& FallbackLoader() {
     static scarlett::loader::PeXvcLoader loader;
+    static std::once_flag init_once;
+    std::call_once(init_once, []() {
+        PopulateDefaultHleThunks(loader);
+    });
     return loader;
 }
 
@@ -2033,21 +2055,7 @@ GuestThreadContext::~GuestThreadContext() {
 
 void GuestThreadContext::BindDefaultHleThunks(scarlett::loader::PeXvcLoader& loader) {
     scarlett::loader::PeXvcLoader::SetActiveLoader(&loader);
-    scarlett::kernelx::ForEachMasterScarlettExport(
-        [](std::string_view mod, std::string_view fn, void* ptr, void* ctx) {
-            if (!ptr || !ctx) return;
-            auto* ldr = static_cast<scarlett::loader::PeXvcLoader*>(ctx);
-            ldr->RegisterHleThunk(std::string(mod), std::string(fn), reinterpret_cast<uint64_t>(ptr));
-        },
-        &loader);
-
-    loader.RegisterHleThunk("kernelx.dll", "VirtualAlloc", reinterpret_cast<uint64_t>(&HleMsAbi_VirtualAlloc));
-    loader.RegisterHleThunk("kernelx.dll", "QueryPerformanceCounter", reinterpret_cast<uint64_t>(&HleMsAbi_QueryPerformanceCounter));
-    using FnDeviceCreate = int32_t (__attribute__((ms_abi)) *)(void*, const void*, const void*, void**);
-    loader.RegisterHleThunk("d3d12_x.dll", "D3D12XboxCreateDevice", reinterpret_cast<uint64_t>(static_cast<FnDeviceCreate>(&HleMsAbi_D3D12XboxCreateDevice)));
-    loader.RegisterHleThunk("d3d12.dll",   "D3D12CreateDevice", reinterpret_cast<uint64_t>(static_cast<FnDeviceCreate>(&Hle_D3D12CreateDevice)));
-    loader.RegisterHleThunk("dxgi.dll",    "CreateDXGIFactory1",    reinterpret_cast<uint64_t>(&Hle_CreateDXGIFactory1));
-    loader.RegisterHleThunk("dxgi.dll",    "CreateDXGIFactory2",    reinterpret_cast<uint64_t>(&Hle_CreateDXGIFactory2));
+    PopulateDefaultHleThunks(loader);
 }
 
 bool GuestThreadContext::InitializeThreadEnvironment() {
