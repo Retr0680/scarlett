@@ -102,11 +102,26 @@ struct XboxDeviceImpl {
     Rdna2DescriptorMaterializer* desc_mat    = nullptr;
 };
 
+struct D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION {
+    uint64_t TotalPhysicalMemoryBytes;
+    uint64_t CpuDefaultMemoryBytes;
+    uint64_t CpuWriteCombinedMemoryBytes;
+    uint64_t GpuCachedMemoryBytes;
+    uint32_t PageSizeFlags;
+    uint32_t Reserved;
+};
+
 // Exported Entry Point for d3d12_x.dll!D3D12XboxCreateDevice
 HRESULT __stdcall HLE_D3D12XboxCreateDevice(
     IUnknown* pAdapter,
     const D3D12XBOX_CREATE_DEVICE_PARAMETERS* pCreateParams,
     REFIID riid,
     void** ppDevice);
+
+// Exported Entry Point for d3d12_xs.dll!D3D12ConfigureVirtualMemoryX
+HRESULT __stdcall HLE_D3D12ConfigureVirtualMemoryX(
+    const D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION* pConfig) noexcept;
+
+D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION GetConfiguredVirtualMemoryX() noexcept;
 
 }

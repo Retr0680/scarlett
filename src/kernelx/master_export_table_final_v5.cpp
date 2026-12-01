@@ -107,11 +107,28 @@ static const ExportEntry kMasterExports[] = {
     {"kernelx.dll", "MultiByteToWideChar",               reinterpret_cast<void*>(&HLE_MultiByteToWideChar)},
     {"kernelx.dll", "WideCharToMultiByte",               reinterpret_cast<void*>(&HLE_WideCharToMultiByte)},
     {"kernelx.dll", "Sleep",                             reinterpret_cast<void*>(&HLE_Sleep)},
+    {"kernelx.dll", "GetCurrentThreadStackLimits",       reinterpret_cast<void*>(&HLE_GetCurrentThreadStackLimits)},
+    {"kernelx.dll", "GetSystemTime",                     reinterpret_cast<void*>(&HLE_GetSystemTime)},
+    {"kernelx.dll", "GetLocalTime",                      reinterpret_cast<void*>(&HLE_GetLocalTime)},
+    {"kernelx.dll", "GetProcessId",                      reinterpret_cast<void*>(&HLE_GetProcessId)},
+    {"kernelx.dll", "FreeLibrary",                       reinterpret_cast<void*>(&HLE_FreeLibrary)},
+
+    // --- bcrypt.dll ---
+    {"bcrypt.dll", "BCryptOpenAlgorithmProvider",  reinterpret_cast<void*>(&HLE_BCryptOpenAlgorithmProvider)},
+    {"bcrypt.dll", "BCryptGenRandom",              reinterpret_cast<void*>(&HLE_BCryptGenRandom)},
+    {"bcrypt.dll", "BCryptCloseAlgorithmProvider", reinterpret_cast<void*>(&HLE_BCryptCloseAlgorithmProvider)},
 
     // --- xmem.dll ---
-    {"xmem.dll", "XMemAlloc",        reinterpret_cast<void*>(&HLE_XMemAlloc)},
-    {"xmem.dll", "XMemFree",         reinterpret_cast<void*>(&HLE_XMemFree)},
-    {"xmem.dll", "XMemVirtualAlloc", reinterpret_cast<void*>(&HLE_XMemVirtualAlloc)},
+    {"xmem.dll", "XMemAlloc",                    reinterpret_cast<void*>(&HLE_XMemAlloc)},
+    {"xmem.dll", "XMemFree",                     reinterpret_cast<void*>(&HLE_XMemFree)},
+    {"xmem.dll", "XMemVirtualAlloc",             reinterpret_cast<void*>(&HLE_XMemVirtualAlloc)},
+    {"xmem.dll", "XMemAllocatePhysicalPages",    reinterpret_cast<void*>(&HLE_XMemAllocatePhysicalPages)},
+    {"xmem.dll", "XMemMapPhysicalPages",         reinterpret_cast<void*>(&HLE_XMemMapPhysicalPages)},
+    {"xmem.dll", "XMemMapPhysicalPagesScatter",  reinterpret_cast<void*>(&HLE_XMemMapPhysicalPagesScatter)},
+    {"xmem.dll", "XMemFreePhysicalPages",        reinterpret_cast<void*>(&HLE_XMemFreePhysicalPages)},
+    {"xmem.dll", "XMemGetWorkingSetStatistics",  reinterpret_cast<void*>(&HLE_XMemGetWorkingSetStatistics)},
+    {"xmem.dll", "XMemIsToolsMemAvailable",      reinterpret_cast<void*>(&HLE_XMemIsToolsMemAvailable)},
+    {"xmem.dll", "XMemTransferMemory",           reinterpret_cast<void*>(&HLE_XMemTransferMemory)},
 
     // --- api-ms-win-crt-runtime-l1-1-0.dll (UCRT Startup & Args) ---
     {"api-ms-win-crt-runtime-l1-1-0.dll", "_initterm",                              reinterpret_cast<void*>(&HLE__initterm)},
@@ -184,6 +201,61 @@ static const ExportEntry kMasterExports[] = {
     {"api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf_s", reinterpret_cast<void*>(&HLE___stdio_common_vswprintf_s)},
     {"api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vfprintf",    reinterpret_cast<void*>(&HLE___stdio_common_vfprintf)},
 
+    // --- api-ms-win-crt-math-l1-1-0.dll ---
+    {"api-ms-win-crt-math-l1-1-0.dll", "sin",     reinterpret_cast<void*>(&HLE_sin)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "sinf",    reinterpret_cast<void*>(&HLE_sinf)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "cos",     reinterpret_cast<void*>(&HLE_cos)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "cosf",    reinterpret_cast<void*>(&HLE_cosf)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "tan",     reinterpret_cast<void*>(&HLE_tan)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "tanf",    reinterpret_cast<void*>(&HLE_tanf)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "asin",    reinterpret_cast<void*>(&HLE_asin)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "asinf",   reinterpret_cast<void*>(&HLE_asinf)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "acos",    reinterpret_cast<void*>(&HLE_acos)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "acosf",   reinterpret_cast<void*>(&HLE_acosf)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "atan",    reinterpret_cast<void*>(&HLE_atan)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "atanf",   reinterpret_cast<void*>(&HLE_atanf)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "atan2",   reinterpret_cast<void*>(&HLE_atan2)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "atan2f",  reinterpret_cast<void*>(&HLE_atan2f)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "exp",     reinterpret_cast<void*>(&HLE_exp)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "expf",    reinterpret_cast<void*>(&HLE_expf)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "exp2",    reinterpret_cast<void*>(&HLE_exp2)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "exp2f",   reinterpret_cast<void*>(&HLE_exp2f)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "log",     reinterpret_cast<void*>(&HLE_log)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "logf",    reinterpret_cast<void*>(&HLE_logf)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "log2",    reinterpret_cast<void*>(&HLE_log2)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "log2f",   reinterpret_cast<void*>(&HLE_log2f)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "log10f",  reinterpret_cast<void*>(&HLE_log10f)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "pow",     reinterpret_cast<void*>(&HLE_pow)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "powf",    reinterpret_cast<void*>(&HLE_powf)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "fmod",    reinterpret_cast<void*>(&HLE_fmod)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "fmodf",   reinterpret_cast<void*>(&HLE_fmodf)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "ceilf",   reinterpret_cast<void*>(&HLE_ceilf)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "cbrtf",   reinterpret_cast<void*>(&HLE_cbrtf)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "erff",    reinterpret_cast<void*>(&HLE_erff)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "lroundf", reinterpret_cast<void*>(&HLE_lroundf)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "modf",    reinterpret_cast<void*>(&HLE_modf)},
+    {"api-ms-win-crt-math-l1-1-0.dll", "modff",   reinterpret_cast<void*>(&HLE_modff)},
+
+    // --- api-ms-win-crt-time-l1-1-0.dll ---
+    {"api-ms-win-crt-time-l1-1-0.dll", "_time64",        reinterpret_cast<void*>(&HLE__time64)},
+    {"api-ms-win-crt-time-l1-1-0.dll", "_ftime64",       reinterpret_cast<void*>(&HLE__ftime64)},
+    {"api-ms-win-crt-time-l1-1-0.dll", "_gmtime64",      reinterpret_cast<void*>(&HLE__gmtime64)},
+    {"api-ms-win-crt-time-l1-1-0.dll", "_gmtime64_s",    reinterpret_cast<void*>(&HLE__gmtime64_s)},
+    {"api-ms-win-crt-time-l1-1-0.dll", "_localtime64_s", reinterpret_cast<void*>(&HLE__localtime64_s)},
+    {"api-ms-win-crt-time-l1-1-0.dll", "_mktime64",      reinterpret_cast<void*>(&HLE__mktime64)},
+    {"api-ms-win-crt-time-l1-1-0.dll", "_mkgmtime64",    reinterpret_cast<void*>(&HLE__mkgmtime64)},
+    {"api-ms-win-crt-time-l1-1-0.dll", "_difftime64",    reinterpret_cast<void*>(&HLE__difftime64)},
+    {"api-ms-win-crt-time-l1-1-0.dll", "strftime",       reinterpret_cast<void*>(&HLE_strftime)},
+
+    // --- MSVCP140.dll ---
+    {"msvcp140.dll", "_Mtx_init_in_situ",    reinterpret_cast<void*>(&HLE__Mtx_init_in_situ)},
+    {"msvcp140.dll", "_Mtx_lock",            reinterpret_cast<void*>(&HLE__Mtx_lock)},
+    {"msvcp140.dll", "_Mtx_unlock",          reinterpret_cast<void*>(&HLE__Mtx_unlock)},
+    {"msvcp140.dll", "_Mtx_destroy_in_situ", reinterpret_cast<void*>(&HLE__Mtx_destroy_in_situ)},
+    {"msvcp140.dll", "_Query_perf_counter",  reinterpret_cast<void*>(&HLE__Query_perf_counter)},
+    {"msvcp140.dll", "_Query_perf_frequency",reinterpret_cast<void*>(&HLE__Query_perf_frequency)},
+    {"msvcp140.dll", "_Xtime_get_ticks",     reinterpret_cast<void*>(&HLE__Xtime_get_ticks)},
+
     // --- xgameruntime.dll (XTaskQueue, XAsync, XUser, XStore, XGameSave) ---
     {"xgameruntime.dll", "XTaskQueueCreate",                     reinterpret_cast<void*>(&scarlett::xgr::HLE_XTaskQueueCreate)},
     {"xgameruntime.dll", "XTaskQueueCloseHandle",                reinterpret_cast<void*>(&scarlett::xgr::HLE_XTaskQueueCloseHandle)},
@@ -232,7 +304,9 @@ static const ExportEntry kMasterExports[] = {
     {"gameinput.dll", "GameInputCreate",            reinterpret_cast<void*>(&scarlett::xgr::HLE_GameInputCreate)},
     {"xaudio2_9.dll", "XAudio2Create",              reinterpret_cast<void*>(&scarlett::xgr::HLE_XAudio2Create)},
     {"mmdevapi.dll",  "ActivateSpatialAudioClient", reinterpret_cast<void*>(&HLE_XSpatialAudioCreateClient)},
-    {"d3d12_x.dll",   "D3D12XboxCreateDevice",      reinterpret_cast<void*>(&scarlett::gx12::HLE_D3D12XboxCreateDevice)}
+    {"d3d12_x.dll",   "D3D12XboxCreateDevice",      reinterpret_cast<void*>(&scarlett::gx12::HLE_D3D12XboxCreateDevice)},
+    {"d3d12_xs.dll",  "D3D12ConfigureVirtualMemoryX", reinterpret_cast<void*>(&scarlett::gx12::HLE_D3D12ConfigureVirtualMemoryX)},
+    {"d3d12_xs.dll",  "D3D12XboxCreateDevice",      reinterpret_cast<void*>(&scarlett::gx12::HLE_D3D12XboxCreateDevice)}
 };
 
 static bool CaseInsensitiveEquals(std::string_view a, std::string_view b) noexcept {

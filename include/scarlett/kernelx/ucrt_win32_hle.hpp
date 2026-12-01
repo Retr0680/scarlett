@@ -58,6 +58,46 @@ struct alignas(16) GuestSListHeader {
     uint64_t Region;
 };
 
+struct GuestSystemTime {
+    WORD wYear;
+    WORD wMonth;
+    WORD wDayOfWeek;
+    WORD wDay;
+    WORD wHour;
+    WORD wMinute;
+    WORD wSecond;
+    WORD wMilliseconds;
+};
+
+struct GuestTm {
+    int tm_sec;
+    int tm_min;
+    int tm_hour;
+    int tm_mday;
+    int tm_mon;
+    int tm_year;
+    int tm_wday;
+    int tm_yday;
+    int tm_isdst;
+};
+
+struct GuestTimeb64 {
+    int64_t  time;
+    uint16_t millitm;
+    int16_t  timezone;
+    int16_t  dstflag;
+    int16_t  pad;
+};
+
+struct GuestXMemWorkingSetStats {
+    uint64_t TotalPhysicalMemoryBytes;
+    uint64_t AvailablePhysicalMemoryBytes;
+    uint64_t TitleWorkingSetBytes;
+    uint64_t TitleCommittedBytes;
+    uint64_t ToolsMemoryBytes;
+    uint64_t SystemWorkingSetBytes;
+};
+
 using GuestPvfvFn   = void (SCARLETT_MS_ABI *)();
 using GuestPifvFn   = int  (SCARLETT_MS_ABI *)();
 using GuestOnexitFn = int  (SCARLETT_MS_ABI *)();
@@ -174,5 +214,94 @@ void   SCARLETT_MS_ABI HLE_Sleep(DWORD dwMilliseconds) noexcept;
 void*  SCARLETT_MS_ABI HLE_XMemAlloc(SIZE_T dwSize, UINT64 dwAllocAttributes) noexcept;
 void   SCARLETT_MS_ABI HLE_XMemFree(void* pAddress, UINT64 dwAllocAttributes) noexcept;
 void*  SCARLETT_MS_ABI HLE_XMemVirtualAlloc(void* lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect) noexcept;
+
+// --- Gen9 xmem.dll Physical Page Management ---
+HRESULT SCARLETT_MS_ABI HLE_XMemAllocatePhysicalPages(
+    SIZE_T pageSize,
+    SIZE_T numberOfPages,
+    ULONG_PTR* pPageArray,
+    UINT64 dwAllocAttributes = 0ULL) noexcept;
+HRESULT SCARLETT_MS_ABI HLE_XMemMapPhysicalPages(
+    void* pVirtualAddress,
+    SIZE_T numberOfPages,
+    ULONG pageSize,
+    const ULONG_PTR* pPageArray) noexcept;
+HRESULT SCARLETT_MS_ABI HLE_XMemMapPhysicalPagesScatter(
+    void* pVirtualAddress,
+    SIZE_T numberOfPages,
+    ULONG pageSize,
+    const ULONG_PTR* pPageArray) noexcept;
+HRESULT SCARLETT_MS_ABI HLE_XMemFreePhysicalPages(
+    ULONG pageSize,
+    SIZE_T numberOfPages,
+    const ULONG_PTR* pPageArray) noexcept;
+HRESULT SCARLETT_MS_ABI HLE_XMemGetWorkingSetStatistics(GuestXMemWorkingSetStats* pStats) noexcept;
+BOOL    SCARLETT_MS_ABI HLE_XMemIsToolsMemAvailable() noexcept;
+HRESULT SCARLETT_MS_ABI HLE_XMemTransferMemory(void* pDst, const void* pSrc, SIZE_T sizeBytes) noexcept;
+
+// --- Win32 Stack, Time, Process, FreeLibrary & bcrypt.dll ---
+void  SCARLETT_MS_ABI HLE_GetCurrentThreadStackLimits(ULONG_PTR* LowLimit, ULONG_PTR* HighLimit) noexcept;
+void  SCARLETT_MS_ABI HLE_GetSystemTime(GuestSystemTime* lpSystemTime) noexcept;
+void  SCARLETT_MS_ABI HLE_GetLocalTime(GuestSystemTime* lpSystemTime) noexcept;
+DWORD SCARLETT_MS_ABI HLE_GetProcessId(HANDLE hProcess) noexcept;
+BOOL  SCARLETT_MS_ABI HLE_FreeLibrary(HMODULE hLibModule) noexcept;
+NTSTATUS SCARLETT_MS_ABI HLE_BCryptOpenAlgorithmProvider(void** phAlgorithm, LPCWSTR pszAlgId, LPCWSTR pszImplementation, DWORD dwFlags) noexcept;
+NTSTATUS SCARLETT_MS_ABI HLE_BCryptGenRandom(void* hAlgorithm, uint8_t* pbBuffer, ULONG cbBuffer, ULONG dwFlags) noexcept;
+NTSTATUS SCARLETT_MS_ABI HLE_BCryptCloseAlgorithmProvider(void* hAlgorithm, ULONG dwFlags) noexcept;
+
+// --- UCRT Math (api-ms-win-crt-math-l1-1-0.dll) ---
+double SCARLETT_MS_ABI HLE_sin(double x) noexcept;
+float  SCARLETT_MS_ABI HLE_sinf(float x) noexcept;
+double SCARLETT_MS_ABI HLE_cos(double x) noexcept;
+float  SCARLETT_MS_ABI HLE_cosf(float x) noexcept;
+double SCARLETT_MS_ABI HLE_tan(double x) noexcept;
+float  SCARLETT_MS_ABI HLE_tanf(float x) noexcept;
+double SCARLETT_MS_ABI HLE_asin(double x) noexcept;
+float  SCARLETT_MS_ABI HLE_asinf(float x) noexcept;
+double SCARLETT_MS_ABI HLE_acos(double x) noexcept;
+float  SCARLETT_MS_ABI HLE_acosf(float x) noexcept;
+double SCARLETT_MS_ABI HLE_atan(double x) noexcept;
+float  SCARLETT_MS_ABI HLE_atanf(float x) noexcept;
+double SCARLETT_MS_ABI HLE_atan2(double y, double x) noexcept;
+float  SCARLETT_MS_ABI HLE_atan2f(float y, float x) noexcept;
+double SCARLETT_MS_ABI HLE_exp(double x) noexcept;
+float  SCARLETT_MS_ABI HLE_expf(float x) noexcept;
+double SCARLETT_MS_ABI HLE_exp2(double x) noexcept;
+float  SCARLETT_MS_ABI HLE_exp2f(float x) noexcept;
+double SCARLETT_MS_ABI HLE_log(double x) noexcept;
+float  SCARLETT_MS_ABI HLE_logf(float x) noexcept;
+double SCARLETT_MS_ABI HLE_log2(double x) noexcept;
+float  SCARLETT_MS_ABI HLE_log2f(float x) noexcept;
+float  SCARLETT_MS_ABI HLE_log10f(float x) noexcept;
+double SCARLETT_MS_ABI HLE_pow(double b, double e) noexcept;
+float  SCARLETT_MS_ABI HLE_powf(float b, float e) noexcept;
+double SCARLETT_MS_ABI HLE_fmod(double x, double y) noexcept;
+float  SCARLETT_MS_ABI HLE_fmodf(float x, float y) noexcept;
+float  SCARLETT_MS_ABI HLE_ceilf(float x) noexcept;
+float  SCARLETT_MS_ABI HLE_cbrtf(float x) noexcept;
+float  SCARLETT_MS_ABI HLE_erff(float x) noexcept;
+LONG   SCARLETT_MS_ABI HLE_lroundf(float x) noexcept;
+double SCARLETT_MS_ABI HLE_modf(double x, double* iptr) noexcept;
+float  SCARLETT_MS_ABI HLE_modff(float x, float* iptr) noexcept;
+
+// --- UCRT Time (api-ms-win-crt-time-l1-1-0.dll) ---
+int64_t  SCARLETT_MS_ABI HLE__time64(int64_t* timer) noexcept;
+void     SCARLETT_MS_ABI HLE__ftime64(GuestTimeb64* tp) noexcept;
+GuestTm* SCARLETT_MS_ABI HLE__gmtime64(const int64_t* timer) noexcept;
+int      SCARLETT_MS_ABI HLE__gmtime64_s(GuestTm* buf, const int64_t* timer) noexcept;
+int      SCARLETT_MS_ABI HLE__localtime64_s(GuestTm* buf, const int64_t* timer) noexcept;
+int64_t  SCARLETT_MS_ABI HLE__mktime64(GuestTm* timeptr) noexcept;
+int64_t  SCARLETT_MS_ABI HLE__mkgmtime64(GuestTm* timeptr) noexcept;
+double   SCARLETT_MS_ABI HLE__difftime64(int64_t time1, int64_t time0) noexcept;
+size_t   SCARLETT_MS_ABI HLE_strftime(char* str, size_t count, const char* format, const GuestTm* tp) noexcept;
+
+// --- MSVCP140.dll Concurrency & Perf ---
+void    SCARLETT_MS_ABI HLE__Mtx_init_in_situ(void* mtx, int type) noexcept;
+int     SCARLETT_MS_ABI HLE__Mtx_lock(void* mtx) noexcept;
+int     SCARLETT_MS_ABI HLE__Mtx_unlock(void* mtx) noexcept;
+void    SCARLETT_MS_ABI HLE__Mtx_destroy_in_situ(void* mtx) noexcept;
+int64_t SCARLETT_MS_ABI HLE__Query_perf_counter() noexcept;
+int64_t SCARLETT_MS_ABI HLE__Query_perf_frequency() noexcept;
+int64_t SCARLETT_MS_ABI HLE__Xtime_get_ticks() noexcept;
 
 } // namespace scarlett::kernelx

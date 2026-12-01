@@ -278,13 +278,18 @@ void EnsureBuiltinHleModulesRegisteredLocked(LoaderGlobalState& st, const std::u
         "mmdevapi.dll",
         "xg_x.dll",
         "xmem.dll",
+        "bcrypt.dll",
+        "d3d12_xs.dll",
         "vcruntime140.dll",
+        "msvcp140.dll",
         "ucrtbase.dll",
         "api-ms-win-crt-runtime-l1-1-0.dll",
         "api-ms-win-crt-heap-l1-1-0.dll",
         "api-ms-win-crt-string-l1-1-0.dll",
         "api-ms-win-crt-stdio-l1-1-0.dll",
-        "api-ms-win-crt-utility-l1-1-0.dll"
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll"
     };
     for (const char* dll : kBuiltinDlls) {
         RegisterModuleLocked(st, dll, 0ULL, 0U, false, true);

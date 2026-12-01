@@ -1,5 +1,6 @@
 #include "scarlett/cpu/guest_thread_bridge.hpp"
 #include "scarlett/gx12/gx12_device.hpp"
+#include "scarlett/gx12/d3d12x_vtable.hpp"
 #include "scarlett/gx12/gx12_display.hpp"
 #include "scarlett/gx12/pso_cache.hpp"
 #include "scarlett/kernelx/sync_primitives.hpp"
@@ -2518,6 +2519,136 @@ int main() {
                      static_cast<unsigned long long>(out->stack_base),
                      static_cast<unsigned long long>(out->peb_addr),
                      static_cast<unsigned long long>(out->image_base));
+    }
+
+    // ---------------------------------------------------------
+    // 19. Gen9 xmem Physical Pages, D3D12ConfigureVirtualMemoryX, Win32 Stack/Time/BCrypt, UCRT Math/Time & MSVCP140
+    // ---------------------------------------------------------
+    {
+        // 1. Dynamic export checks across d3d12_xs.dll, xmem.dll, bcrypt.dll, api-ms-win-crt-math/time, MSVCP140.dll
+        HMODULE h_d3d12xs = scarlett::cpu::HleMsAbi_LoadLibraryA("d3d12_xs.dll");
+        HMODULE h_xmem19  = scarlett::cpu::HleMsAbi_LoadLibraryA("xmem.dll");
+        HMODULE h_bcrypt  = scarlett::cpu::HleMsAbi_LoadLibraryA("bcrypt.dll");
+        HMODULE h_math    = scarlett::cpu::HleMsAbi_LoadLibraryA("api-ms-win-crt-math-l1-1-0.dll");
+        HMODULE h_time    = scarlett::cpu::HleMsAbi_LoadLibraryA("api-ms-win-crt-time-l1-1-0.dll");
+        HMODULE h_msvcp   = scarlett::cpu::HleMsAbi_LoadLibraryA("MSVCP140.dll");
+        assert(h_d3d12xs && h_xmem19 && h_bcrypt && h_math && h_time && h_msvcp);
+
+        using FnCfgVm = HRESULT (SCARLETT_MS_ABI *)(const scarlett::gx12::D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION*);
+        auto* fn_cfg_vm = reinterpret_cast<FnCfgVm>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(h_d3d12xs, "D3D12ConfigureVirtualMemoryX"));
+        assert(fn_cfg_vm != nullptr);
+
+        scarlett::gx12::D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION vm_cfg{};
+        vm_cfg.TotalPhysicalMemoryBytes     = 10ULL * 1024ULL * 1024ULL * 1024ULL;
+        vm_cfg.CpuDefaultMemoryBytes        = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+        vm_cfg.CpuWriteCombinedMemoryBytes  = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        vm_cfg.GpuCachedMemoryBytes         = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+        vm_cfg.PageSizeFlags                = 1U;
+        assert(SUCCEEDED(fn_cfg_vm(&vm_cfg)));
+        assert(scarlett::gx12::GetConfiguredVirtualMemoryX().TotalPhysicalMemoryBytes == vm_cfg.TotalPhysicalMemoryBytes);
+
+        // 2. XMemAllocatePhysicalPages + XMemMapPhysicalPages + XMemMapPhysicalPagesScatter aliasing roundtrip
+        assert(scarlett::cpu::HleMsAbi_GetProcAddress(h_xmem19, "XMemAllocatePhysicalPages") != nullptr);
+        assert(scarlett::cpu::HleMsAbi_GetProcAddress(h_xmem19, "XMemMapPhysicalPages") != nullptr);
+        assert(scarlett::kernelx::HLE_XMemIsToolsMemAvailable() == TRUE);
+
+        ULONG_PTR phys_pages[2]{};
+        assert(SUCCEEDED(scarlett::kernelx::HLE_XMemAllocatePhysicalPages(0x10000U, 2U, phys_pages, 0ULL)));
+        assert(phys_pages[0] != 0ULL && phys_pages[1] != 0ULL);
+
+        void* alias_a = reinterpret_cast<void*>(arena_base + 0x05000000ULL);
+        void* alias_b = reinterpret_cast<void*>(arena_base + 0x05100000ULL);
+        assert(SUCCEEDED(scarlett::kernelx::HLE_XMemMapPhysicalPages(alias_a, 2U, 0x10000U, phys_pages)));
+
+        const ULONG_PTR scatter_pages[2] = { phys_pages[1], phys_pages[0] };
+        assert(SUCCEEDED(scarlett::kernelx::HLE_XMemMapPhysicalPagesScatter(alias_b, 2U, 0x10000U, scatter_pages)));
+
+        auto* ptr_a0 = reinterpret_cast<volatile uint32_t*>(alias_a);
+        auto* ptr_a1 = reinterpret_cast<volatile uint32_t*>(static_cast<uint8_t*>(alias_a) + 0x10000U);
+        const auto* ptr_b0 = reinterpret_cast<const volatile uint32_t*>(alias_b);
+        const auto* ptr_b1 = reinterpret_cast<const volatile uint32_t*>(static_cast<uint8_t*>(alias_b) + 0x10000U);
+        *ptr_a0 = 0xABCD1234U;
+        *ptr_a1 = 0xFEEDFACEU;
+        assert(*ptr_b1 == 0xABCD1234U && *ptr_b0 == 0xFEEDFACEU);
+
+        uint32_t xfer_dst = 0U;
+        const uint32_t xfer_src = 0x51525354U;
+        assert(SUCCEEDED(scarlett::kernelx::HLE_XMemTransferMemory(&xfer_dst, &xfer_src, sizeof(xfer_dst))));
+        assert(xfer_dst == 0x51525354U);
+
+        scarlett::kernelx::GuestXMemWorkingSetStats ws_stats{};
+        assert(SUCCEEDED(scarlett::kernelx::HLE_XMemGetWorkingSetStatistics(&ws_stats)));
+        assert(ws_stats.TotalPhysicalMemoryBytes == 16ULL * 1024ULL * 1024ULL * 1024ULL);
+        assert(SUCCEEDED(scarlett::kernelx::HLE_XMemFreePhysicalPages(0x10000U, 2U, phys_pages)));
+
+        // 3. GetCurrentThreadStackLimits, GetSystemTime/LocalTime, GetProcessId, FreeLibrary, BCrypt
+        ULONG_PTR stk_lo = 0ULL, stk_hi = 0ULL;
+        scarlett::kernelx::HLE_GetCurrentThreadStackLimits(&stk_lo, &stk_hi);
+        assert(stk_lo != 0ULL && stk_hi > stk_lo);
+        scarlett::kernelx::GuestSystemTime sys_t{}, loc_t{};
+        scarlett::kernelx::HLE_GetSystemTime(&sys_t);
+        scarlett::kernelx::HLE_GetLocalTime(&loc_t);
+        assert(sys_t.wYear >= 2024U && loc_t.wYear >= 2024U);
+        assert(scarlett::kernelx::HLE_GetProcessId(scarlett::kernelx::HLE_GetCurrentProcess()) > 0U);
+        assert(scarlett::kernelx::HLE_FreeLibrary(h_math) == TRUE);
+
+        void* h_alg = nullptr;
+        uint8_t rng_bytes[16]{};
+        assert(scarlett::kernelx::HLE_BCryptOpenAlgorithmProvider(&h_alg, u"RNG", nullptr, 0U) == 0 && h_alg != nullptr);
+        assert(scarlett::kernelx::HLE_BCryptGenRandom(h_alg, rng_bytes, sizeof(rng_bytes), 0U) == 0);
+        assert(scarlett::kernelx::HLE_BCryptCloseAlgorithmProvider(h_alg, 0U) == 0);
+
+        // 4. UCRT math & time
+        using FnFloat1 = float (SCARLETT_MS_ABI *)(float);
+        using FnFloat2 = float (SCARLETT_MS_ABI *)(float, float);
+        auto* fn_sinf = reinterpret_cast<FnFloat1>(scarlett::cpu::HleMsAbi_GetProcAddress(h_math, "sinf"));
+        auto* fn_cosf = reinterpret_cast<FnFloat1>(scarlett::cpu::HleMsAbi_GetProcAddress(h_math, "cosf"));
+        auto* fn_powf = reinterpret_cast<FnFloat2>(scarlett::cpu::HleMsAbi_GetProcAddress(h_math, "powf"));
+        assert(fn_sinf && fn_cosf && fn_powf);
+        const float sin0 = fn_sinf(0.0f);
+        const float cos0 = fn_cosf(0.0f);
+        const float pow23 = fn_powf(2.0f, 3.0f);
+        assert(sin0 > -0.001f && sin0 < 0.001f);
+        assert(cos0 > 0.999f && cos0 < 1.001f);
+        assert(pow23 > 7.999f && pow23 < 8.001f);
+        assert(scarlett::kernelx::HLE_lroundf(41.6f) == 42);
+
+        using FnTime64 = int64_t (SCARLETT_MS_ABI *)(int64_t*);
+        auto* fn_time64 = reinterpret_cast<FnTime64>(scarlett::cpu::HleMsAbi_GetProcAddress(h_time, "_time64"));
+        assert(fn_time64 != nullptr);
+        const int64_t t_now = fn_time64(nullptr);
+        assert(t_now > 1700000000LL);
+        scarlett::kernelx::GuestTm tm_utc{};
+        assert(scarlett::kernelx::HLE__gmtime64_s(&tm_utc, &t_now) == 0);
+        char tm_str[32]{};
+        assert(scarlett::kernelx::HLE_strftime(tm_str, sizeof(tm_str), "%Y", &tm_utc) == 4U);
+
+        // 5. MSVCP140 _Mtx_* & perf clocks
+        using FnMtxInit    = void (SCARLETT_MS_ABI *)(void*, int);
+        using FnMtxLock    = int  (SCARLETT_MS_ABI *)(void*);
+        using FnMtxDestroy = void (SCARLETT_MS_ABI *)(void*);
+        auto* fn_mtx_init    = reinterpret_cast<FnMtxInit>(scarlett::cpu::HleMsAbi_GetProcAddress(h_msvcp, "_Mtx_init_in_situ"));
+        auto* fn_mtx_lock    = reinterpret_cast<FnMtxLock>(scarlett::cpu::HleMsAbi_GetProcAddress(h_msvcp, "_Mtx_lock"));
+        auto* fn_mtx_unlock  = reinterpret_cast<FnMtxLock>(scarlett::cpu::HleMsAbi_GetProcAddress(h_msvcp, "_Mtx_unlock"));
+        auto* fn_mtx_destroy = reinterpret_cast<FnMtxDestroy>(scarlett::cpu::HleMsAbi_GetProcAddress(h_msvcp, "_Mtx_destroy_in_situ"));
+        assert(fn_mtx_init && fn_mtx_lock && fn_mtx_unlock && fn_mtx_destroy);
+
+        alignas(8) uint8_t msvcp_mtx_buf[80]{};
+        fn_mtx_init(msvcp_mtx_buf, 2);
+        assert(fn_mtx_lock(msvcp_mtx_buf) == 0);
+        assert(fn_mtx_unlock(msvcp_mtx_buf) == 0);
+        fn_mtx_destroy(msvcp_mtx_buf);
+        assert(scarlett::kernelx::HLE__Query_perf_frequency() == 1'000'000'000LL);
+        assert(scarlett::kernelx::HLE__Query_perf_counter() > 0LL);
+        assert(scarlett::kernelx::HLE__Xtime_get_ticks() > 0LL);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 19 XMemPhys/D3D12VmX/Math/Time/MSVCP140 (Alias=0x%08X/0x%08X, Pow2_3=%.1f, Time=%lld, Year=%s) Verified.\n\n",
+                     *ptr_b1, *ptr_b0,
+                     static_cast<double>(pow23),
+                     static_cast<long long>(t_now),
+                     tm_str);
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");

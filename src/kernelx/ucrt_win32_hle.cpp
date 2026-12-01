@@ -2,15 +2,25 @@
 #include "scarlett/cpu/guest_thread_bridge.hpp"
 #include "scarlett/loader/pe_xvc_loader.hpp"
 #include <algorithm>
+#include <asm/prctl.h>
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <fcntl.h>
+#include <memory>
 #include <mutex>
+#include <pthread.h>
+#include <random>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <thread>
+#include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace scarlett::kernelx {
@@ -976,6 +986,499 @@ void* SCARLETT_MS_ABI HLE_XMemVirtualAlloc(void* lpAddress, SIZE_T dwSize, DWORD
         return p;
     }
     return ::VirtualAlloc(lpAddress, dwSize, flAllocationType, flProtect);
+}
+
+namespace {
+
+constexpr uint64_t kPhysPagePoolBaseVa = 0x0200A0000000ULL;
+constexpr uint64_t kPhysPagePoolEndVa  = 0x0200F0000000ULL;
+
+struct PhysFdGroup {
+    int                   fd = -1;
+    size_t                total_bytes = 0;
+    std::atomic<uint32_t> active_pages{0};
+};
+
+struct PhysPageRecord {
+    std::shared_ptr<PhysFdGroup> group;
+    uint64_t                     offset     = 0;
+    size_t                       page_bytes = 0;
+    uint64_t                     pool_va    = 0;
+};
+
+std::mutex                                     g_phys_mtx;
+uint64_t                                       g_phys_pool_cursor = kPhysPagePoolBaseVa;
+std::unordered_map<uint64_t, PhysPageRecord>   g_phys_pages;
+std::atomic<uint64_t>                          g_phys_committed_bytes{0ULL};
+
+std::mutex                                     g_msvcp_mtx;
+std::unordered_map<void*, std::shared_ptr<std::recursive_mutex>> g_msvcp_mutexes;
+
+void FillSystemTimeFromTm(const struct tm& tm_val, uint16_t ms, GuestSystemTime* out) noexcept {
+    out->wYear         = static_cast<WORD>(tm_val.tm_year + 1900);
+    out->wMonth        = static_cast<WORD>(tm_val.tm_mon + 1);
+    out->wDayOfWeek    = static_cast<WORD>(tm_val.tm_wday);
+    out->wDay          = static_cast<WORD>(tm_val.tm_mday);
+    out->wHour         = static_cast<WORD>(tm_val.tm_hour);
+    out->wMinute       = static_cast<WORD>(tm_val.tm_min);
+    out->wSecond       = static_cast<WORD>(tm_val.tm_sec);
+    out->wMilliseconds = ms;
+}
+
+GuestTm HostTmToGuest(const struct tm& src) noexcept {
+    GuestTm dst{};
+    dst.tm_sec   = src.tm_sec;
+    dst.tm_min   = src.tm_min;
+    dst.tm_hour  = src.tm_hour;
+    dst.tm_mday  = src.tm_mday;
+    dst.tm_mon   = src.tm_mon;
+    dst.tm_year  = src.tm_year;
+    dst.tm_wday  = src.tm_wday;
+    dst.tm_yday  = src.tm_yday;
+    dst.tm_isdst = src.tm_isdst;
+    return dst;
+}
+
+struct tm GuestTmToHost(const GuestTm& src) noexcept {
+    struct tm dst{};
+    dst.tm_sec   = src.tm_sec;
+    dst.tm_min   = src.tm_min;
+    dst.tm_hour  = src.tm_hour;
+    dst.tm_mday  = src.tm_mday;
+    dst.tm_mon   = src.tm_mon;
+    dst.tm_year  = src.tm_year;
+    dst.tm_wday  = src.tm_wday;
+    dst.tm_yday  = src.tm_yday;
+    dst.tm_isdst = src.tm_isdst;
+    return dst;
+}
+
+std::shared_ptr<std::recursive_mutex> GetOrCreateMsvcpMutex(void* key, bool create_if_missing) {
+    if (!key) return nullptr;
+    std::scoped_lock lock(g_msvcp_mtx);
+    auto it = g_msvcp_mutexes.find(key);
+    if (it != g_msvcp_mutexes.end()) return it->second;
+    if (!create_if_missing) return nullptr;
+    auto m = std::make_shared<std::recursive_mutex>();
+    g_msvcp_mutexes.emplace(key, m);
+    return m;
+}
+
+} // namespace
+
+// --- Gen9 xmem.dll Physical Page Management ---
+
+HRESULT SCARLETT_MS_ABI HLE_XMemAllocatePhysicalPages(
+    SIZE_T pageSize,
+    SIZE_T numberOfPages,
+    ULONG_PTR* pPageArray,
+    UINT64 /*dwAllocAttributes*/) noexcept {
+    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemAllocatePhysicalPages");
+    if (numberOfPages == 0U || !pPageArray) return E_INVALIDARG;
+
+    const SIZE_T actual_page_sz = (pageSize == 0U) ? 0x10000U : pageSize;
+    if ((actual_page_sz & 0xFFFULL) != 0ULL) return E_INVALIDARG;
+
+    const uint64_t align = (actual_page_sz >= 0x200000U) ? 0x200000ULL : 0x10000ULL;
+    const size_t total_bytes = actual_page_sz * numberOfPages;
+
+    const int fd = static_cast<int>(syscall(SYS_memfd_create, "scarlett_xmem_phys", MFD_CLOEXEC));
+    if (fd < 0) return E_OUTOFMEMORY;
+    if (::ftruncate(fd, static_cast<off_t>(total_bytes)) != 0) {
+        ::close(fd);
+        return E_OUTOFMEMORY;
+    }
+
+    auto grp = std::make_shared<PhysFdGroup>();
+    grp->fd          = fd;
+    grp->total_bytes = total_bytes;
+    grp->active_pages.store(static_cast<uint32_t>(numberOfPages), std::memory_order_relaxed);
+
+    uint64_t base_va = 0ULL;
+    {
+        std::scoped_lock lock(g_phys_mtx);
+        const uint64_t aligned_cur = (g_phys_pool_cursor + align - 1ULL) & ~(align - 1ULL);
+        if (aligned_cur + total_bytes > kPhysPagePoolEndVa) {
+            ::close(fd);
+            return E_OUTOFMEMORY;
+        }
+        void* mapped = ::mmap(
+            reinterpret_cast<void*>(aligned_cur),
+            total_bytes,
+            PROT_READ | PROT_WRITE,
+            MAP_FIXED | MAP_SHARED,
+            fd,
+            0);
+        if (mapped == MAP_FAILED) {
+            ::close(fd);
+            return E_OUTOFMEMORY;
+        }
+        std::memset(mapped, 0, total_bytes);
+        base_va = aligned_cur;
+        g_phys_pool_cursor = aligned_cur + total_bytes;
+
+        for (SIZE_T i = 0; i < numberOfPages; ++i) {
+            const uint64_t page_va = base_va + i * actual_page_sz;
+            pPageArray[i] = static_cast<ULONG_PTR>(page_va);
+            g_phys_pages.emplace(page_va, PhysPageRecord{
+                .group      = grp,
+                .offset     = i * actual_page_sz,
+                .page_bytes = actual_page_sz,
+                .pool_va    = page_va
+            });
+        }
+    }
+    g_phys_committed_bytes.fetch_add(total_bytes, std::memory_order_relaxed);
+    return S_OK;
+}
+
+HRESULT SCARLETT_MS_ABI HLE_XMemMapPhysicalPages(
+    void* pVirtualAddress,
+    SIZE_T numberOfPages,
+    ULONG pageSize,
+    const ULONG_PTR* pPageArray) noexcept {
+    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemMapPhysicalPages");
+    if (!pVirtualAddress || numberOfPages == 0U || !pPageArray) return E_INVALIDARG;
+    const size_t fallback_sz = (pageSize == 0U) ? 0x10000U : static_cast<size_t>(pageSize);
+
+    std::scoped_lock lock(g_phys_mtx);
+    uint8_t* dst_cursor = static_cast<uint8_t*>(pVirtualAddress);
+    for (SIZE_T i = 0; i < numberOfPages; ++i) {
+        auto it = g_phys_pages.find(static_cast<uint64_t>(pPageArray[i]));
+        if (it == g_phys_pages.end() || !it->second.group || it->second.group->fd < 0) {
+            return E_INVALIDARG;
+        }
+        const size_t psz = it->second.page_bytes ? it->second.page_bytes : fallback_sz;
+        void* m = ::mmap(
+            dst_cursor,
+            psz,
+            PROT_READ | PROT_WRITE,
+            MAP_FIXED | MAP_SHARED,
+            it->second.group->fd,
+            static_cast<off_t>(it->second.offset));
+        if (m == MAP_FAILED) {
+            return E_FAIL;
+        }
+        dst_cursor += psz;
+    }
+    return S_OK;
+}
+
+HRESULT SCARLETT_MS_ABI HLE_XMemMapPhysicalPagesScatter(
+    void* pVirtualAddress,
+    SIZE_T numberOfPages,
+    ULONG pageSize,
+    const ULONG_PTR* pPageArray) noexcept {
+    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemMapPhysicalPagesScatter");
+    return HLE_XMemMapPhysicalPages(pVirtualAddress, numberOfPages, pageSize, pPageArray);
+}
+
+HRESULT SCARLETT_MS_ABI HLE_XMemFreePhysicalPages(
+    ULONG /*pageSize*/,
+    SIZE_T numberOfPages,
+    const ULONG_PTR* pPageArray) noexcept {
+    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemFreePhysicalPages");
+    if (numberOfPages == 0U || !pPageArray) return E_INVALIDARG;
+
+    std::scoped_lock lock(g_phys_mtx);
+    for (SIZE_T i = 0; i < numberOfPages; ++i) {
+        const uint64_t key = static_cast<uint64_t>(pPageArray[i]);
+        auto it = g_phys_pages.find(key);
+        if (it == g_phys_pages.end()) continue;
+
+        auto grp = std::move(it->second.group);
+        const size_t psz = it->second.page_bytes;
+        const uint64_t pool_va = it->second.pool_va;
+        g_phys_pages.erase(it);
+
+        g_phys_committed_bytes.fetch_sub(
+            std::min<uint64_t>(psz, g_phys_committed_bytes.load(std::memory_order_relaxed)),
+            std::memory_order_relaxed);
+        if (pool_va != 0ULL && psz > 0U) {
+            ::mmap(reinterpret_cast<void*>(pool_va), psz, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        }
+        if (grp && grp->active_pages.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
+            if (grp->fd >= 0) {
+                ::close(grp->fd);
+                grp->fd = -1;
+            }
+        }
+    }
+    return S_OK;
+}
+
+HRESULT SCARLETT_MS_ABI HLE_XMemGetWorkingSetStatistics(GuestXMemWorkingSetStats* pStats) noexcept {
+    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemGetWorkingSetStatistics");
+    if (!pStats) return E_INVALIDARG;
+    constexpr uint64_t kTotal = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t committed = g_phys_committed_bytes.load(std::memory_order_relaxed) + 256ULL * 1024ULL * 1024ULL;
+    pStats->TotalPhysicalMemoryBytes     = kTotal;
+    pStats->AvailablePhysicalMemoryBytes = (kTotal > committed) ? (kTotal - committed) : 0ULL;
+    pStats->TitleWorkingSetBytes         = committed;
+    pStats->TitleCommittedBytes          = committed;
+    pStats->ToolsMemoryBytes             = 512ULL * 1024ULL * 1024ULL;
+    pStats->SystemWorkingSetBytes        = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    return S_OK;
+}
+
+BOOL SCARLETT_MS_ABI HLE_XMemIsToolsMemAvailable() noexcept {
+    return TRUE;
+}
+
+HRESULT SCARLETT_MS_ABI HLE_XMemTransferMemory(void* pDst, const void* pSrc, SIZE_T sizeBytes) noexcept {
+    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemTransferMemory");
+    if (!pDst || (!pSrc && sizeBytes > 0U)) return E_INVALIDARG;
+    if (sizeBytes > 0U) std::memmove(pDst, pSrc, sizeBytes);
+    return S_OK;
+}
+
+// --- Win32 Stack, Time, Process, FreeLibrary & bcrypt.dll ---
+
+void SCARLETT_MS_ABI HLE_GetCurrentThreadStackLimits(ULONG_PTR* LowLimit, ULONG_PTR* HighLimit) noexcept {
+    scarlett::cpu::RecordRecentHleCall("kernel32.dll", "GetCurrentThreadStackLimits");
+    ULONG_PTR low  = 0ULL;
+    ULONG_PTR high = 0ULL;
+
+#if defined(__linux__) && defined(__x86_64__)
+    uint64_t gs_base = 0ULL;
+    if (::syscall(SYS_arch_prctl, ARCH_GET_GS, &gs_base) == 0 && gs_base >= 0x10000ULL) {
+        const auto* teb = reinterpret_cast<const scarlett::cpu::GuestTeb*>(gs_base);
+        if (teb->self_teb == gs_base && teb->stack_base > teb->stack_limit) {
+            low  = static_cast<ULONG_PTR>(teb->stack_limit);
+            high = static_cast<ULONG_PTR>(teb->stack_base);
+        }
+    }
+    if (low == 0ULL || high == 0ULL) {
+        pthread_attr_t attr{};
+        if (::pthread_getattr_np(::pthread_self(), &attr) == 0) {
+            void* stack_addr = nullptr;
+            size_t stack_sz  = 0;
+            if (::pthread_attr_getstack(&attr, &stack_addr, &stack_sz) == 0 && stack_addr) {
+                low  = reinterpret_cast<ULONG_PTR>(stack_addr);
+                high = low + stack_sz;
+            }
+            ::pthread_attr_destroy(&attr);
+        }
+    }
+#endif
+
+    if (LowLimit)  *LowLimit  = low;
+    if (HighLimit) *HighLimit = high;
+}
+
+void SCARLETT_MS_ABI HLE_GetSystemTime(GuestSystemTime* lpSystemTime) noexcept {
+    if (!lpSystemTime) return;
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tm_utc{};
+    ::gmtime_r(&ts.tv_sec, &tm_utc);
+    FillSystemTimeFromTm(tm_utc, static_cast<uint16_t>(ts.tv_nsec / 1'000'000L), lpSystemTime);
+}
+
+void SCARLETT_MS_ABI HLE_GetLocalTime(GuestSystemTime* lpSystemTime) noexcept {
+    if (!lpSystemTime) return;
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tm_loc{};
+    ::localtime_r(&ts.tv_sec, &tm_loc);
+    FillSystemTimeFromTm(tm_loc, static_cast<uint16_t>(ts.tv_nsec / 1'000'000L), lpSystemTime);
+}
+
+DWORD SCARLETT_MS_ABI HLE_GetProcessId(HANDLE /*hProcess*/) noexcept {
+    return static_cast<DWORD>(::getpid());
+}
+
+BOOL SCARLETT_MS_ABI HLE_FreeLibrary(HMODULE /*hLibModule*/) noexcept {
+    return TRUE;
+}
+
+NTSTATUS SCARLETT_MS_ABI HLE_BCryptOpenAlgorithmProvider(
+    void** phAlgorithm, LPCWSTR /*pszAlgId*/, LPCWSTR /*pszImplementation*/, DWORD /*dwFlags*/) noexcept {
+    if (!phAlgorithm) return static_cast<NTSTATUS>(0xC000000DU);
+    *phAlgorithm = reinterpret_cast<void*>(static_cast<uintptr_t>(0xBC000001ULL));
+    return 0;
+}
+
+NTSTATUS SCARLETT_MS_ABI HLE_BCryptGenRandom(
+    void* /*hAlgorithm*/, uint8_t* pbBuffer, ULONG cbBuffer, ULONG /*dwFlags*/) noexcept {
+    if (!pbBuffer && cbBuffer > 0U) return static_cast<NTSTATUS>(0xC000000DU);
+    if (cbBuffer == 0U) return 0;
+
+    ULONG filled = 0U;
+    const int fd = ::open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        while (filled < cbBuffer) {
+            const ssize_t n = ::read(fd, pbBuffer + filled, cbBuffer - filled);
+            if (n <= 0) break;
+            filled += static_cast<ULONG>(n);
+        }
+        ::close(fd);
+    }
+    if (filled < cbBuffer) {
+        std::random_device rd;
+        while (filled < cbBuffer) {
+            const uint32_t w = rd();
+            const ULONG take = std::min<ULONG>(4U, cbBuffer - filled);
+            std::memcpy(pbBuffer + filled, &w, take);
+            filled += take;
+        }
+    }
+    return 0;
+}
+
+NTSTATUS SCARLETT_MS_ABI HLE_BCryptCloseAlgorithmProvider(void* /*hAlgorithm*/, ULONG /*dwFlags*/) noexcept {
+    return 0;
+}
+
+// --- UCRT Math ---
+
+double SCARLETT_MS_ABI HLE_sin(double x) noexcept                 { return std::sin(x); }
+float  SCARLETT_MS_ABI HLE_sinf(float x) noexcept                 { return std::sin(x); }
+double SCARLETT_MS_ABI HLE_cos(double x) noexcept                 { return std::cos(x); }
+float  SCARLETT_MS_ABI HLE_cosf(float x) noexcept                 { return std::cos(x); }
+double SCARLETT_MS_ABI HLE_tan(double x) noexcept                 { return std::tan(x); }
+float  SCARLETT_MS_ABI HLE_tanf(float x) noexcept                 { return std::tan(x); }
+double SCARLETT_MS_ABI HLE_asin(double x) noexcept                { return std::asin(x); }
+float  SCARLETT_MS_ABI HLE_asinf(float x) noexcept                { return std::asin(x); }
+double SCARLETT_MS_ABI HLE_acos(double x) noexcept                { return std::acos(x); }
+float  SCARLETT_MS_ABI HLE_acosf(float x) noexcept                { return std::acos(x); }
+double SCARLETT_MS_ABI HLE_atan(double x) noexcept                { return std::atan(x); }
+float  SCARLETT_MS_ABI HLE_atanf(float x) noexcept                { return std::atan(x); }
+double SCARLETT_MS_ABI HLE_atan2(double y, double x) noexcept     { return std::atan2(y, x); }
+float  SCARLETT_MS_ABI HLE_atan2f(float y, float x) noexcept      { return std::atan2(y, x); }
+double SCARLETT_MS_ABI HLE_exp(double x) noexcept                 { return std::exp(x); }
+float  SCARLETT_MS_ABI HLE_expf(float x) noexcept                 { return std::exp(x); }
+double SCARLETT_MS_ABI HLE_exp2(double x) noexcept                { return std::exp2(x); }
+float  SCARLETT_MS_ABI HLE_exp2f(float x) noexcept                { return std::exp2(x); }
+double SCARLETT_MS_ABI HLE_log(double x) noexcept                 { return std::log(x); }
+float  SCARLETT_MS_ABI HLE_logf(float x) noexcept                 { return std::log(x); }
+double SCARLETT_MS_ABI HLE_log2(double x) noexcept                { return std::log2(x); }
+float  SCARLETT_MS_ABI HLE_log2f(float x) noexcept                { return std::log2(x); }
+float  SCARLETT_MS_ABI HLE_log10f(float x) noexcept               { return std::log10(x); }
+double SCARLETT_MS_ABI HLE_pow(double b, double e) noexcept       { return std::pow(b, e); }
+float  SCARLETT_MS_ABI HLE_powf(float b, float e) noexcept        { return std::pow(b, e); }
+double SCARLETT_MS_ABI HLE_fmod(double x, double y) noexcept      { return std::fmod(x, y); }
+float  SCARLETT_MS_ABI HLE_fmodf(float x, float y) noexcept       { return std::fmod(x, y); }
+float  SCARLETT_MS_ABI HLE_ceilf(float x) noexcept                { return std::ceil(x); }
+float  SCARLETT_MS_ABI HLE_cbrtf(float x) noexcept                { return std::cbrt(x); }
+float  SCARLETT_MS_ABI HLE_erff(float x) noexcept                 { return std::erf(x); }
+LONG   SCARLETT_MS_ABI HLE_lroundf(float x) noexcept              { return static_cast<LONG>(std::lround(x)); }
+double SCARLETT_MS_ABI HLE_modf(double x, double* iptr) noexcept  { return std::modf(x, iptr); }
+float  SCARLETT_MS_ABI HLE_modff(float x, float* iptr) noexcept   { return std::modf(x, iptr); }
+
+// --- UCRT Time ---
+
+int64_t SCARLETT_MS_ABI HLE__time64(int64_t* timer) noexcept {
+    const int64_t t = static_cast<int64_t>(::time(nullptr));
+    if (timer) *timer = t;
+    return t;
+}
+
+void SCARLETT_MS_ABI HLE__ftime64(GuestTimeb64* tp) noexcept {
+    if (!tp) return;
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_REALTIME, &ts);
+    tp->time     = static_cast<int64_t>(ts.tv_sec);
+    tp->millitm  = static_cast<uint16_t>(ts.tv_nsec / 1'000'000L);
+    tp->timezone = 0;
+    tp->dstflag  = 0;
+    tp->pad      = 0;
+}
+
+GuestTm* SCARLETT_MS_ABI HLE__gmtime64(const int64_t* timer) noexcept {
+    thread_local GuestTm tls_tm{};
+    if (HLE__gmtime64_s(&tls_tm, timer) != 0) return nullptr;
+    return &tls_tm;
+}
+
+int SCARLETT_MS_ABI HLE__gmtime64_s(GuestTm* buf, const int64_t* timer) noexcept {
+    if (!buf || !timer || *timer < 0) return 22;
+    const time_t t = static_cast<time_t>(*timer);
+    struct tm out{};
+    if (!::gmtime_r(&t, &out)) return 22;
+    *buf = HostTmToGuest(out);
+    return 0;
+}
+
+int SCARLETT_MS_ABI HLE__localtime64_s(GuestTm* buf, const int64_t* timer) noexcept {
+    if (!buf || !timer || *timer < 0) return 22;
+    const time_t t = static_cast<time_t>(*timer);
+    struct tm out{};
+    if (!::localtime_r(&t, &out)) return 22;
+    *buf = HostTmToGuest(out);
+    return 0;
+}
+
+int64_t SCARLETT_MS_ABI HLE__mktime64(GuestTm* timeptr) noexcept {
+    if (!timeptr) return -1;
+    struct tm ht = GuestTmToHost(*timeptr);
+    const time_t res = ::mktime(&ht);
+    if (res == static_cast<time_t>(-1)) return -1;
+    *timeptr = HostTmToGuest(ht);
+    return static_cast<int64_t>(res);
+}
+
+int64_t SCARLETT_MS_ABI HLE__mkgmtime64(GuestTm* timeptr) noexcept {
+    if (!timeptr) return -1;
+    struct tm ht = GuestTmToHost(*timeptr);
+    const time_t res = ::timegm(&ht);
+    if (res == static_cast<time_t>(-1)) return -1;
+    *timeptr = HostTmToGuest(ht);
+    return static_cast<int64_t>(res);
+}
+
+double SCARLETT_MS_ABI HLE__difftime64(int64_t time1, int64_t time0) noexcept {
+    return static_cast<double>(time1 - time0);
+}
+
+size_t SCARLETT_MS_ABI HLE_strftime(char* str, size_t count, const char* format, const GuestTm* tp) noexcept {
+    if (!str || count == 0U || !format || !tp) return 0U;
+    struct tm ht = GuestTmToHost(*tp);
+    return ::strftime(str, count, format, &ht);
+}
+
+// --- MSVCP140.dll Concurrency & Perf ---
+
+void SCARLETT_MS_ABI HLE__Mtx_init_in_situ(void* mtx, int /*type*/) noexcept {
+    scarlett::cpu::RecordRecentHleCall("msvcp140.dll", "_Mtx_init_in_situ");
+    (void)GetOrCreateMsvcpMutex(mtx, true);
+}
+
+int SCARLETT_MS_ABI HLE__Mtx_lock(void* mtx) noexcept {
+    auto m = GetOrCreateMsvcpMutex(mtx, true);
+    if (!m) return 4;
+    m->lock();
+    return 0; // _Thrd_success
+}
+
+int SCARLETT_MS_ABI HLE__Mtx_unlock(void* mtx) noexcept {
+    auto m = GetOrCreateMsvcpMutex(mtx, false);
+    if (!m) return 4;
+    m->unlock();
+    return 0; // _Thrd_success
+}
+
+void SCARLETT_MS_ABI HLE__Mtx_destroy_in_situ(void* mtx) noexcept {
+    if (!mtx) return;
+    std::scoped_lock lock(g_msvcp_mtx);
+    g_msvcp_mutexes.erase(mtx);
+}
+
+int64_t SCARLETT_MS_ABI HLE__Query_perf_counter() noexcept {
+    struct timespec ts{};
+    ::clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000LL + static_cast<int64_t>(ts.tv_nsec);
+}
+
+int64_t SCARLETT_MS_ABI HLE__Query_perf_frequency() noexcept {
+    return 1'000'000'000LL;
+}
+
+int64_t SCARLETT_MS_ABI HLE__Xtime_get_ticks() noexcept {
+    const auto now = std::chrono::system_clock::now();
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+    return static_cast<int64_t>(ns / 100LL);
 }
 
 } // namespace scarlett::kernelx

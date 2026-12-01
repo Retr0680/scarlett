@@ -1,10 +1,12 @@
 #include "scarlett/gx12/d3d12x_vtable.hpp"
+#include "scarlett/cpu/guest_thread_bridge.hpp"
 #include "scarlett/gx12/pso_cache.hpp"
 #include "scarlett/gx12/rdna2_descriptor.hpp"
 #include "scarlett/kernelx/kernelx_mvp.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 namespace scarlett::gx12 {
 
@@ -428,6 +430,35 @@ HRESULT SCARLETT_MS_ABI HLE_D3D12XboxCreateDevice(
     *ppDevice = impl;
     std::fprintf(stdout, "[D3D12.X] Created monolithic Xbox Device wrapper.\n");
     return S_OK;
+}
+
+namespace {
+std::mutex g_vm_cfg_mtx;
+D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION g_vm_cfg{};
+} // namespace
+
+HRESULT SCARLETT_MS_ABI HLE_D3D12ConfigureVirtualMemoryX(
+    const D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION* pConfig) noexcept {
+    scarlett::cpu::RecordRecentHleCall("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX");
+    if (!pConfig) return E_INVALIDARG;
+    if (pConfig->TotalPhysicalMemoryBytes > 32ULL * 1024ULL * 1024ULL * 1024ULL) {
+        return E_INVALIDARG;
+    }
+    {
+        std::scoped_lock lock(g_vm_cfg_mtx);
+        g_vm_cfg = *pConfig;
+    }
+    std::fprintf(stdout,
+                 "[D3D12.XS] D3D12ConfigureVirtualMemoryX(Total=%llu MB, CpuDef=%llu MB, GpuCached=%llu MB) -> S_OK.\n",
+                 static_cast<unsigned long long>(pConfig->TotalPhysicalMemoryBytes / (1024ULL * 1024ULL)),
+                 static_cast<unsigned long long>(pConfig->CpuDefaultMemoryBytes / (1024ULL * 1024ULL)),
+                 static_cast<unsigned long long>(pConfig->GpuCachedMemoryBytes / (1024ULL * 1024ULL)));
+    return S_OK;
+}
+
+D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION GetConfiguredVirtualMemoryX() noexcept {
+    std::scoped_lock lock(g_vm_cfg_mtx);
+    return g_vm_cfg;
 }
 
 }
