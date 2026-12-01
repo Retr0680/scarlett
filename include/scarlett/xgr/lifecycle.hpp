@@ -35,6 +35,22 @@ HRESULT SCARLETT_MS_ABI HLE_XGameRuntimeUninitialize() noexcept;
 
 [[nodiscard]] bool IsXGameRuntimeInitialized() noexcept;
 
+// Internal xgameruntime.dll dynamic API discovery & error reporting
+HRESULT SCARLETT_MS_ABI HLE_QueryApiImpl(
+    const GUID* apiGuid,
+    const GUID* riid,
+    void** outInterface) noexcept;
+
+HRESULT SCARLETT_MS_ABI HLE_InitializeApiImpl() noexcept;
+HRESULT SCARLETT_MS_ABI HLE_InitializeApiImplEx(const void* options) noexcept;
+HRESULT SCARLETT_MS_ABI HLE_InitializeApiImplEx2(const void* options, uint32_t flags) noexcept;
+HRESULT SCARLETT_MS_ABI HLE_UninitializeApiImpl() noexcept;
+BOOL    SCARLETT_MS_ABI HLE_XErrorReport(
+    uint32_t options,
+    HRESULT hr,
+    LPCSTR errorMessage,
+    const void* reserved) noexcept;
+
 // Registers and tracks Game Core PLM transitions
 HRESULT __stdcall HLE_XPackageGetStatus(
     const char* package_id,

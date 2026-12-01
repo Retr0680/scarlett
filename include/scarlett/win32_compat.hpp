@@ -363,6 +363,9 @@ using LPCRITICAL_SECTION = CRITICAL_SECTION*;
 using LPTHREAD_START_ROUTINE = DWORD (SCARLETT_MS_ABI *)(LPVOID lpThreadParameter);
 
 struct SRWLOCK { void* Ptr; };
+struct CONDITION_VARIABLE { void* Ptr; };
+using PCONDITION_VARIABLE = CONDITION_VARIABLE*;
+inline constexpr DWORD ERROR_TIMEOUT = 1460U;
 
 struct EXCEPTION_RECORD {
     DWORD             ExceptionCode;

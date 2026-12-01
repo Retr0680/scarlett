@@ -33,6 +33,7 @@
 #include <filesystem>
 #include <string>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -3045,6 +3046,119 @@ int main() {
         std::fprintf(stdout,
                      "[TEST] Stage 22 UniversalLoader/D3D12SerializeRS/GameInput#1/DStorage/Window/Stdio/MSVCP140 (SynthMod=%p, BlobSize=%zu, Scan='%s':%d) Verified.\n\n",
                      synth_mod1, rs_blob ? 24ULL : 0ULL, scan_word, scan_num);
+    }
+
+    // =========================================================================
+    // STAGE 23: xgameruntime.dll QueryApiImpl (128-slot vtable) & Condition Variables
+    // =========================================================================
+    {
+        using namespace scarlett::kernelx;
+
+        // 1. Exact disassembly flow from 0x1455de003-0x1455de03b: QueryApiImpl(&guid, &riid, &iface), vtable[29], vtable[2]
+        const HMODULE xgr_mod = HLE_LoadLibraryExW(u"xgameruntime.dll", nullptr, 0x800U);
+        assert(xgr_mod != nullptr);
+
+        using FnQueryApiImpl      = HRESULT(SCARLETT_MS_ABI*)(const GUID*, const GUID*, void**);
+        using FnInitApiImpl       = HRESULT(SCARLETT_MS_ABI*)();
+        using FnInitApiImplEx     = HRESULT(SCARLETT_MS_ABI*)(const void*);
+        using FnInitApiImplEx2    = HRESULT(SCARLETT_MS_ABI*)(const void*, uint32_t);
+        using FnUninitApiImpl     = HRESULT(SCARLETT_MS_ABI*)();
+        using FnXErrorReport      = BOOL(SCARLETT_MS_ABI*)(uint32_t, HRESULT, LPCSTR, const void*);
+
+        auto* pfn_query_api   = reinterpret_cast<FnQueryApiImpl>(scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "QueryApiImpl"));
+        auto* pfn_init_api    = reinterpret_cast<FnInitApiImpl>(scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "InitializeApiImpl"));
+        auto* pfn_init_ex     = reinterpret_cast<FnInitApiImplEx>(scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "InitializeApiImplEx"));
+        auto* pfn_init_ex2    = reinterpret_cast<FnInitApiImplEx2>(scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "InitializeApiImplEx2"));
+        auto* pfn_uninit_api  = reinterpret_cast<FnUninitApiImpl>(scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "UninitializeApiImpl"));
+        auto* pfn_err_report  = reinterpret_cast<FnXErrorReport>(scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "XErrorReport"));
+        assert(pfn_query_api && pfn_init_api && pfn_init_ex && pfn_init_ex2 && pfn_uninit_api && pfn_err_report);
+
+        assert(pfn_init_api() == S_OK);
+        assert(pfn_init_ex(nullptr) == S_OK);
+        assert(pfn_init_ex2(nullptr, 1U) == S_OK);
+        assert(pfn_err_report(0U, S_OK, "Stage23TelemetryPing", nullptr) == TRUE);
+
+        constexpr GUID kApiGuid{0x12345678, 0x9ABC, 0x4DEF, {0x80, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77}};
+        void* iface = nullptr;
+        assert(pfn_query_api(&kApiGuid, &kApiGuid, &iface) == S_OK);
+        assert(iface != nullptr);
+
+        void* const* vtable = *reinterpret_cast<void* const* const*>(iface);
+        assert(vtable != nullptr);
+        auto* pfn_qi      = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, const GUID*, void**)>(vtable[0]);
+        auto* pfn_addref  = reinterpret_cast<ULONG(SCARLETT_MS_ABI*)(void*)>(vtable[1]);
+        auto* pfn_release = reinterpret_cast<ULONG(SCARLETT_MS_ABI*)(void*)>(vtable[2]);
+        auto* pfn_slot29  = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, uint64_t)>(vtable[29]); // +0xE8
+        auto* pfn_slot127 = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*)>(vtable[127]);          // +0x3F8
+        void* qi_out = nullptr;
+        assert(pfn_qi(iface, &kApiGuid, &qi_out) == S_OK && qi_out == iface);
+        assert(pfn_addref(iface) == 2U);
+        const HRESULT hr_slot29 = pfn_slot29(iface, 0ULL);
+        assert(hr_slot29 == S_OK);
+        assert(pfn_slot127(iface) == S_OK);
+        assert(pfn_release(iface) == 1U);
+
+        assert(pfn_uninit_api() == S_OK);
+        assert(pfn_uninit_api() == S_OK);
+        assert(pfn_uninit_api() == S_OK);
+
+        // 2. Win32 Condition Variables (InitializeConditionVariable, SleepConditionVariableCS, WakeAllConditionVariable, SleepConditionVariableSRW, WakeConditionVariable)
+        const HMODULE synch2_mod = HLE_LoadLibraryExW(u"api-ms-win-core-synch-l1-2-0.dll", nullptr, 0U);
+        assert(synch2_mod != nullptr);
+        auto* pfn_init_cv   = reinterpret_cast<void(SCARLETT_MS_ABI*)(PCONDITION_VARIABLE)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(synch2_mod, "InitializeConditionVariable"));
+        auto* pfn_sleep_cs  = reinterpret_cast<BOOL(SCARLETT_MS_ABI*)(PCONDITION_VARIABLE, LPCRITICAL_SECTION, DWORD)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(synch2_mod, "SleepConditionVariableCS"));
+        auto* pfn_wake_one  = reinterpret_cast<void(SCARLETT_MS_ABI*)(PCONDITION_VARIABLE)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(synch2_mod, "WakeConditionVariable"));
+        auto* pfn_wake_all  = reinterpret_cast<void(SCARLETT_MS_ABI*)(PCONDITION_VARIABLE)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(synch2_mod, "WakeAllConditionVariable"));
+        auto* pfn_sleep_srw = reinterpret_cast<BOOL(SCARLETT_MS_ABI*)(PCONDITION_VARIABLE, SRWLOCK*, DWORD, ULONG)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(synch2_mod, "SleepConditionVariableSRW"));
+        assert(pfn_init_cv && pfn_sleep_cs && pfn_wake_one && pfn_wake_all && pfn_sleep_srw);
+
+        CRITICAL_SECTION cv_cs{};
+        CONDITION_VARIABLE cv_obj{};
+        HLE_InitializeCriticalSection(&cv_cs);
+        pfn_init_cv(&cv_obj);
+
+        bool ready_cs = false;
+        std::thread cs_waker([&]() {
+            HLE_EnterCriticalSection(&cv_cs);
+            ready_cs = true;
+            pfn_wake_all(&cv_obj);
+            HLE_LeaveCriticalSection(&cv_cs);
+        });
+
+        HLE_EnterCriticalSection(&cv_cs);
+        while (!ready_cs) {
+            assert(pfn_sleep_cs(&cv_obj, &cv_cs, 2000U) == TRUE);
+        }
+        HLE_LeaveCriticalSection(&cv_cs);
+        cs_waker.join();
+        HLE_DeleteCriticalSection(&cv_cs);
+
+        SRWLOCK srw{};
+        CONDITION_VARIABLE cv_srw{};
+        pfn_init_cv(&cv_srw);
+        bool ready_srw = false;
+        std::thread srw_waker([&]() {
+            HLE_AcquireSRWLockExclusive(&srw);
+            ready_srw = true;
+            pfn_wake_one(&cv_srw);
+            HLE_ReleaseSRWLockExclusive(&srw);
+        });
+        HLE_AcquireSRWLockExclusive(&srw);
+        while (!ready_srw) {
+            assert(pfn_sleep_srw(&cv_srw, &srw, 2000U, 0U) == TRUE);
+        }
+        HLE_ReleaseSRWLockExclusive(&srw);
+        srw_waker.join();
+
+        (void)hr_slot29;
+        std::fprintf(stdout,
+                     "[TEST] Stage 23 QueryApiImpl (Vtbl[29]=0x%08X, Release=1) & CondVar (CS+SRW) Verified.\n\n",
+                     static_cast<unsigned>(hr_slot29));
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");

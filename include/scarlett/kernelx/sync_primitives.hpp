@@ -96,6 +96,19 @@ BOOL SCARLETT_MS_ABI HLE_TryEnterCriticalSection(LPCRITICAL_SECTION lpCriticalSe
 void SCARLETT_MS_ABI HLE_LeaveCriticalSection(LPCRITICAL_SECTION lpCriticalSection) noexcept;
 void SCARLETT_MS_ABI HLE_DeleteCriticalSection(LPCRITICAL_SECTION lpCriticalSection) noexcept;
 
+void SCARLETT_MS_ABI HLE_InitializeConditionVariable(PCONDITION_VARIABLE ConditionVariable) noexcept;
+void SCARLETT_MS_ABI HLE_WakeConditionVariable(PCONDITION_VARIABLE ConditionVariable) noexcept;
+void SCARLETT_MS_ABI HLE_WakeAllConditionVariable(PCONDITION_VARIABLE ConditionVariable) noexcept;
+BOOL SCARLETT_MS_ABI HLE_SleepConditionVariableCS(
+    PCONDITION_VARIABLE ConditionVariable,
+    LPCRITICAL_SECTION CriticalSection,
+    DWORD dwMilliseconds) noexcept;
+BOOL SCARLETT_MS_ABI HLE_SleepConditionVariableSRW(
+    PCONDITION_VARIABLE ConditionVariable,
+    SRWLOCK* SRWLock,
+    DWORD dwMilliseconds,
+    ULONG Flags) noexcept;
+
 BOOL  SCARLETT_MS_ABI HLE_GetExitCodeThread(HANDLE hThread, LPDWORD lpExitCode) noexcept;
 DWORD SCARLETT_MS_ABI HLE_ResumeThread(HANDLE hThread) noexcept;
 DWORD SCARLETT_MS_ABI HLE_SuspendThread(HANDLE hThread) noexcept;

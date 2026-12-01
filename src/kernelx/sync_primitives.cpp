@@ -1,4 +1,5 @@
 #include "scarlett/kernelx/sync_primitives.hpp"
+#include "scarlett/kernelx/ucrt_win32_hle.hpp"
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -677,6 +678,135 @@ BOOL SCARLETT_MS_ABI HLE_SetThreadGroupAffinity(
     if (PreviousGroupAffinity) *PreviousGroupAffinity = it->second->affinity;
     it->second->affinity = *GroupAffinity;
     return TRUE;
+}
+
+namespace {
+
+struct CondVarState {
+    std::mutex              mtx;
+    std::condition_variable cv;
+    uint64_t                epoch = 0ULL;
+    uint64_t                single_wake_credits = 0ULL;
+};
+
+std::mutex g_cv_map_mtx;
+std::unordered_map<PCONDITION_VARIABLE, std::shared_ptr<CondVarState>> g_cv_map;
+
+std::shared_ptr<CondVarState> GetOrCreateCondVarState(PCONDITION_VARIABLE cv_key) {
+    if (!cv_key) return nullptr;
+    std::scoped_lock lock(g_cv_map_mtx);
+    auto& slot = g_cv_map[cv_key];
+    if (!slot) {
+        slot = std::make_shared<CondVarState>();
+    }
+    return slot;
+}
+
+template <typename UnlockFn, typename LockFn>
+BOOL WaitCondVarImpl(
+    PCONDITION_VARIABLE ConditionVariable,
+    DWORD dwMilliseconds,
+    UnlockFn&& unlock_fn,
+    LockFn&& lock_fn) noexcept {
+    auto state = GetOrCreateCondVarState(ConditionVariable);
+    if (!state) {
+        HLE_SetLastError(87U);
+        return FALSE;
+    }
+
+    std::unique_lock cv_lock(state->mtx);
+    const uint64_t my_epoch = state->epoch;
+    unlock_fn();
+
+    auto wakeup_ready = [&]() noexcept {
+        if (state->epoch != my_epoch) return true;
+        if (state->single_wake_credits > 0ULL) {
+            --state->single_wake_credits;
+            return true;
+        }
+        return false;
+    };
+
+    bool signaled = false;
+    if (dwMilliseconds == INFINITE) {
+        state->cv.wait(cv_lock, wakeup_ready);
+        signaled = true;
+    } else {
+        signaled = state->cv.wait_for(
+            cv_lock, std::chrono::milliseconds(dwMilliseconds), wakeup_ready);
+    }
+    cv_lock.unlock();
+    lock_fn();
+
+    if (!signaled) {
+        HLE_SetLastError(ERROR_TIMEOUT);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+} // namespace
+
+void SCARLETT_MS_ABI HLE_InitializeConditionVariable(PCONDITION_VARIABLE ConditionVariable) noexcept {
+    if (!ConditionVariable) return;
+    ConditionVariable->Ptr = nullptr;
+    (void)GetOrCreateCondVarState(ConditionVariable);
+}
+
+void SCARLETT_MS_ABI HLE_WakeConditionVariable(PCONDITION_VARIABLE ConditionVariable) noexcept {
+    auto state = GetOrCreateCondVarState(ConditionVariable);
+    if (!state) return;
+    {
+        std::scoped_lock lock(state->mtx);
+        ++state->single_wake_credits;
+    }
+    state->cv.notify_one();
+}
+
+void SCARLETT_MS_ABI HLE_WakeAllConditionVariable(PCONDITION_VARIABLE ConditionVariable) noexcept {
+    auto state = GetOrCreateCondVarState(ConditionVariable);
+    if (!state) return;
+    {
+        std::scoped_lock lock(state->mtx);
+        ++state->epoch;
+    }
+    state->cv.notify_all();
+}
+
+BOOL SCARLETT_MS_ABI HLE_SleepConditionVariableCS(
+    PCONDITION_VARIABLE ConditionVariable,
+    LPCRITICAL_SECTION CriticalSection,
+    DWORD dwMilliseconds) noexcept {
+    if (!ConditionVariable || !CriticalSection) {
+        HLE_SetLastError(87U);
+        return FALSE;
+    }
+    auto cs_mtx = GetOrCreateCriticalSectionMutex(CriticalSection, true);
+    if (!cs_mtx) {
+        HLE_SetLastError(87U);
+        return FALSE;
+    }
+    return WaitCondVarImpl(
+        ConditionVariable,
+        dwMilliseconds,
+        [&]() noexcept { cs_mtx->unlock(); },
+        [&]() noexcept { cs_mtx->lock(); });
+}
+
+BOOL SCARLETT_MS_ABI HLE_SleepConditionVariableSRW(
+    PCONDITION_VARIABLE ConditionVariable,
+    SRWLOCK* SRWLock,
+    DWORD dwMilliseconds,
+    ULONG /*Flags*/) noexcept {
+    if (!ConditionVariable || !SRWLock) {
+        HLE_SetLastError(87U);
+        return FALSE;
+    }
+    return WaitCondVarImpl(
+        ConditionVariable,
+        dwMilliseconds,
+        [&]() noexcept { HLE_ReleaseSRWLockExclusive(SRWLock); },
+        [&]() noexcept { HLE_AcquireSRWLockExclusive(SRWLock); });
 }
 
 }
