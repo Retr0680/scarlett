@@ -6,6 +6,7 @@
 #include "scarlett/kernelx/ucrt_win32_hle.hpp"
 #include "scarlett/xstorage/virtual_volume_router.hpp"
 #include "scarlett/xgr/xtaskqueue.hpp"
+#include "scarlett/xgr/lifecycle.hpp"
 #include "scarlett/xgr/xuser.hpp"
 #include "scarlett/xgr/gameinput_hle.hpp"
 #include "scarlett/xgr/security.hpp"
@@ -104,6 +105,8 @@ static const ExportEntry kMasterExports[] = {
     {"kernelx.dll", "GetModuleFileNameW",                reinterpret_cast<void*>(&HLE_GetModuleFileNameW)},
     {"kernelx.dll", "LoadLibraryExA",                    reinterpret_cast<void*>(&HLE_LoadLibraryExA)},
     {"kernelx.dll", "LoadLibraryExW",                    reinterpret_cast<void*>(&HLE_LoadLibraryExW)},
+    {"kernel32.dll","LoadLibraryExA",                    reinterpret_cast<void*>(&HLE_LoadLibraryExA)},
+    {"kernel32.dll","LoadLibraryExW",                    reinterpret_cast<void*>(&HLE_LoadLibraryExW)},
     {"kernelx.dll", "GetSystemTimeAsFileTime",           reinterpret_cast<void*>(&HLE_GetSystemTimeAsFileTime)},
     {"kernelx.dll", "GetSystemTimePreciseAsFileTime",    reinterpret_cast<void*>(&HLE_GetSystemTimePreciseAsFileTime)},
     {"kernelx.dll", "GetTickCount64",                    reinterpret_cast<void*>(&HLE_GetTickCount64)},
@@ -272,7 +275,13 @@ static const ExportEntry kMasterExports[] = {
     {"msvcp140.dll", "_Query_perf_frequency",reinterpret_cast<void*>(&HLE__Query_perf_frequency)},
     {"msvcp140.dll", "_Xtime_get_ticks",     reinterpret_cast<void*>(&HLE__Xtime_get_ticks)},
 
-    // --- xgameruntime.dll (XTaskQueue, XAsync, XUser, XStore, XGameSave) ---
+    // --- xgameruntime.dll (XGameRuntime, XTaskQueue, XAsync, XUser, XStore, XGameSave) ---
+    {"xgameruntime.dll", "XGameRuntimeInitialize",               reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameRuntimeInitialize)},
+    {"xgameruntime.dll", "XGameRuntimeInitializeWithOptions",    reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameRuntimeInitializeWithOptions)},
+    {"xgameruntime.dll", "XGameRuntimeUninitialize",             reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameRuntimeUninitialize)},
+    {"kernelx.dll",      "XGameRuntimeInitialize",               reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameRuntimeInitialize)},
+    {"kernelx.dll",      "XGameRuntimeInitializeWithOptions",    reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameRuntimeInitializeWithOptions)},
+    {"kernelx.dll",      "XGameRuntimeUninitialize",             reinterpret_cast<void*>(&scarlett::xgr::HLE_XGameRuntimeUninitialize)},
     {"xgameruntime.dll", "XTaskQueueCreate",                     reinterpret_cast<void*>(&scarlett::xgr::HLE_XTaskQueueCreate)},
     {"xgameruntime.dll", "XTaskQueueCloseHandle",                reinterpret_cast<void*>(&scarlett::xgr::HLE_XTaskQueueCloseHandle)},
     {"xgameruntime.dll", "XTaskQueueSubmitCallback",             reinterpret_cast<void*>(&scarlett::xgr::HLE_XTaskQueueSubmitCallback)},

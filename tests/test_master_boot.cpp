@@ -15,6 +15,7 @@
 #include "scarlett/xstorage/virtual_volume_router.hpp"
 #include "scarlett/xstorage/xstorage_queue.hpp"
 #include "scarlett/xgr/xtaskqueue.hpp"
+#include "scarlett/xgr/lifecycle.hpp"
 #include "scarlett/xgr/xuser.hpp"
 #include "scarlett/xgr/token_broker.hpp"
 #include "scarlett/xgr/gamesave.hpp"
@@ -2818,6 +2819,60 @@ int main() {
         std::fprintf(stdout,
                      "[TEST] Stage 20 CreateEventA/ThreadAffinity/FS/MSVCP140/UCRT/SIGTRAP (Rng=0x%08X, SIGTRAP exit=%d) Verified.\n\n",
                      rng0, WEXITSTATUS(trap_status));
+    }
+
+    // =========================================================================
+    // STAGE 21: GDK xgameruntime.dll XGameRuntimeInitialize* & LoadLibraryExW
+    // =========================================================================
+    {
+        const HMODULE xgr_mod = scarlett::kernelx::HLE_LoadLibraryExW(u"xgameruntime.dll", nullptr, 0U);
+        const HMODULE d3d12xs_mod = scarlett::kernelx::HLE_LoadLibraryExW(u"d3d12_xs.dll", nullptr, 0U);
+        const HMODULE xmem_mod = scarlett::kernelx::HLE_LoadLibraryExW(u"xmem.dll", nullptr, 0U);
+        assert(xgr_mod != nullptr && d3d12xs_mod != nullptr && xmem_mod != nullptr);
+        assert(scarlett::cpu::HleMsAbi_GetModuleHandleW(u"xgameruntime.dll") == xgr_mod);
+        (void)d3d12xs_mod;
+        (void)xmem_mod;
+
+        using FnXgrInit = HRESULT(SCARLETT_MS_ABI*)();
+        using FnXgrInitWithOpts = HRESULT(SCARLETT_MS_ABI*)(const scarlett::xgr::XGameRuntimeOptions*);
+        using FnXgrUninit = HRESULT(SCARLETT_MS_ABI*)();
+
+        auto* pfn_init_opts = reinterpret_cast<FnXgrInitWithOpts>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "XGameRuntimeInitializeWithOptions"));
+        auto* pfn_init = reinterpret_cast<FnXgrInit>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "XGameRuntimeInitialize"));
+        auto* pfn_uninit = reinterpret_cast<FnXgrUninit>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "XGameRuntimeUninitialize"));
+        assert(pfn_init_opts != nullptr && pfn_init != nullptr && pfn_uninit != nullptr);
+
+        scarlett::xgr::XTaskQueueHandle q_handle = nullptr;
+        assert(scarlett::xgr::HLE_XTaskQueueCreate(
+                   scarlett::xgr::XTaskQueueDispatchMode::ThreadPool,
+                   scarlett::xgr::XTaskQueueDispatchMode::ThreadPool,
+                   &q_handle) == S_OK);
+        scarlett::xgr::XGameRuntimeOptions opts{};
+        opts.defaultTaskQueue = q_handle;
+
+        const HRESULT hr_opts = pfn_init_opts(&opts);
+        const HRESULT hr_init = pfn_init();
+        assert(hr_opts == S_OK && hr_init == S_OK);
+        assert(scarlett::xgr::IsXGameRuntimeInitialized());
+        const HRESULT hr_uninit1 = pfn_uninit();
+        const HRESULT hr_uninit2 = pfn_uninit();
+        assert(hr_uninit1 == S_OK && hr_uninit2 == S_OK);
+        assert(!scarlett::xgr::IsXGameRuntimeInitialized());
+        scarlett::xgr::HLE_XTaskQueueCloseHandle(q_handle);
+        (void)hr_opts;
+        (void)hr_init;
+        (void)hr_uninit1;
+        (void)hr_uninit2;
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 21 GDK xgameruntime.dll XGameRuntimeInitialize* (Mod=%p, InitOpts=0x%08X, Init=0x%08X, Uninit=0x%08X) Verified.\n\n",
+                     xgr_mod,
+                     static_cast<unsigned>(hr_opts),
+                     static_cast<unsigned>(hr_init),
+                     static_cast<unsigned>(hr_uninit2));
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");

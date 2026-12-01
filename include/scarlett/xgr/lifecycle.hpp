@@ -19,7 +19,21 @@ struct XPackageDetails {
     uint64_t size_bytes;      // Physical package footprint
 };
 
+struct XGameRuntimeOptions {
+    XTaskQueueHandle defaultTaskQueue;
+};
+
 using XGameLifecycleCallback = void(__stdcall*)(void* context);
+
+// GDK Runtime initialization and teardown (xgameruntime.dll)
+HRESULT SCARLETT_MS_ABI HLE_XGameRuntimeInitialize() noexcept;
+
+HRESULT SCARLETT_MS_ABI HLE_XGameRuntimeInitializeWithOptions(
+    const XGameRuntimeOptions* options) noexcept;
+
+HRESULT SCARLETT_MS_ABI HLE_XGameRuntimeUninitialize() noexcept;
+
+[[nodiscard]] bool IsXGameRuntimeInitialized() noexcept;
 
 // Registers and tracks Game Core PLM transitions
 HRESULT __stdcall HLE_XPackageGetStatus(

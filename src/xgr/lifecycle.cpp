@@ -1,10 +1,56 @@
 #include "scarlett/xgr/lifecycle.hpp"
+#include "scarlett/cpu/guest_thread_bridge.hpp"
 #include <cstring>
 #include <cstdio>
 
 namespace scarlett::xgr {
 
-static std::atomic<uint64_t> g_NextLifecycleToken{1};
+static std::atomic<uint64_t>         g_NextLifecycleToken{1};
+static std::atomic<uint32_t>         g_XgrInitRefCount{0};
+static std::atomic<XTaskQueueHandle> g_XgrDefaultTaskQueue{nullptr};
+
+HRESULT SCARLETT_MS_ABI HLE_XGameRuntimeInitializeWithOptions(
+    const XGameRuntimeOptions* options) noexcept {
+    scarlett::cpu::RecordRecentHleCall("xgameruntime.dll", "XGameRuntimeInitializeWithOptions");
+    if (options != nullptr) {
+        // Basic canonical user-space sanity check before dereferencing options
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(options);
+        if (raw < 0x10000ULL || (raw & 0xFFFF000000000000ULL) != 0ULL) {
+            return E_INVALIDARG;
+        }
+        g_XgrDefaultTaskQueue.store(options->defaultTaskQueue, std::memory_order_release);
+    }
+    const uint32_t refs = g_XgrInitRefCount.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+    std::fprintf(stdout,
+                 "[XGR_LIFECYCLE] XGameRuntimeInitializeWithOptions(Options=%p, Queue=%p, Refs=%u) -> S_OK.\n",
+                 static_cast<const void*>(options),
+                 static_cast<void*>(g_XgrDefaultTaskQueue.load(std::memory_order_acquire)),
+                 refs);
+    return S_OK;
+}
+
+HRESULT SCARLETT_MS_ABI HLE_XGameRuntimeInitialize() noexcept {
+    scarlett::cpu::RecordRecentHleCall("xgameruntime.dll", "XGameRuntimeInitialize");
+    return HLE_XGameRuntimeInitializeWithOptions(nullptr);
+}
+
+HRESULT SCARLETT_MS_ABI HLE_XGameRuntimeUninitialize() noexcept {
+    scarlett::cpu::RecordRecentHleCall("xgameruntime.dll", "XGameRuntimeUninitialize");
+    uint32_t cur = g_XgrInitRefCount.load(std::memory_order_acquire);
+    while (cur > 0U && !g_XgrInitRefCount.compare_exchange_weak(cur, cur - 1U, std::memory_order_acq_rel)) {
+    }
+    if (cur <= 1U) {
+        g_XgrDefaultTaskQueue.store(nullptr, std::memory_order_release);
+    }
+    std::fprintf(stdout,
+                 "[XGR_LIFECYCLE] XGameRuntimeUninitialize(RemainingRefs=%u) -> S_OK.\n",
+                 cur > 0U ? (cur - 1U) : 0U);
+    return S_OK;
+}
+
+bool IsXGameRuntimeInitialized() noexcept {
+    return g_XgrInitRefCount.load(std::memory_order_acquire) > 0U;
+}
 
 HRESULT __stdcall HLE_XPackageGetStatus(
     const char* package_id,
