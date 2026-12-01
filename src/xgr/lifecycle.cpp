@@ -21,9 +21,11 @@ namespace {
 
 constexpr size_t kQueryApiVtableSlots = 128U;
 
-// Known GDK API family GUIDs (Data1 identifiers used across XTaskQueue / XUser / XSystem)
+// Known GDK API family GUIDs
+constexpr GUID kGuidXTaskQueueGdk{0x073B7DCB, 0x1FCF, 0x4030, {0x94, 0xBE, 0xE3, 0xC9, 0xEB, 0x62, 0x34, 0x28}};
 constexpr GUID kGuidXTaskQueueApi{0x7A48477B, 0x3D62, 0x4E8E, {0x9D, 0x38, 0x4F, 0x62, 0xC1, 0x1D, 0x40, 0x01}};
 constexpr GUID kGuidXUserApi     {0x5A3F3291, 0x4238, 0x4E72, {0x85, 0x0A, 0x3F, 0xC1, 0x20, 0x5B, 0x8F, 0x10}};
+constexpr GUID kGuidXSystemRuntimeApi{0x37E56907, 0x2F10, 0x41E8, {0xB7, 0x2F, 0x36, 0xED, 0xB1, 0x85, 0x33, 0x1A}};
 constexpr GUID kGuidXSystemApi   {0x1B968F2C, 0x04A3, 0x4E57, {0xA9, 0x12, 0x6A, 0x11, 0x8C, 0x99, 0x31, 0x02}};
 
 enum class ApiFamily : uint8_t {
@@ -35,6 +37,7 @@ enum class ApiFamily : uint8_t {
 
 struct GuestApiImplObject {
     void* const*                       vtable = nullptr;
+    GUID                               api_guid{};
     std::string                        guid_str;
     ApiFamily                          family = ApiFamily::Generic;
     std::array<std::atomic<bool>, 128> logged_slots{};
@@ -58,16 +61,49 @@ bool GuidEquals(const GUID* a, const GUID& b) noexcept {
 }
 
 ApiFamily ClassifyApiGuid(const GUID* api_guid, const GUID* riid) noexcept {
-    if (GuidEquals(api_guid, kGuidXTaskQueueApi) || GuidEquals(riid, kGuidXTaskQueueApi)) {
+    if (GuidEquals(api_guid, kGuidXTaskQueueGdk) || GuidEquals(riid, kGuidXTaskQueueGdk) ||
+        GuidEquals(api_guid, kGuidXTaskQueueApi) || GuidEquals(riid, kGuidXTaskQueueApi)) {
         return ApiFamily::XTaskQueue;
     }
     if (GuidEquals(api_guid, kGuidXUserApi) || GuidEquals(riid, kGuidXUserApi)) {
         return ApiFamily::XUser;
     }
-    if (GuidEquals(api_guid, kGuidXSystemApi) || GuidEquals(riid, kGuidXSystemApi)) {
+    if (GuidEquals(api_guid, kGuidXSystemRuntimeApi) || GuidEquals(riid, kGuidXSystemRuntimeApi) ||
+        GuidEquals(api_guid, kGuidXSystemApi) || GuidEquals(riid, kGuidXSystemApi)) {
         return ApiFamily::XSystem;
     }
     return ApiFamily::Generic;
+}
+
+bool IsWritableGuestRange(uint64_t addr, size_t bytes) noexcept {
+    if (addr < 0x10000ULL || addr > 0x00007FFFFFFFFFFFULL || (addr & 0x3ULL) != 0ULL) {
+        return false;
+    }
+    FILE* fp = std::fopen("/proc/self/maps", "r");
+    if (!fp) return false;
+
+    const uint64_t end_req = addr + static_cast<uint64_t>(bytes);
+    char line[512]{};
+    bool ok = false;
+    while (std::fgets(line, sizeof(line), fp) != nullptr) {
+        unsigned long long s = 0, e = 0;
+        char perms[8]{};
+        if (std::sscanf(line, "%llx-%llx %4s", &s, &e, perms) != 3) continue;
+        if (addr >= static_cast<uint64_t>(s) && end_req <= static_cast<uint64_t>(e)) {
+            ok = (perms[0] == 'r' && perms[1] == 'w');
+            break;
+        }
+        if (static_cast<uint64_t>(s) > addr) break;
+    }
+    std::fclose(fp);
+    return ok;
+}
+
+bool IsWritableOutQword(uint64_t addr, bool guest_vmem_only = false) noexcept {
+    if (guest_vmem_only && (addr < 0x020000000000ULL || addr >= 0x021000000000ULL)) {
+        return false;
+    }
+    return IsWritableGuestRange(addr, sizeof(uint64_t));
 }
 
 HRESULT SCARLETT_MS_ABI ApiVtable_QueryInterface(
@@ -86,25 +122,99 @@ ULONG SCARLETT_MS_ABI ApiVtable_Release(GuestApiImplObject* /*This*/) noexcept {
     return 1U;
 }
 
-HRESULT RouteKnownFamilyCall(
-    GuestApiImplObject* This,
-    size_t slot,
+HRESULT DispatchApiVtableSlot(
+    GuestApiImplObject* obj,
+    uint32_t slot,
     uint64_t a1,
     uint64_t a2,
-    uint64_t a3) noexcept {
-    if (This->family == ApiFamily::XSystem && slot == 3U && a1 != 0ULL) {
-        *reinterpret_cast<uint32_t*>(a1) = scarlett::kernelx::HLE_XSystemGetDeviceType();
+    uint64_t a3,
+    uint64_t a4) noexcept {
+    if (!obj) return S_OK;
+
+    const bool first_hit = !obj->logged_slots[slot].exchange(true, std::memory_order_acq_rel);
+    if (slot < 64U || first_hit) {
+        std::fprintf(stdout,
+                     "[XGR] ApiVtableCall(GUID=%s, Slot=%u, Rax=%p, Rcx=%p, a1=0x%llX, a2=0x%llX, a3=0x%llX, a4=0x%llX)\n",
+                     obj->guid_str.c_str(),
+                     slot,
+                     static_cast<const void*>(obj->vtable),
+                     static_cast<const void*>(obj),
+                     static_cast<unsigned long long>(a1),
+                     static_cast<unsigned long long>(a2),
+                     static_cast<unsigned long long>(a3),
+                     static_cast<unsigned long long>(a4));
+    }
+    scarlett::cpu::RecordRecentHleCall("xgameruntime.dll", "QueryApiImplSlot");
+
+    if (obj->family == ApiFamily::XTaskQueue) {
+        if (slot == 12U || slot == 3U) {
+            if (IsWritableOutQword(a3)) {
+                auto* out_q = reinterpret_cast<XTaskQueueHandle*>(a3);
+                const HRESULT hr = HLE_XTaskQueueCreate(
+                    static_cast<XTaskQueueDispatchMode>(static_cast<uint32_t>(a1)),
+                    static_cast<XTaskQueueDispatchMode>(static_cast<uint32_t>(a2)),
+                    out_q);
+                std::fprintf(stdout, "[XGR] QueryApiImpl XTaskQueueCreate(Slot=%u) -> Queue=%p (hr=0x%08X)\n",
+                             slot, static_cast<void*>(*out_q), static_cast<unsigned>(hr));
+                return hr;
+            }
+            if (IsWritableOutQword(a2)) {
+                auto* out_q = reinterpret_cast<XTaskQueueHandle*>(a2);
+                const HRESULT hr = HLE_XTaskQueueCreate(
+                    XTaskQueueDispatchMode::ThreadPool,
+                    XTaskQueueDispatchMode::ThreadPool,
+                    out_q);
+                std::fprintf(stdout, "[XGR] QueryApiImpl XTaskQueueCreate2(Slot=%u) -> Queue=%p (hr=0x%08X)\n",
+                             slot, static_cast<void*>(*out_q), static_cast<unsigned>(hr));
+                return hr;
+            }
+        } else if (slot >= 4U && slot < 29U) {
+            const uint64_t candidates[3] = {a3, a2, a1};
+            for (uint64_t ptr : candidates) {
+                if (IsWritableOutQword(ptr)) {
+                    auto* slot_ptr = reinterpret_cast<uint64_t*>(ptr);
+                    if (*slot_ptr == 0ULL) {
+                        XTaskQueueHandle q = nullptr;
+                        if (SUCCEEDED(HLE_XTaskQueueCreate(
+                                XTaskQueueDispatchMode::ThreadPool,
+                                XTaskQueueDispatchMode::ThreadPool,
+                                &q))) {
+                            *slot_ptr = reinterpret_cast<uint64_t>(q);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         return S_OK;
     }
-    if (This->family == ApiFamily::XTaskQueue && slot == 3U && a3 != 0ULL) {
-        return HLE_XTaskQueueCreate(
-            static_cast<XTaskQueueDispatchMode>(static_cast<uint32_t>(a1)),
-            static_cast<XTaskQueueDispatchMode>(static_cast<uint32_t>(a2)),
-            reinterpret_cast<XTaskQueueHandle*>(a3));
+
+    if (obj->family == ApiFamily::XSystem) {
+        if (GuidEquals(&obj->api_guid, kGuidXSystemApi) && slot == 3U && IsWritableGuestRange(a1, 4U)) {
+            *reinterpret_cast<uint32_t*>(a1) = scarlett::kernelx::HLE_XSystemGetDeviceType();
+            return S_OK;
+        }
+        const uint64_t args[4] = {a1, a2, a3, a4};
+        for (size_t i = 0; i < 4U; ++i) {
+            const bool guest_only = (i == 3U);
+            if (IsWritableOutQword(args[i], guest_only)) {
+                auto* out_val = reinterpret_cast<uint64_t*>(args[i]);
+                if (*out_val == 0ULL) {
+                    *out_val = 0x0000000100001000ULL + static_cast<uint64_t>(slot);
+                    std::fprintf(stdout,
+                                 "[XGR] QueryApiImpl(%s, Slot=%u) populated arg%zu=0x%012llX\n",
+                                 obj->guid_str.c_str(), slot, i + 1U,
+                                 static_cast<unsigned long long>(*out_val));
+                }
+            }
+        }
+        return S_OK;
     }
-    if (This->family == ApiFamily::XUser && slot == 3U && a2 != 0ULL) {
+
+    if (obj->family == ApiFamily::XUser && slot == 3U && IsWritableGuestRange(a2, 8U)) {
         return HLE_XUserAddAsync(static_cast<uint32_t>(a1), reinterpret_cast<XAsyncBlock*>(a2));
     }
+
     return S_OK;
 }
 
@@ -113,21 +223,9 @@ HRESULT SCARLETT_MS_ABI ApiSlotThunk(
     GuestApiImplObject* This,
     uint64_t a1,
     uint64_t a2,
-    uint64_t a3) noexcept {
-    if (This) {
-        const bool first_hit = !This->logged_slots[Slot].exchange(true, std::memory_order_acq_rel);
-        if (Slot < 64U || first_hit) {
-            std::fprintf(stdout,
-                         "[XGR] ApiVtableCall(GUID=%s, Slot=%zu, Rax=%p, Rcx=%p)\n",
-                         This->guid_str.c_str(),
-                         Slot,
-                         static_cast<const void*>(This->vtable),
-                         static_cast<const void*>(This));
-        }
-    }
-    scarlett::cpu::RecordRecentHleCall("xgameruntime.dll", "QueryApiImplSlot");
-    if (!This) return S_OK;
-    return RouteKnownFamilyCall(This, Slot, a1, a2, a3);
+    uint64_t a3,
+    uint64_t a4) noexcept {
+    return DispatchApiVtableSlot(This, static_cast<uint32_t>(Slot), a1, a2, a3, a4);
 }
 
 template <size_t... Slots>
@@ -167,6 +265,7 @@ HRESULT SCARLETT_MS_ABI HLE_QueryApiImpl(
     if (!slot) {
         slot = std::make_unique<GuestApiImplObject>();
         slot->vtable   = kQueryApiVtable.data();
+        if (apiGuid) slot->api_guid = *apiGuid;
         slot->guid_str = api_str;
         slot->family   = ClassifyApiGuid(apiGuid, riid);
     }

@@ -3283,6 +3283,48 @@ int main() {
                      uid.Data1);
     }
 
+    // =========================================================================
+    // STAGE 26: QueryApiImpl Out-Parameter Population (XTaskQueue Slot=12 & System Slot=15)
+    // =========================================================================
+    {
+        const HMODULE xgr_mod = scarlett::kernelx::HLE_LoadLibraryExW(u"xgameruntime.dll", nullptr, 0x800U);
+        auto* pfn_query_api = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(const GUID*, const GUID*, void**)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "QueryApiImpl"));
+        assert(pfn_query_api != nullptr);
+
+        // 1. GDK XTaskQueue {073B7DCB-1FCF-4030-94BE-E3C9EB623428} vtable[12] (+0x60 = XTaskQueueCreate)
+        constexpr GUID kTaskQueueApiGuid{0x073B7DCB, 0x1FCF, 0x4030, {0x94, 0xBE, 0xE3, 0xC9, 0xEB, 0x62, 0x34, 0x28}};
+        void* tq_iface = nullptr;
+        assert(pfn_query_api(&kTaskQueueApiGuid, &kTaskQueueApiGuid, &tq_iface) == S_OK && tq_iface != nullptr);
+        void* const* tq_vt = *reinterpret_cast<void* const* const*>(tq_iface);
+        auto* pfn_tq_create = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, uint32_t, uint32_t, scarlett::xgr::XTaskQueueHandle*)>(
+            tq_vt[12]);
+        scarlett::xgr::XTaskQueueHandle q_out = nullptr;
+        const HRESULT hr_tq = pfn_tq_create(tq_iface, 0U, 0U, &q_out);
+        assert(hr_tq == S_OK);
+        assert(q_out != nullptr && q_out->magic == 0x514B5354U);
+        scarlett::xgr::HLE_XTaskQueueCloseHandle(q_out);
+
+        // 2. GDK {37E56907-2F10-41E8-B72F-36EDB185331A} / {BF2346B2-39AF-4658-B5EA-44713C7E83B3} vtable[15] (+0x78)
+        constexpr GUID kSysApiGuid{0x37E56907, 0x2F10, 0x41E8, {0xB7, 0x2F, 0x36, 0xED, 0xB1, 0x85, 0x33, 0x1A}};
+        constexpr GUID kSysApiRiid{0xBF2346B2, 0x39AF, 0x4658, {0xB5, 0xEA, 0x44, 0x71, 0x3C, 0x7E, 0x83, 0xB3}};
+        void* sys_iface = nullptr;
+        assert(pfn_query_api(&kSysApiGuid, &kSysApiRiid, &sys_iface) == S_OK && sys_iface != nullptr);
+        void* const* sys_vt = *reinterpret_cast<void* const* const*>(sys_iface);
+        auto* pfn_sys_slot15 = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, uint64_t*)>(sys_vt[15]);
+        uint64_t out_handle = 0ULL;
+        const HRESULT hr_sys15 = pfn_sys_slot15(sys_iface, &out_handle);
+        assert(hr_sys15 == S_OK);
+        assert(out_handle == 0x000000010000100FULL);
+        (void)hr_tq;
+        (void)hr_sys15;
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 26 QueryApiImpl Out-Params (Queue=%p, SysSlot15=0x%012llX) Verified.\n\n",
+                     static_cast<void*>(q_out),
+                     static_cast<unsigned long long>(out_handle));
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }
