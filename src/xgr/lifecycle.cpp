@@ -27,6 +27,8 @@ constexpr GUID kGuidXTaskQueueApi{0x7A48477B, 0x3D62, 0x4E8E, {0x9D, 0x38, 0x4F,
 constexpr GUID kGuidXUserApi     {0x5A3F3291, 0x4238, 0x4E72, {0x85, 0x0A, 0x3F, 0xC1, 0x20, 0x5B, 0x8F, 0x10}};
 constexpr GUID kGuidXSystemRuntimeApi{0x37E56907, 0x2F10, 0x41E8, {0xB7, 0x2F, 0x36, 0xED, 0xB1, 0x85, 0x33, 0x1A}};
 constexpr GUID kGuidXSystemApi   {0x1B968F2C, 0x04A3, 0x4E57, {0xA9, 0x12, 0x6A, 0x11, 0x8C, 0x99, 0x31, 0x02}};
+constexpr GUID kGuidRuntimeObjApi{0x01ACD177, 0x91F9, 0x4763, {0xA3, 0x8E, 0xCC, 0xBB, 0x55, 0xCE, 0x32, 0xE0}};
+constexpr GUID kGuidSystemIdApi  {0xF4FAF4D4, 0x2D04, 0x4FCE, {0xB3, 0xE0, 0x47, 0x4A, 0x71, 0x3A, 0x3E, 0x84}};
 
 enum class ApiFamily : uint8_t {
     Generic = 0,
@@ -252,6 +254,44 @@ HRESULT DispatchApiVtableSlot(
 
     if (obj->family == ApiFamily::XUser && slot == 3U && IsWritableGuestRange(a2, 8U)) {
         return HLE_XUserAddAsync(static_cast<uint32_t>(a1), reinterpret_cast<XAsyncBlock*>(a2));
+    }
+
+    if (GuidEquals(&obj->api_guid, kGuidRuntimeObjApi) && slot == 33U) {
+        if (IsWritableOutQword(a1)) {
+            auto* p1 = reinterpret_cast<uint64_t*>(a1);
+            if (*p1 == 0ULL) {
+                *p1 = 0x0000000100001000ULL + static_cast<uint64_t>(slot);
+                std::fprintf(stdout, "[XGR] QueryApiImpl(%s, Slot=33) populated arg1=0x%012llX\n",
+                             obj->guid_str.c_str(), static_cast<unsigned long long>(*p1));
+            }
+        }
+        if (IsWritableOutQword(a4)) {
+            auto* p4 = reinterpret_cast<uint64_t*>(a4);
+            if (*p4 == 0ULL) {
+                *p4 = 0x0000000100002000ULL + static_cast<uint64_t>(slot);
+                std::fprintf(stdout, "[XGR] QueryApiImpl(%s, Slot=33) populated arg4=0x%012llX\n",
+                             obj->guid_str.c_str(), static_cast<unsigned long long>(*p4));
+            }
+        }
+        return S_OK;
+    }
+
+    if (GuidEquals(&obj->api_guid, kGuidSystemIdApi) && slot == 4U &&
+        a1 >= 16ULL && a1 <= 4096ULL && IsWritableGuestRange(a2, static_cast<size_t>(a1))) {
+        static constexpr char kDefaultSystemId[] = "00000000.00000000.00000000.00000000.00";
+        const size_t max_chars = static_cast<size_t>(a1) - 1U;
+        const size_t copy_len = std::min(max_chars, sizeof(kDefaultSystemId) - 1U);
+        auto* dst = reinterpret_cast<char*>(a2);
+        std::memcpy(dst, kDefaultSystemId, copy_len);
+        dst[copy_len] = '\0';
+        const size_t written_len = copy_len + 1U;
+        if (IsWritableOutQword(a4)) {
+            *reinterpret_cast<size_t*>(a4) = written_len;
+        }
+        std::fprintf(stdout,
+                     "[XGR] QueryApiImpl(%s, Slot=4) populated string=\"%s\" (len=%zu)\n",
+                     obj->guid_str.c_str(), dst, written_len);
+        return S_OK;
     }
 
     return S_OK;

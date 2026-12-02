@@ -2252,7 +2252,7 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
     uint32_t consecutive_same_rip_hits = 0U;
     uint32_t segv_rip_hits = 0U;
     bool segv_unwind_failed = false;
-    const bool is_null_page_fault = (fault_addr < 0x10000ULL) && (!info || info->si_code > 0);
+    const bool is_null_page_fault = (fault_addr < 0x100000ULL) && (!info || info->si_code > 0);
     const bool is_nonexec_rip_fault =
         (info != nullptr && info->si_code == SEGV_ACCERR && rip == fault_addr && rip >= 0x10000ULL);
 
@@ -2266,6 +2266,27 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
         }
 
         if (consecutive_same_rip_hits <= kMaxConsecutiveTrapsSameRip) {
+#if defined(__linux__) && defined(__x86_64__)
+            const uint64_t rva =
+                (img_base != 0ULL && rip >= img_base && (img_size == 0ULL || rip < img_base + img_size))
+                    ? (rip - img_base)
+                    : 0ULL;
+            const bool is_allocator_trap =
+                (rva == 0x022106E0ULL || rva == 0x02219650ULL || rcx == 0x0201071C1560ULL);
+            if (is_allocator_trap && uc) {
+                uint64_t req_sz = rdx;
+                if (req_sz < 64ULL) req_sz = 64ULL;
+                if (req_sz > 16ULL * 1024ULL * 1024ULL) req_sz = 16ULL * 1024ULL * 1024ULL;
+                const size_t map_sz = static_cast<size_t>((req_sz + 4095ULL) & ~4095ULL);
+                void* buf = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (buf != MAP_FAILED) {
+                    const uint64_t buf_va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf));
+                    uc->uc_mcontext.gregs[REG_RAX] = static_cast<greg_t>(buf_va);
+                    rax = buf_va;
+                }
+            }
+#endif
             const uint32_t hits = consecutive_same_rip_hits;
             if (hits <= 4U || (hits & (hits - 1U)) == 0U) {
                 SafeWriteStr("[GUEST_TRAP] Resuming past int3 at RIP=");

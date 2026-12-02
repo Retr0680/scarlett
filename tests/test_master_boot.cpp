@@ -3815,6 +3815,135 @@ int main() {
                      "[TEST] Stage 28 Slot=15 16B-Struct Guard (Canary=0xA5 Intact) & SEGV_ACCERR Exec Unwind Verified.\n\n");
     }
 
+    // =========================================================================
+    // STAGE 29: 1 MB Null-Object SIGSEGV (<0x100000), Allocator Trap Heap Return & New GUIDs
+    // =========================================================================
+    {
+        using namespace scarlett::kernelx;
+
+        // 1. SIGSEGV recovery for Fault Addr = 0x00000000000138B0 (< 1 MB)
+        std::fflush(nullptr);
+        int low1mb_pipe[2]{-1, -1};
+        assert(::pipe(low1mb_pipe) == 0);
+        const pid_t low1mb_pid = ::fork();
+        assert(low1mb_pid >= 0);
+        if (low1mb_pid == 0) {
+            ::close(low1mb_pipe[0]);
+            ::dup2(low1mb_pipe[1], STDERR_FILENO);
+            ::close(low1mb_pipe[1]);
+            void* mem = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) ::_exit(214);
+            // movl $0xB040, %ecx; movq $1, %r8; movq %r8, 0x8870(%rcx); movl $73, %eax; retq
+            const uint8_t code[25] = {
+                0xB9U, 0x40U, 0xB0U, 0x00U, 0x00U,
+                0x49U, 0xC7U, 0xC0U, 0x01U, 0x00U, 0x00U, 0x00U,
+                0x4CU, 0x89U, 0x81U, 0x70U, 0x88U, 0x00U, 0x00U,
+                0xB8U, 0x49U, 0x00U, 0x00U, 0x00U,
+                0xC3U};
+            std::memcpy(mem, code, sizeof(code));
+            ::setenv("SCARLETT_CONTINUE_ON_SEGV", "1", 1);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            const int rc = reinterpret_cast<int (*)()>(mem)();
+            scarlett::cpu::UninstallGuestFaultHandlers();
+            ::munmap(mem, 4096U);
+            ::_exit(rc);
+        }
+        ::close(low1mb_pipe[1]);
+        std::string low1mb_log;
+        {
+            char chunk[256]{};
+            for (;;) {
+                const ssize_t n = ::read(low1mb_pipe[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                low1mb_log.append(chunk, static_cast<size_t>(n));
+            }
+        }
+        ::close(low1mb_pipe[0]);
+        int low1mb_status = 0;
+        assert(::waitpid(low1mb_pid, &low1mb_status, 0) == low1mb_pid);
+        assert(WIFEXITED(low1mb_status) && WEXITSTATUS(low1mb_status) == 73);
+        assert(low1mb_log.find("addr=0x00000000000138B0") != std::string::npos);
+
+        // 2. Allocator int3 trap (RCX == 0x201071C1560) returns zeroed writable buffer in RAX
+        std::fflush(nullptr);
+        int alloc_trap_pipe[2]{-1, -1};
+        assert(::pipe(alloc_trap_pipe) == 0);
+        const pid_t alloc_trap_pid = ::fork();
+        assert(alloc_trap_pid >= 0);
+        if (alloc_trap_pid == 0) {
+            ::close(alloc_trap_pipe[0]);
+            ::dup2(alloc_trap_pipe[1], STDERR_FILENO);
+            ::close(alloc_trap_pipe[1]);
+            void* mem = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) ::_exit(215);
+            // movabsq $0x0201071C1560, %rcx; movl $0x900, %edx; int3; retq
+            uint8_t code[17] = {
+                0x48U, 0xB9U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
+                0xBAU, 0x00U, 0x09U, 0x00U, 0x00U,
+                0xCCU,
+                0xC3U};
+            const uint64_t rcx_magic = 0x0201071C1560ULL;
+            std::memcpy(code + 2, &rcx_magic, sizeof(rcx_magic));
+            std::memcpy(mem, code, sizeof(code));
+            ::setenv("SCARLETT_CONTINUE_ON_TRAP", "1", 1);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            auto* buf = reinterpret_cast<volatile uint64_t* (*)()>(mem)();
+            scarlett::cpu::UninstallGuestFaultHandlers();
+            ::munmap(mem, 4096U);
+            if (!buf || buf[0] != 0ULL) ::_exit(216);
+            buf[0] = 0xCAFEBABE12345678ULL;
+            ::_exit(buf[0] == 0xCAFEBABE12345678ULL ? 0 : 217);
+        }
+        ::close(alloc_trap_pipe[1]);
+        {
+            char chunk[256]{};
+            while (::read(alloc_trap_pipe[0], chunk, sizeof(chunk)) > 0) {}
+        }
+        ::close(alloc_trap_pipe[0]);
+        int alloc_trap_status = 0;
+        assert(::waitpid(alloc_trap_pid, &alloc_trap_status, 0) == alloc_trap_pid);
+        assert(WIFEXITED(alloc_trap_status) && WEXITSTATUS(alloc_trap_status) == 0);
+
+        // 3. QueryApiImpl handlers for {F4FAF4D4-2D04-4FCE-B3E0-474A713A3E84} Slot=4 & {01ACD177-...} Slot=33
+        const HMODULE xgr_mod = HLE_LoadLibraryExW(u"xgameruntime.dll", nullptr, 0x800U);
+        auto* pfn_query_api = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(const GUID*, const GUID*, void**)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "QueryApiImpl"));
+        assert(pfn_query_api != nullptr);
+
+        constexpr GUID kSysIdGuid{0xF4FAF4D4, 0x2D04, 0x4FCE, {0xB3, 0xE0, 0x47, 0x4A, 0x71, 0x3A, 0x3E, 0x84}};
+        void* sysid_iface = nullptr;
+        assert(pfn_query_api(&kSysIdGuid, &kSysIdGuid, &sysid_iface) == S_OK && sysid_iface != nullptr);
+        void* const* sysid_vt = *reinterpret_cast<void* const* const*>(sysid_iface);
+        auto* pfn_slot4 = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, size_t, char*, uint64_t, size_t*)>(
+            sysid_vt[4]);
+        char sysid_buf[0x100]{};
+        size_t sysid_len = 0U;
+        const HRESULT hr4 = pfn_slot4(sysid_iface, sizeof(sysid_buf), sysid_buf, 0ULL, &sysid_len);
+        assert(hr4 == S_OK);
+        assert(sysid_len > 1U && sysid_len <= sizeof(sysid_buf));
+        assert(std::strlen(sysid_buf) + 1U == sysid_len);
+        (void)hr4;
+
+        constexpr GUID kRtObjGuid{0x01ACD177, 0x91F9, 0x4763, {0xA3, 0x8E, 0xCC, 0xBB, 0x55, 0xCE, 0x32, 0xE0}};
+        void* rtobj_iface = nullptr;
+        assert(pfn_query_api(&kRtObjGuid, &kRtObjGuid, &rtobj_iface) == S_OK && rtobj_iface != nullptr);
+        void* const* rtobj_vt = *reinterpret_cast<void* const* const*>(rtobj_iface);
+        auto* pfn_slot33 = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, uint64_t*, uint64_t, uint64_t, uint64_t*)>(
+            rtobj_vt[33]);
+        uint64_t rt_out1 = 0ULL;
+        uint64_t rt_out4 = 0ULL;
+        const HRESULT hr33 = pfn_slot33(rtobj_iface, &rt_out1, 0x1234ULL, 0x5678ULL, &rt_out4);
+        assert(hr33 == S_OK);
+        assert(rt_out1 != 0ULL && rt_out4 != 0ULL);
+        (void)hr33;
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 29 1MB-NullSegv, AllocTrap-RAX & QueryApiImpl (SysIdLen=%zu, RtOut1=0x%012llX) Verified.\n\n",
+                     sysid_len, static_cast<unsigned long long>(rt_out1));
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }
