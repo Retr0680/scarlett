@@ -3314,7 +3314,8 @@ int main() {
         assert(pfn_query_api(&kSysApiGuid, &kSysApiRiid, &sys_iface) == S_OK && sys_iface != nullptr);
         void* const* sys_vt = *reinterpret_cast<void* const* const*>(sys_iface);
         auto* pfn_sys_slot15 = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, uint64_t*, size_t, uint64_t*)>(sys_vt[15]);
-        uint64_t out_handle = 0ULL;
+        alignas(8) uint64_t out_handle_buf[4]{};
+        uint64_t& out_handle = out_handle_buf[0];
         const HRESULT hr_sys15 = pfn_sys_slot15(sys_iface, &out_handle, 0U, nullptr);
         assert(hr_sys15 == S_OK);
         assert(out_handle == 0x000000010000100FULL);
@@ -3371,6 +3372,17 @@ int main() {
         assert(id_used > 0U && id_used <= sizeof(id_buf));
         assert(std::strcmp(id_buf, "00000000.00000000.00000000.00000000.00") == 0);
         (void)hr_str;
+
+        // 2b. {37E56907-2F10-41E8-B72F-36EDB185331A} Slot=15 out-struct / availability flag check
+        auto* pfn_sys_struct = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, void*, uint64_t, uint64_t)>(sys_vt[15]);
+        alignas(16) uint8_t sys_struct_buf[32]{};
+        const HRESULT hr_struct = pfn_sys_struct(sys_iface, sys_struct_buf, 0ULL, 0ULL);
+        assert(hr_struct == S_OK);
+        uint64_t struct_qword0 = 0ULL;
+        std::memcpy(&struct_qword0, sys_struct_buf, sizeof(struct_qword0));
+        assert(struct_qword0 == 0x000000010000100FULL);
+        assert(sys_struct_buf[0x0CU] == 1U);
+        (void)hr_struct;
 
         // 3. Resumable SIGTRAP (int3) continuation & >64-repeat infinite-trap guard
         // Case A: int3 followed by `mov eax, 42; ret` resumes cleanly under SCARLETT_CONTINUE_ON_TRAP=1

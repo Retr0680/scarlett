@@ -210,6 +210,21 @@ HRESULT DispatchApiVtableSlot(
                          obj->guid_str.c_str(), slot, dst, written_len);
             return S_OK;
         }
+        if (GuidEquals(&obj->api_guid, kGuidXSystemRuntimeApi) && slot == 15U &&
+            (a2 < 16ULL || a2 > 512ULL) && IsWritableGuestRange(a1, 0x18U)) {
+            uint64_t base_qword = 0ULL;
+            std::memcpy(&base_qword, reinterpret_cast<const void*>(a1), sizeof(base_qword));
+            if (base_qword == 0ULL) {
+                base_qword = 0x000000010000100FULL;
+                std::memcpy(reinterpret_cast<void*>(a1), &base_qword, sizeof(base_qword));
+            }
+            reinterpret_cast<uint8_t*>(a1)[0x0CU] = 1U;
+            std::fprintf(stdout,
+                         "[XGR] QueryApiImpl(%s, Slot=15) populated struct (arg1=0x%012llX, flag@+0x0C=1)\n",
+                         obj->guid_str.c_str(),
+                         static_cast<unsigned long long>(base_qword));
+            return S_OK;
+        }
         const uint64_t args[4] = {a1, a2, a3, a4};
         for (size_t i = 0; i < 4U; ++i) {
             const bool guest_only = (i == 3U);
