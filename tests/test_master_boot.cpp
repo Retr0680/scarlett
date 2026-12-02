@@ -3589,6 +3589,117 @@ int main() {
         assert(WIFEXITED(segv_guard_status) && WEXITSTATUS(segv_guard_status) == (128 + SIGSEGV));
         assert(segv_guard_log.find("SegvGuard") != std::string::npos);
 
+        // Case F: Zero return address on retq (0xC3) + worker-thread SIGSEGV recovery + unmapped RSP guard
+        std::fflush(nullptr);
+        int zret_pipe[2]{-1, -1};
+        assert(::pipe(zret_pipe) == 0);
+        const pid_t zret_pid = ::fork();
+        assert(zret_pid >= 0);
+        if (zret_pid == 0) {
+            ::close(zret_pipe[0]);
+            ::dup2(zret_pipe[1], STDERR_FILENO);
+            ::close(zret_pipe[1]);
+            void* mem = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) ::_exit(207);
+            auto* base = static_cast<uint8_t*>(mem);
+            // +0: pushq $0; pushq $0; retq (pops 0 into RIP=0 while [RSP] is also 0)
+            const uint8_t zret_callee[5] = {0x6AU, 0x00U, 0x6AU, 0x00U, 0xC3U};
+            // +16: callq -21; mov eax, 88; ret
+            const uint8_t zret_caller[11] = {
+                0xE8U, 0xEBU, 0xFFU, 0xFFU, 0xFFU, 0xB8U, 0x58U, 0x00U, 0x00U, 0x00U, 0xC3U};
+            std::memcpy(base, zret_callee, sizeof(zret_callee));
+            std::memcpy(base + 16, zret_caller, sizeof(zret_caller));
+
+            scarlett::cpu::SetGuestTrapContinuationEnabled(true);
+            scarlett::cpu::InstallGuestFaultHandlers();
+
+            // Verify retq (0xC3) skips leading 0 slot on stack
+            struct sigaction cur_sa{};
+            if (::sigaction(SIGSEGV, nullptr, &cur_sa) != 0 || !cur_sa.sa_sigaction) ::_exit(208);
+            uint8_t retq_insn = 0xC3U;
+            uint64_t zero_ret_stack[2] = {0ULL, 0x020001805678ULL};
+            siginfo_t fake_si{};
+            fake_si.si_signo = SIGSEGV;
+            fake_si.si_code  = SEGV_MAPERR;
+            fake_si.si_addr  = nullptr;
+            ucontext_t fake_uc{};
+            fake_uc.uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(reinterpret_cast<uintptr_t>(&retq_insn));
+            fake_uc.uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(reinterpret_cast<uintptr_t>(&zero_ret_stack[0]));
+            cur_sa.sa_sigaction(SIGSEGV, &fake_si, &fake_uc);
+            const bool retq_zero_ok =
+                static_cast<uint64_t>(fake_uc.uc_mcontext.gregs[REG_RIP]) == 0x020001805678ULL &&
+                static_cast<uint64_t>(fake_uc.uc_mcontext.gregs[REG_RSP]) ==
+                    reinterpret_cast<uintptr_t>(&zero_ret_stack[2]);
+
+            // Execute push 0; push 0; retq unwind on a spawned worker std::thread
+            std::atomic<int> worker_rc{0};
+            std::thread worker([&]() {
+                worker_rc.store(reinterpret_cast<int (*)()>(base + 16)(), std::memory_order_release);
+            });
+            worker.join();
+
+            scarlett::cpu::UninstallGuestFaultHandlers();
+            scarlett::cpu::SetGuestTrapContinuationEnabled(false);
+            ::munmap(mem, 4096U);
+            ::_exit((retq_zero_ok && worker_rc.load(std::memory_order_acquire) == 88) ? 88 : 209);
+        }
+        ::close(zret_pipe[1]);
+        std::string zret_log;
+        {
+            char chunk[256]{};
+            for (;;) {
+                const ssize_t n = ::read(zret_pipe[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                zret_log.append(chunk, static_cast<size_t>(n));
+            }
+        }
+        ::close(zret_pipe[0]);
+        int zret_status = 0;
+        assert(::waitpid(zret_pid, &zret_status, 0) == zret_pid);
+        assert(WIFEXITED(zret_status) && WEXITSTATUS(zret_status) == 88);
+        assert(zret_log.find("[GUEST_SEGV_SKIP]") != std::string::npos);
+
+        // Case G: RIP == 0 with RSP == 0 terminates cleanly with SegvRecover diagnostic
+        std::fflush(nullptr);
+        int unmapped_pipe[2]{-1, -1};
+        assert(::pipe(unmapped_pipe) == 0);
+        const pid_t unmapped_pid = ::fork();
+        assert(unmapped_pid >= 0);
+        if (unmapped_pid == 0) {
+            ::close(unmapped_pipe[0]);
+            ::dup2(unmapped_pipe[1], STDERR_FILENO);
+            ::close(unmapped_pipe[1]);
+            scarlett::cpu::SetGuestTrapContinuationEnabled(true);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            struct sigaction cur_sa{};
+            if (::sigaction(SIGSEGV, nullptr, &cur_sa) != 0 || !cur_sa.sa_sigaction) ::_exit(210);
+            siginfo_t fake_si{};
+            fake_si.si_signo = SIGSEGV;
+            fake_si.si_code  = SEGV_MAPERR;
+            fake_si.si_addr  = nullptr;
+            ucontext_t fake_uc{};
+            fake_uc.uc_mcontext.gregs[REG_RIP] = 0;
+            fake_uc.uc_mcontext.gregs[REG_RSP] = 0;
+            cur_sa.sa_sigaction(SIGSEGV, &fake_si, &fake_uc);
+            ::_exit(0);
+        }
+        ::close(unmapped_pipe[1]);
+        std::string unmapped_log;
+        {
+            char chunk[512]{};
+            for (;;) {
+                const ssize_t n = ::read(unmapped_pipe[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                unmapped_log.append(chunk, static_cast<size_t>(n));
+            }
+        }
+        ::close(unmapped_pipe[0]);
+        int unmapped_status = 0;
+        assert(::waitpid(unmapped_pid, &unmapped_status, 0) == unmapped_pid);
+        assert(WIFEXITED(unmapped_status) && WEXITSTATUS(unmapped_status) == (128 + SIGSEGV));
+        assert(unmapped_log.find("SegvRecover:") != std::string::npos);
+
         std::fprintf(stdout,
                      "[TEST] Stage 27 64GB-CommitCap, QueryApiImpl StringBuf (CapMB=65536, Id='%s', Used=%zu) & SIGTRAP/SIGSEGV Resume/Guard Verified.\n\n",
                      id_buf, id_used);

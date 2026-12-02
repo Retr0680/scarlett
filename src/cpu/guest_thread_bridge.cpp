@@ -1659,6 +1659,11 @@ extern "C" __attribute__((ms_abi)) HANDLE HleMsAbi_CreateThread(
             tl_gx12_ctx   = gx12;
             tl_stats      = parent_stats;
 
+            struct ThreadFaultGuard {
+                ThreadFaultGuard() noexcept { InstallGuestFaultHandlers(); }
+                ~ThreadFaultGuard() noexcept { UninstallGuestFaultHandlers(); }
+            } thread_fault_guard;
+
             uint64_t prev_gs = 0ULL;
             std::unique_ptr<GuestThreadContext> child_ctx;
             if (child_base != 0ULL) {
@@ -1998,12 +2003,29 @@ bool IsSegvContinuationEnabled() noexcept {
 }
 
 #if defined(__linux__) && defined(__x86_64__)
-size_t ComputeX64InsnLength(const uint8_t* p) noexcept {
-    if (!p) return 1U;
+bool IsMappedAddressRange(uint64_t addr, size_t len) noexcept {
+    if (addr < 0x10000ULL || addr > 0x00007FFFFFFFFFFFULL || len == 0U) {
+        return false;
+    }
+    if (addr + len < addr || addr + len > 0x00007FFFFFFFFFFFULL) {
+        return false;
+    }
+    constexpr uint64_t kPageMask = 0xFFFULL;
+    const uint64_t first_page = addr & ~kPageMask;
+    const uint64_t last_page  = (addr + len - 1ULL) & ~kPageMask;
+    const size_t num_pages    = static_cast<size_t>((last_page - first_page) >> 12U) + 1U;
+    if (num_pages > 4U) return false;
+    unsigned char vec[4]{};
+    return ::mincore(reinterpret_cast<void*>(first_page), num_pages * 4096U, vec) == 0;
+}
+
+size_t ComputeX64InsnLength(const uint8_t* p, size_t max_bytes) noexcept {
+    if (!p || max_bytes == 0U) return 1U;
+    const size_t limit = (max_bytes < 15U) ? max_bytes : 15U;
     size_t i = 0U;
     bool has_66 = false;
     bool has_67 = false;
-    while (i < 4U) {
+    while (i < 4U && i < limit) {
         const uint8_t b = p[i];
         if (b == 0x66U) {
             has_66 = true;
@@ -2019,17 +2041,17 @@ size_t ComputeX64InsnLength(const uint8_t* p) noexcept {
             break;
         }
     }
-    if (i < 14U && (p[i] & 0xF0U) == 0x40U) {
+    if (i < limit && (p[i] & 0xF0U) == 0x40U) {
         ++i; // REX prefix
     }
-    if (i >= 15U) return 1U;
+    if (i >= limit) return 1U;
 
     const uint8_t op = p[i++];
     bool has_modrm = false;
     size_t imm_bytes = 0U;
 
     if (op == 0x0FU) {
-        if (i >= 15U) return 1U;
+        if (i >= limit) return 1U;
         const uint8_t op2 = p[i++];
         if ((op2 >= 0x10U && op2 <= 0x1FU) || (op2 >= 0x28U && op2 <= 0x2FU) ||
             (op2 >= 0x40U && op2 <= 0x7FU) || (op2 >= 0xA3U && op2 <= 0xC7U)) {
@@ -2056,7 +2078,8 @@ size_t ComputeX64InsnLength(const uint8_t* p) noexcept {
             imm_bytes = has_66 ? 2U : 4U;
         }
     } else if (op >= 0xA0U && op <= 0xA3U) {
-        return i + (has_67 ? 4U : 8U);
+        const size_t total = i + (has_67 ? 4U : 8U);
+        return (total <= limit) ? total : 1U;
     } else if (op >= 0xA4U && op <= 0xAFU) {
         return i;
     } else {
@@ -2064,7 +2087,7 @@ size_t ComputeX64InsnLength(const uint8_t* p) noexcept {
     }
 
     if (has_modrm) {
-        if (i >= 15U) return 1U;
+        if (i >= limit) return 1U;
         const uint8_t modrm = p[i++];
         if (op == 0xF6U && (((modrm >> 3U) & 7U) <= 1U)) imm_bytes = 1U;
         if (op == 0xF7U && (((modrm >> 3U) & 7U) <= 1U)) imm_bytes = has_66 ? 2U : 4U;
@@ -2073,7 +2096,7 @@ size_t ComputeX64InsnLength(const uint8_t* p) noexcept {
         if (mod != 3U) {
             uint8_t base = rm;
             if (rm == 4U) {
-                if (i >= 15U) return 1U;
+                if (i >= limit) return 1U;
                 base = p[i++] & 7U;
             }
             if (mod == 0U && ((rm == 5U) || (rm == 4U && base == 5U))) {
@@ -2086,7 +2109,7 @@ size_t ComputeX64InsnLength(const uint8_t* p) noexcept {
         }
     }
     i += imm_bytes;
-    return (i >= 1U && i <= 15U) ? i : 1U;
+    return (i >= 1U && i <= limit) ? i : 1U;
 }
 #endif
 
@@ -2147,6 +2170,7 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
 
     uint32_t consecutive_same_rip_hits = 0U;
     uint32_t segv_rip_hits = 0U;
+    bool segv_unwind_failed = false;
     if (sig == SIGTRAP && resume_rip != 0ULL && IsTrapContinuationEnabled()) {
         const uint64_t prev_rip = g_last_trap_rip.exchange(rip, std::memory_order_acq_rel);
         if (prev_rip == rip) {
@@ -2198,22 +2222,53 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
             }
 #if defined(__linux__) && defined(__x86_64__)
             if (uc) {
-                if (rip < 0x10000ULL || *reinterpret_cast<const uint8_t*>(rip) == 0xC3U) {
-                    if (rsp >= 0x10000ULL && rsp <= 0x00007FFFFFFFFFF8ULL) {
-                        uint64_t ret_ip = 0ULL;
-                        std::memcpy(&ret_ip, reinterpret_cast<const void*>(rsp), sizeof(ret_ip));
-                        if (ret_ip >= 0x10000ULL && ret_ip <= 0x00007FFFFFFFFFFFULL) {
-                            uc->uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(rsp + 8ULL);
-                            uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(ret_ip);
-                            uc->uc_mcontext.gregs[REG_RAX] = 0;
-                            return;
+                const bool rip_mapped = IsMappedAddressRange(rip, 1U);
+                const bool is_retq = rip_mapped && (*reinterpret_cast<const uint8_t*>(rip) == 0xC3U);
+                if (rip < 0x10000ULL || is_retq) {
+                    uint64_t cur_rsp = rsp;
+                    uint64_t found_ret = 0ULL;
+                    bool skipped_zero_slot = false;
+                    for (uint32_t step = 0U; step < 16U; ++step) {
+                        if (!IsMappedAddressRange(cur_rsp, sizeof(uint64_t))) {
+                            break;
+                        }
+                        uint64_t candidate = 0ULL;
+                        std::memcpy(&candidate, reinterpret_cast<const void*>(cur_rsp), sizeof(candidate));
+                        cur_rsp += 8ULL;
+                        if (candidate == 0ULL) {
+                            skipped_zero_slot = true;
+                            continue;
+                        }
+                        if (candidate >= 0x10000ULL && candidate <= 0x00007FFFFFFFFFFFULL) {
+                            found_ret = candidate;
+                            break;
                         }
                     }
-                } else {
-                    const size_t insn_len = ComputeX64InsnLength(reinterpret_cast<const uint8_t*>(rip));
+                    if (found_ret != 0ULL) {
+                        uc->uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(cur_rsp);
+                        uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(found_ret);
+                        uc->uc_mcontext.gregs[REG_RAX] = 0;
+                        return;
+                    }
+                    if (is_retq && skipped_zero_slot && IsMappedAddressRange(rip + 1ULL, 1U)) {
+                        uc->uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(rsp + 8ULL);
+                        uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(rip + 1ULL);
+                        uc->uc_mcontext.gregs[REG_RAX] = 0;
+                        return;
+                    }
+                    segv_unwind_failed = true;
+                } else if (rip_mapped) {
+                    const uint64_t page_rem = 0x1000ULL - (rip & 0xFFFULL);
+                    const size_t max_bytes =
+                        (page_rem >= 15ULL || IsMappedAddressRange(rip + page_rem, 1U))
+                            ? 15U
+                            : static_cast<size_t>(page_rem);
+                    const size_t insn_len = ComputeX64InsnLength(reinterpret_cast<const uint8_t*>(rip), max_bytes);
                     uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(rip + insn_len);
                     uc->uc_mcontext.gregs[REG_RAX] = 0;
                     return;
+                } else {
+                    segv_unwind_failed = true;
                 }
             }
 #endif
@@ -2232,6 +2287,9 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
     }
     if (sig == SIGSEGV && segv_rip_hits > kMaxConsecutiveTrapsSameRip) {
         SafeWriteStr("SegvGuard  : Aborting after >64 SIGSEGV hits at identical RIP.\n");
+    }
+    if (sig == SIGSEGV && segv_unwind_failed) {
+        SafeWriteStr("SegvRecover: Cannot unwind from null-page fault (unmapped/zero RSP or no valid return address).\n");
     }
 
     SafeWriteStr("ImageBase  : "); SafeWriteHex64(img_base); SafeWriteStr("\n");
