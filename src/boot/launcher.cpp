@@ -261,6 +261,7 @@ int main(int argc, char** argv) {
     std::fprintf(stdout, "[BOOT] Jumping to Guest EntryPoint...\n\n");
     std::fflush(stdout);
 
+    scarlett::cpu::InstallRageAllocatorHooksIfPresent(image.mapped_base, image.size_of_image);
     scarlett::cpu::SetActiveGuestImageBase(image.mapped_base, image.size_of_image);
     scarlett::cpu::SetGuestTrapContinuationEnabled(allow_unresolved_imports);
     scarlett::cpu::InstallGuestFaultHandlers();

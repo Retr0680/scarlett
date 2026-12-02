@@ -14,12 +14,15 @@
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
+#include <dlfcn.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <thread>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1955,17 +1958,28 @@ struct sigaction          g_prev_sigtrap{};
 constexpr uint32_t kMaxConsecutiveTrapsSameRip = 64U;
 constexpr size_t   kThreadSegvRingSize         = 16U;
 constexpr uint32_t kMaxThreadRingSameRipHits   = 8U;
-constexpr uint32_t kMaxTotalSegvSkips          = 512U;
+constexpr uint32_t kMaxTotalSegvSkips          = 2048U;
 constexpr size_t   kUniqueLogSlots             = 32U;
+
+std::mutex                g_rage_alloc_mtx;
+struct RageAllocInfo { size_t map_size; bool is_mmap; };
+std::unordered_map<void*, RageAllocInfo> g_rage_alloc_ptrs;
+std::unordered_map<void*, void*> g_rage_alloc_raw;
 
 std::atomic<uint64_t> g_logged_segv_rips[kUniqueLogSlots]{};
 std::atomic<bool>     g_segv_suppressed_logged{false};
 std::atomic<uint64_t> g_logged_trap_rips[kUniqueLogSlots]{};
 std::atomic<bool>     g_trap_suppressed_logged{false};
 
-thread_local uint64_t tl_segv_rip_ring[kThreadSegvRingSize]{};
-thread_local uint32_t tl_segv_rip_ring_idx = 0U;
-thread_local uint64_t tl_segv_rip_ring_gen = 0ULL;
+struct ThreadSegvEntry {
+    uint64_t rip        = 0ULL;
+    uint64_t fault_addr = 0ULL;
+    bool     valid      = false;
+};
+
+thread_local ThreadSegvEntry tl_segv_ring[kThreadSegvRingSize]{};
+thread_local uint32_t        tl_segv_rip_ring_idx = 0U;
+thread_local uint64_t        tl_segv_rip_ring_gen = 0ULL;
 
 void ResetFaultContinuationCounters() noexcept {
     g_last_trap_rip.store(0ULL, std::memory_order_release);
@@ -1980,22 +1994,23 @@ void ResetFaultContinuationCounters() noexcept {
     g_fault_reset_gen.fetch_add(1ULL, std::memory_order_acq_rel);
 }
 
-uint32_t RecordThreadSegvRipAndCount(uint64_t rip) noexcept {
-    const uint64_t key = (rip == 0ULL) ? 0xFFFFFFFFFFFFFFFFULL : rip;
+uint32_t RecordThreadSegvFaultAndCount(uint64_t rip, uint64_t fault_addr) noexcept {
     const uint64_t gen = g_fault_reset_gen.load(std::memory_order_acquire);
     if (tl_segv_rip_ring_gen != gen) {
         for (size_t i = 0U; i < kThreadSegvRingSize; ++i) {
-            tl_segv_rip_ring[i] = 0ULL;
+            tl_segv_ring[i] = ThreadSegvEntry{};
         }
         tl_segv_rip_ring_idx = 0U;
         tl_segv_rip_ring_gen = gen;
     }
-    tl_segv_rip_ring[tl_segv_rip_ring_idx % kThreadSegvRingSize] = key;
+    tl_segv_ring[tl_segv_rip_ring_idx % kThreadSegvRingSize] = ThreadSegvEntry{rip, fault_addr, true};
     tl_segv_rip_ring_idx = (tl_segv_rip_ring_idx + 1U) % static_cast<uint32_t>(kThreadSegvRingSize);
 
     uint32_t count = 0U;
     for (size_t i = 0U; i < kThreadSegvRingSize; ++i) {
-        if (tl_segv_rip_ring[i] == key) {
+        if (tl_segv_ring[i].valid &&
+            tl_segv_ring[i].rip == rip &&
+            tl_segv_ring[i].fault_addr == fault_addr) {
             ++count;
         }
     }
@@ -2154,6 +2169,49 @@ size_t VexEvexImmBytes(uint8_t map_select, uint8_t opcode) noexcept {
     return 0U;
 }
 
+// Returns the GPR index (0-15, REX.R applied) written by a plain integer load
+// (mov r,r/m / movzx / movsx / movsxd). Returns -1 for anything else.
+int LoadDestGprIndex(const uint8_t* p, size_t max_bytes) noexcept {
+    if (!p || max_bytes < 2U) return -1;
+    const size_t limit = (max_bytes < 15U) ? max_bytes : 15U;
+    size_t i = 0U;
+    while (i < 4U && i < limit) {
+        const uint8_t b = p[i];
+        if (b == 0x66U || b == 0x67U || b == 0xF0U || b == 0xF2U || b == 0xF3U ||
+            b == 0x26U || b == 0x2EU || b == 0x36U || b == 0x3EU || b == 0x64U || b == 0x65U) {
+            ++i;
+        } else {
+            break;
+        }
+    }
+    uint8_t rex = 0U;
+    if (i < limit && (p[i] & 0xF0U) == 0x40U) rex = p[i++];
+    if (i >= limit) return -1;
+    const uint8_t op = p[i++];
+    bool is_load = false;
+    if (op == 0x8BU || op == 0x63U) {
+        is_load = true;
+    } else if (op == 0x0FU) {
+        if (i >= limit) return -1;
+        const uint8_t op2 = p[i++];
+        is_load = (op2 == 0xB6U || op2 == 0xB7U || op2 == 0xBEU || op2 == 0xBFU);
+    }
+    if (!is_load || i >= limit) return -1;
+    const uint8_t modrm = p[i];
+    if ((modrm >> 6) == 3U) return -1; // register form: cannot have faulted
+    return static_cast<int>(((modrm >> 3) & 7U) | ((rex & 4U) ? 8U : 0U));
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+void ZeroGprInContext(ucontext_t* uc, int idx) noexcept {
+    static constexpr int kMap[16] = {
+        REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
+        REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
+    if (!uc || idx < 0 || idx > 15 || idx == 4) return;
+    uc->uc_mcontext.gregs[kMap[idx]] = 0;
+}
+#endif
+
 size_t DecodeX64InsnLength(const uint8_t* p, size_t max_bytes) noexcept {
     if (!p || max_bytes == 0U) return 1U;
     const size_t limit = (max_bytes < 15U) ? max_bytes : 15U;
@@ -2302,6 +2360,133 @@ void SafeWriteHex64(uint64_t val) noexcept {
     SafeWriteStr(buf);
 }
 
+// Copies the loaded image's implicit-TLS template into this thread's TLS block
+// (gs:[0x58][_tls_index]). Idempotent per thread via a marker past the pointer array.
+void ApplyImageTlsTemplate(uint64_t arena_base) noexcept {
+    const uint64_t img = g_guest_img_base.load(std::memory_order_acquire);
+    if (img == 0ULL || arena_base == 0ULL) return;
+    const uint64_t tls_ptr_va = arena_base + 0x4000ULL;
+    const uint64_t block_va   = arena_base + 0x5000ULL;
+    constexpr uint64_t kBlockCap = 0xB000ULL;
+    auto* marker = reinterpret_cast<uint64_t*>(tls_ptr_va + 0x800ULL);
+    if (*marker == img) return;
+    if (!IsMappedAddressRange(img, 0x1000U)) return;
+    const auto* base = reinterpret_cast<const uint8_t*>(img);
+    if (base[0] != 'M' || base[1] != 'Z') return;
+    uint32_t e_lfanew = 0U;
+    std::memcpy(&e_lfanew, base + 0x3C, sizeof(e_lfanew));
+    if (e_lfanew == 0U || e_lfanew > 0x800U) return;
+    const uint8_t* nt = base + e_lfanew;
+    uint32_t sig = 0U;
+    std::memcpy(&sig, nt, sizeof(sig));
+    if (sig != 0x00004550U) return;
+    const uint8_t* opt = nt + 24;
+    uint16_t magic = 0U;
+    std::memcpy(&magic, opt, sizeof(magic));
+    if (magic != 0x20BU) return;
+    uint64_t pref_base = 0ULL;
+    uint32_t size_of_image = 0U, tls_rva = 0U, tls_sz = 0U;
+    std::memcpy(&pref_base, opt + 0x18, sizeof(pref_base));
+    std::memcpy(&size_of_image, opt + 0x38, sizeof(size_of_image));
+    std::memcpy(&tls_rva, opt + 0x70 + 9 * 8, sizeof(tls_rva));
+    std::memcpy(&tls_sz, opt + 0x70 + 9 * 8 + 4, sizeof(tls_sz));
+    *marker = img;
+    if (tls_rva == 0U || tls_sz < 40U || !IsMappedAddressRange(img + tls_rva, 40U)) return;
+
+    uint64_t dir[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+    uint32_t zero_fill = 0U;
+    std::memcpy(dir, base + tls_rva, sizeof(dir));
+    std::memcpy(&zero_fill, base + tls_rva + 32, sizeof(zero_fill));
+    const uint64_t span = size_of_image;
+    auto fix = [&](uint64_t va) noexcept -> uint64_t {
+        if (va >= img && va < img + span) return va;
+        if (pref_base != 0ULL && va >= pref_base && va < pref_base + span) return va - pref_base + img;
+        return 0ULL;
+    };
+    const uint64_t raw_start = fix(dir[0]);
+    const uint64_t raw_end   = fix(dir[1]);
+    const uint64_t idx_va    = fix(dir[2]);
+    uint64_t raw_len = (raw_start != 0ULL && raw_end >= raw_start) ? (raw_end - raw_start) : 0ULL;
+    if (raw_len > kBlockCap) raw_len = kBlockCap;
+    uint64_t total = raw_len + zero_fill;
+    if (total > kBlockCap) total = kBlockCap;
+    std::memset(reinterpret_cast<void*>(block_va), 0, static_cast<size_t>(kBlockCap));
+    if (raw_len != 0ULL && IsMappedAddressRange(raw_start, static_cast<size_t>(raw_len))) {
+        std::memcpy(reinterpret_cast<void*>(block_va), reinterpret_cast<const void*>(raw_start),
+                    static_cast<size_t>(raw_len));
+    }
+    uint32_t idx = 0U;
+    if (idx_va != 0ULL && IsMappedAddressRange(idx_va, sizeof(idx))) {
+        std::memcpy(&idx, reinterpret_cast<const void*>(idx_va), sizeof(idx));
+    }
+    auto* arr = reinterpret_cast<uint64_t*>(tls_ptr_va);
+    arr[0] = block_va;
+    if (idx < 0x100U) arr[idx] = block_va;
+    std::fprintf(stdout, "[GUEST_TLS] Applied image TLS template (raw=0x%llX, zero=0x%X, index=%u, total=0x%llX)\n",
+                 static_cast<unsigned long long>(raw_len), zero_fill, idx,
+                 static_cast<unsigned long long>(total));
+}
+
+bool IsCallSiteReturn(uint64_t v) noexcept {
+    if (v < 16ULL || !IsMappedAddressRange(v - 8ULL, 8U)) return false;
+    const auto* c = reinterpret_cast<const uint8_t*>(v);
+    if (c[-5] == 0xE8U) return true;                                // call rel32
+    if (c[-6] == 0xFFU && c[-5] == 0x15U) return true;              // call [rip+disp32]
+    if (c[-2] == 0xFFU && (c[-1] & 0xF8U) == 0xD0U) return true;    // call reg
+    if (c[-3] == 0xFFU && (c[-2] & 0x38U) == 0x10U && (c[-2] >> 6) == 1U) return true; // call [reg+disp8]
+    if (c[-6] == 0xFFU && (c[-5] & 0x38U) == 0x10U && (c[-5] >> 6) == 2U) return true; // call [reg+disp32]
+    if (c[-3] == 0xFFU && (c[-2] & 0x38U) == 0x10U && (c[-2] >> 6) == 0U) return true; // call [reg+sib]
+    return false;
+}
+
+// Guest VAs live in the 64 GB arena (0x02xx'xxxx'xxxx). Anything at or above this is
+// host memory (PIE binary, heap, libc, exec stubs): a fault there is a host-side bug
+// and cannot be "skipped" like a guest instruction.
+constexpr uint64_t kHostRipThreshold = 0x040000000000ULL;
+
+// True only when RIP is inside a module known to the dynamic linker (the scarlett
+// binary or a shared library). Anonymous mmap'd guest stubs return false.
+bool IsHostModuleRip(uint64_t rip) noexcept {
+    if (rip < kHostRipThreshold) return false;
+    Dl_info di{};
+    return ::dladdr(reinterpret_cast<void*>(static_cast<uintptr_t>(rip)), &di) != 0 && di.dli_fname != nullptr;
+}
+
+void PrintHostFaultInfo(uint64_t rip) noexcept {
+    SafeWriteStr("HostFault  : RIP is host code (outside the guest address space), not recoverable by skipping\n");
+    Dl_info di{};
+    if (::dladdr(reinterpret_cast<void*>(static_cast<uintptr_t>(rip)), &di) != 0 && di.dli_fname) {
+        const uint64_t base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(di.dli_fbase));
+        SafeWriteStr("HostModule : "); SafeWriteStr(di.dli_fname); SafeWriteStr("\n");
+        SafeWriteStr("HostOffset : "); SafeWriteHex64(rip - base); SafeWriteStr("\n");
+        if (di.dli_sname) {
+            SafeWriteStr("HostSymbol : "); SafeWriteStr(di.dli_sname); SafeWriteStr("\n");
+        }
+    } else {
+        SafeWriteStr("HostModule : <unknown> (anonymous/JIT stub memory?)\n");
+    }
+}
+
+void PrintReturnCandidates(uint64_t rsp, uint64_t img_base, uint64_t img_size) noexcept {
+    if (img_base == 0ULL || rsp < 0x10000ULL) return;
+    uint32_t shown = 0U;
+    for (uint32_t k = 0U; k < 64U && shown < 4U; ++k) {
+        const uint64_t slot = rsp + static_cast<uint64_t>(k) * 8ULL;
+        if (!IsMappedAddressRange(slot, sizeof(uint64_t))) break;
+        uint64_t v = 0ULL;
+        std::memcpy(&v, reinterpret_cast<const void*>(slot), sizeof(v));
+        if (v >= img_base && (img_size == 0ULL || v < img_base + img_size) &&
+            IsCallSiteReturn(v)) {
+            SafeWriteStr("    ret? RVA +");
+            SafeWriteHex64(v - img_base);
+            SafeWriteStr(" (rsp+");
+            SafeWriteHex64(static_cast<uint64_t>(k) * 8ULL);
+            SafeWriteStr(")\n");
+            ++shown;
+        }
+    }
+}
+
 void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
     const uint64_t img_base = g_guest_img_base.load(std::memory_order_relaxed);
     const uint64_t img_size = g_guest_img_size.load(std::memory_order_relaxed);
@@ -2344,6 +2529,9 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
         (!info || info->si_code > 0);
     const bool is_nonexec_rip_fault =
         (info != nullptr && info->si_code == SEGV_ACCERR && rip == fault_addr && rip >= 0x10000ULL);
+    const bool allow_host_skip = (std::getenv("SCARLETT_SKIP_HOST_FAULTS") != nullptr);
+    const bool is_host_rip_fault =
+        (sig == SIGSEGV) && !is_nonexec_rip_fault && !allow_host_skip && IsHostModuleRip(rip);
 
     if (sig == SIGTRAP && resume_rip != 0ULL && IsTrapContinuationEnabled()) {
         const uint64_t prev_rip = g_last_trap_rip.exchange(rip, std::memory_order_acq_rel);
@@ -2390,6 +2578,7 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
                 SafeWriteStr(", RCX="); SafeWriteHex64(rcx);
                 SafeWriteStr(", RDX="); SafeWriteHex64(rdx);
                 SafeWriteStr("\n");
+                PrintReturnCandidates(rsp, img_base, img_size);
             } else if (trap_log == LogDecision::PrintSuppressed) {
                 SafeWriteStr("[GUEST_TRAP] (further skip logs suppressed)\n");
             }
@@ -2401,8 +2590,8 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
 #endif
         }
     } else if (sig == SIGSEGV && (is_null_page_fault || is_nonexec_rip_fault) &&
-               IsSegvContinuationEnabled()) {
-        segv_ring_hits   = RecordThreadSegvRipAndCount(rip);
+               !is_host_rip_fault && IsSegvContinuationEnabled()) {
+        segv_ring_hits   = RecordThreadSegvFaultAndCount(rip, fault_addr);
         segv_total_skips = g_total_segv_skips.fetch_add(1U, std::memory_order_acq_rel) + 1U;
         if (segv_ring_hits < kMaxThreadRingSameRipHits && segv_total_skips <= kMaxTotalSegvSkips) {
             const LogDecision segv_log = TryMarkUniqueRipLogged(
@@ -2420,6 +2609,7 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
                 SafeWriteStr(", RCX=");  SafeWriteHex64(rcx);
                 SafeWriteStr(", RDX=");  SafeWriteHex64(rdx);
                 SafeWriteStr("\n");
+                PrintReturnCandidates(rsp, img_base, img_size);
             } else if (segv_log == LogDecision::PrintSuppressed) {
                 SafeWriteStr("[GUEST_SEGV_SKIP] (further skip logs suppressed)\n");
             }
@@ -2468,6 +2658,7 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
                             ? 15U
                             : static_cast<size_t>(page_rem);
                     const size_t insn_len = DecodeX64InsnLength(reinterpret_cast<const uint8_t*>(rip), max_bytes);
+                    ZeroGprInContext(uc, LoadDestGprIndex(reinterpret_cast<const uint8_t*>(rip), max_bytes));
                     uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(rip + insn_len);
                     uc->uc_mcontext.gregs[REG_RAX] = 0;
                     return;
@@ -2491,7 +2682,7 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
     }
     if (sig == SIGSEGV &&
         (segv_ring_hits >= kMaxThreadRingSameRipHits || segv_total_skips > kMaxTotalSegvSkips)) {
-        SafeWriteStr("SegvGuard  : Aborting after multi-instruction loop (>=8 hits in 16-entry ring) or >512 total SIGSEGV skips.\n");
+        SafeWriteStr("SegvGuard  : Aborting after stuck (RIP, addr) loop (>=8 hits in 16-entry ring) or >2048 total SIGSEGV skips.\n");
     }
     if (sig == SIGSEGV && segv_unwind_failed) {
         SafeWriteStr("SegvRecover: Cannot unwind from null-page fault (unmapped/zero RSP or no valid return address).\n");
@@ -2512,6 +2703,8 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
     SafeWriteStr("  RDX : "); SafeWriteHex64(rdx); SafeWriteStr("\n");
     SafeWriteStr("R8         : "); SafeWriteHex64(r8);
     SafeWriteStr("  R9  : "); SafeWriteHex64(r9); SafeWriteStr("\n");
+    if (is_host_rip_fault) PrintHostFaultInfo(rip);
+    PrintReturnCandidates(rsp, img_base, img_size);
 
     SafeWriteStr("Last 8 HLE / stubbed imports:\n");
     const uint32_t cur = g_recent_hle_ring.write_idx.load(std::memory_order_acquire);
@@ -2535,6 +2728,133 @@ size_t ComputeX64InsnLength(const uint8_t* insn, size_t max_bytes) noexcept {
     (void)insn;
     (void)max_bytes;
     return 1U;
+#endif
+}
+
+extern "C" __attribute__((ms_abi)) void* HleMsAbi_RageAlignedAlloc(uint64_t align, uint64_t size) noexcept {
+    constexpr uint64_t kMaxAllocBytes = 64ULL * 1024ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMmapThreshold = 1ULL * 1024ULL * 1024ULL;
+    if (size > kMaxAllocBytes) return nullptr;
+    const size_t req_size = (size == 0ULL) ? 64U : static_cast<size_t>(size);
+    size_t eff_align = 16U;
+    if (align > eff_align && align <= 65536ULL) {
+        size_t pow2 = 16U;
+        while (pow2 < static_cast<size_t>(align)) pow2 <<= 1U;
+        eff_align = pow2;
+    }
+    void* ptr = nullptr;
+    RageAllocInfo info{0U, false};
+    if (req_size >= kMmapThreshold) {
+        // Lazy zero-filled pages: the guest may touch the full requested size,
+        // but only touched pages cost host memory.
+        const size_t page = 4096U;
+        const size_t body = (req_size + page - 1U) & ~(page - 1U);
+        const size_t map_sz = body + eff_align;
+        void* raw = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (raw == MAP_FAILED) return nullptr;
+        const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw) + eff_align - 1U) & ~(uintptr_t{eff_align} - 1U);
+        // Keep the mapping base recoverable: unmap the whole thing on free via a side table keyed by the aligned ptr.
+        ptr = reinterpret_cast<void*>(aligned);
+        info.map_size = map_sz;
+        info.is_mmap = true;
+        std::scoped_lock lock(g_rage_alloc_mtx);
+        g_rage_alloc_raw[ptr] = raw;
+        g_rage_alloc_ptrs[ptr] = info;
+        return ptr;
+    }
+    if (::posix_memalign(&ptr, eff_align, req_size) != 0 || !ptr) {
+        return nullptr;
+    }
+    std::memset(ptr, 0, req_size);
+    {
+        std::scoped_lock lock(g_rage_alloc_mtx);
+        g_rage_alloc_ptrs[ptr] = info;
+    }
+    return ptr;
+}
+
+extern "C" __attribute__((ms_abi)) void HleMsAbi_RageAlignedFree(void* ptr) noexcept {
+    if (!ptr) return;
+    RageAllocInfo info{0U, false};
+    void* raw = nullptr;
+    bool owned = false;
+    {
+        std::scoped_lock lock(g_rage_alloc_mtx);
+        auto it = g_rage_alloc_ptrs.find(ptr);
+        if (it != g_rage_alloc_ptrs.end()) {
+            owned = true;
+            info = it->second;
+            g_rage_alloc_ptrs.erase(it);
+            if (info.is_mmap) {
+                auto rit = g_rage_alloc_raw.find(ptr);
+                if (rit != g_rage_alloc_raw.end()) {
+                    raw = rit->second;
+                    g_rage_alloc_raw.erase(rit);
+                }
+            }
+        }
+    }
+    if (!owned) return;
+    if (info.is_mmap) {
+        if (raw) (void)::munmap(raw, info.map_size);
+    } else {
+        std::free(ptr);
+    }
+}
+
+bool InstallRageAllocatorHooksIfPresent(uint64_t image_base, uint64_t image_size) noexcept {
+#if defined(__linux__) && defined(__x86_64__)
+    constexpr uint64_t kFreeRva  = 0x04D9C130ULL;
+    constexpr uint64_t kAllocRva = 0x04D9C140ULL;
+    if (image_base == 0ULL || image_size < kAllocRva + 16ULL) {
+        return false;
+    }
+    if (!IsMappedAddressRange(image_base + kFreeRva, 0x20U)) {
+        return false;
+    }
+    auto* p_free  = reinterpret_cast<uint8_t*>(image_base + kFreeRva);
+    auto* p_alloc = reinterpret_cast<uint8_t*>(image_base + kAllocRva);
+
+    static constexpr uint8_t kExpectedFreeSig[5]   = {0xE9U, 0x1BU, 0x00U, 0x00U, 0x00U};
+    static constexpr uint8_t kExpectedAllocSig[14] = {
+        0x48U, 0x89U, 0xC8U, 0x48U, 0x89U, 0xD1U, 0x48U, 0x89U, 0xC2U,
+        0xE9U, 0x12U, 0x00U, 0x00U, 0x00U};
+    if (std::memcmp(p_free, kExpectedFreeSig, sizeof(kExpectedFreeSig)) != 0 ||
+        std::memcmp(p_alloc, kExpectedAllocSig, sizeof(kExpectedAllocSig)) != 0) {
+        return false;
+    }
+
+    const uintptr_t page_start = (reinterpret_cast<uintptr_t>(p_free)) & ~uintptr_t{0xFFFU};
+    const uintptr_t page_end   = (reinterpret_cast<uintptr_t>(p_alloc) + 15U) & ~uintptr_t{0xFFFU};
+    const size_t    page_len   = static_cast<size_t>((page_end - page_start) + 4096U);
+    if (::mprotect(reinterpret_cast<void*>(page_start), page_len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        return false;
+    }
+
+    auto write_jmp = [](uint8_t* dst, uint64_t target) {
+        dst[0] = 0x48U;
+        dst[1] = 0xB8U;
+        std::memcpy(dst + 2, &target, sizeof(target));
+        dst[10] = 0xFFU;
+        dst[11] = 0xE0U;
+        dst[12] = 0xCCU;
+        dst[13] = 0xCCU;
+        dst[14] = 0xCCU;
+        dst[15] = 0xCCU;
+    };
+    write_jmp(p_free, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&HleMsAbi_RageAlignedFree)));
+    write_jmp(p_alloc, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&HleMsAbi_RageAlignedAlloc)));
+    __builtin___clear_cache(reinterpret_cast<char*>(p_free), reinterpret_cast<char*>(p_alloc + 16));
+    (void)::mprotect(reinterpret_cast<void*>(page_start), page_len, PROT_READ | PROT_EXEC);
+
+    std::fprintf(stdout,
+                 "[RAGE_ALLOC] Hooked uninitialized guest allocator @ RVA +0x04D9C140 & free @ RVA +0x04D9C130.\n");
+    return true;
+#else
+    (void)image_base;
+    (void)image_size;
+    return false;
 #endif
 }
 
@@ -2653,6 +2973,7 @@ bool GuestThreadContext::InitializeThreadEnvironment() {
 
     // Seed TLS slot 0 pointer so _tls_index = 0 accesses via gs:[0x58] never dereference null
     *reinterpret_cast<uint64_t*>(tls_ptr_va) = tls_slot0_va;
+    ApplyImageTlsTemplate(arena_base_);
 
     auto* teb = reinterpret_cast<GuestTeb*>(teb_va_);
     teb->exception_list = 0xFFFFFFFFFFFFFFFFULL;
@@ -2708,6 +3029,7 @@ uint64_t GuestThreadContext::ExecuteEntryPoint(uint64_t entry_point_va, uint64_t
         auto* peb = reinterpret_cast<GuestPeb*>(peb_va_);
         peb->image_base_address = hinstance_va;
     }
+    ApplyImageTlsTemplate(arena_base_);
 
     // Re-sync critical TEB self/thread fields on the executing thread
     auto* teb = reinterpret_cast<GuestTeb*>(teb_va_);

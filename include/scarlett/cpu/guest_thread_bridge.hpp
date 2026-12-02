@@ -138,6 +138,9 @@ void InstallGuestFaultHandlers() noexcept;
 void UninstallGuestFaultHandlers() noexcept;
 std::vector<std::string> GetRecentHleCallsSnapshot() noexcept;
 size_t ComputeX64InsnLength(const uint8_t* insn, size_t max_bytes = 15U) noexcept;
+extern "C" __attribute__((ms_abi)) void* HleMsAbi_RageAlignedAlloc(uint64_t align, uint64_t size) noexcept;
+extern "C" __attribute__((ms_abi)) void  HleMsAbi_RageAlignedFree(void* ptr) noexcept;
+bool InstallRageAllocatorHooksIfPresent(uint64_t image_base, uint64_t image_size) noexcept;
 
 class GuestThreadContext {
 public:

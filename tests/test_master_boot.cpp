@@ -4174,6 +4174,139 @@ int main() {
                      "[TEST] Stage 31 Negative-NULL SEGV Recovery (addr=0xFFFFFFFFFFFFFFA0, Len=7) Verified.\n\n");
     }
 
+    // =========================================================================
+    // STAGE 32: (RIP, FaultAddr) Pair Ring Guard & RAGE Aligned Allocator Hook
+    // =========================================================================
+    {
+        // 1. 16-iteration strided SIMD loop (addq $0x10, %rdx; cmpq $0x100, %rdx) completes cleanly
+        std::fflush(nullptr);
+        int stride_pipe[2]{-1, -1};
+        assert(::pipe(stride_pipe) == 0);
+        const pid_t stride_pid = ::fork();
+        assert(stride_pid >= 0);
+        if (stride_pid == 0) {
+            ::close(stride_pipe[0]);
+            ::dup2(stride_pipe[1], STDERR_FILENO);
+            ::close(stride_pipe[1]);
+            void* mem = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) ::_exit(223);
+            // movl $0x3E0, %ecx; xorl %edx, %edx;
+            // vmovdqa %xmm0, 0x10(%rcx,%rdx); addq $0x10, %rdx; cmpq $0x100, %rdx; jne -20;
+            // movl %edx, %eax; retq
+            const uint8_t code[30] = {
+                0xB9U, 0xE0U, 0x03U, 0x00U, 0x00U,
+                0x31U, 0xD2U,
+                0xC4U, 0xE1U, 0x79U, 0x7FU, 0x44U, 0x11U, 0x10U,
+                0x48U, 0x83U, 0xC2U, 0x10U,
+                0x48U, 0x81U, 0xFAU, 0x00U, 0x01U, 0x00U, 0x00U,
+                0x75U, 0xECU,
+                0x89U, 0xD0U,
+                0xC3U};
+            std::memcpy(mem, code, sizeof(code));
+            ::setenv("SCARLETT_CONTINUE_ON_SEGV", "1", 1);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            const uint32_t final_rdx = reinterpret_cast<uint32_t (*)()>(mem)();
+            scarlett::cpu::UninstallGuestFaultHandlers();
+            ::munmap(mem, 4096U);
+            ::_exit(final_rdx == 0x100U ? 77 : 224);
+        }
+        ::close(stride_pipe[1]);
+        {
+            char chunk[256]{};
+            while (::read(stride_pipe[0], chunk, sizeof(chunk)) > 0) {}
+        }
+        ::close(stride_pipe[0]);
+        int stride_status = 0;
+        assert(::waitpid(stride_pid, &stride_status, 0) == stride_pid);
+        assert(WIFEXITED(stride_status) && WEXITSTATUS(stride_status) == 77);
+
+        // 2. Zero-stride stuck loop (addq $0x0, %rdx) repeats identical (RIP, FaultAddr) and aborts at 8 hits
+        std::fflush(nullptr);
+        int stuck_pipe[2]{-1, -1};
+        assert(::pipe(stuck_pipe) == 0);
+        const pid_t stuck_pid = ::fork();
+        assert(stuck_pid >= 0);
+        if (stuck_pid == 0) {
+            ::close(stuck_pipe[0]);
+            ::dup2(stuck_pipe[1], STDERR_FILENO);
+            ::close(stuck_pipe[1]);
+            void* mem = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) ::_exit(225);
+            const uint8_t code[30] = {
+                0xB9U, 0xE0U, 0x03U, 0x00U, 0x00U,
+                0x31U, 0xD2U,
+                0xC4U, 0xE1U, 0x79U, 0x7FU, 0x44U, 0x11U, 0x10U,
+                0x48U, 0x83U, 0xC2U, 0x00U,
+                0x48U, 0x81U, 0xFAU, 0x00U, 0x01U, 0x00U, 0x00U,
+                0x75U, 0xECU,
+                0x89U, 0xD0U,
+                0xC3U};
+            std::memcpy(mem, code, sizeof(code));
+            ::setenv("SCARLETT_CONTINUE_ON_SEGV", "1", 1);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            reinterpret_cast<void (*)()>(mem)();
+            ::_exit(0);
+        }
+        ::close(stuck_pipe[1]);
+        std::string stuck_log;
+        {
+            char chunk[512]{};
+            for (;;) {
+                const ssize_t n = ::read(stuck_pipe[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                stuck_log.append(chunk, static_cast<size_t>(n));
+            }
+        }
+        ::close(stuck_pipe[0]);
+        int stuck_status = 0;
+        assert(::waitpid(stuck_pid, &stuck_status, 0) == stuck_pid);
+        assert(WIFEXITED(stuck_status) && WEXITSTATUS(stuck_status) == (128 + SIGSEGV));
+        assert(stuck_log.find("SegvGuard") != std::string::npos);
+
+        // 3. Direct aligned allocator + binary-hook patching at RVA +0x04D9C140 / +0x04D9C130
+        void* direct_blk = scarlett::cpu::HleMsAbi_RageAlignedAlloc(8ULL, 0x800ULL);
+        assert(direct_blk != nullptr);
+        assert((reinterpret_cast<uintptr_t>(direct_blk) & 0x7ULL) == 0ULL);
+        for (size_t i = 0U; i < 0x800U; ++i) {
+            assert(static_cast<const uint8_t*>(direct_blk)[i] == 0U);
+        }
+        scarlett::cpu::HleMsAbi_RageAlignedFree(direct_blk);
+        scarlett::cpu::HleMsAbi_RageAlignedFree(nullptr);
+
+        constexpr size_t kDummyImgSize = 0x04D9D000U;
+        void* dummy_img = ::mmap(nullptr, kDummyImgSize, PROT_NONE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        assert(dummy_img != MAP_FAILED);
+        const uint64_t dummy_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dummy_img));
+        assert(::mprotect(reinterpret_cast<void*>(dummy_base + 0x04D9C000ULL),
+                          4096U, PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+        const uint8_t free_sig[5] = {0xE9U, 0x1BU, 0x00U, 0x00U, 0x00U};
+        const uint8_t alloc_sig[14] = {
+            0x48U, 0x89U, 0xC8U, 0x48U, 0x89U, 0xD1U, 0x48U, 0x89U, 0xC2U,
+            0xE9U, 0x12U, 0x00U, 0x00U, 0x00U};
+        std::memcpy(reinterpret_cast<void*>(dummy_base + 0x04D9C130ULL), free_sig, sizeof(free_sig));
+        std::memcpy(reinterpret_cast<void*>(dummy_base + 0x04D9C140ULL), alloc_sig, sizeof(alloc_sig));
+
+        assert(scarlett::cpu::InstallRageAllocatorHooksIfPresent(dummy_base, kDummyImgSize));
+        auto* patched_alloc = reinterpret_cast<void* (SCARLETT_MS_ABI*)(uint64_t, uint64_t)>(
+            dummy_base + 0x04D9C140ULL);
+        auto* patched_free = reinterpret_cast<void (SCARLETT_MS_ABI*)(void*)>(
+            dummy_base + 0x04D9C130ULL);
+        void* hooked_blk = patched_alloc(8ULL, 0x800ULL);
+        assert(hooked_blk != nullptr);
+        assert((reinterpret_cast<uintptr_t>(hooked_blk) & 0x7ULL) == 0ULL);
+        for (size_t i = 0U; i < 0x800U; ++i) {
+            assert(static_cast<const uint8_t*>(hooked_blk)[i] == 0U);
+        }
+        patched_free(hooked_blk);
+        ::munmap(dummy_img, kDummyImgSize);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 32 Strided-SIMD Loop (16 Iters), Stuck-Pair Guard & RAGE Allocator Hook (Size=0x800) Verified.\n\n");
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }

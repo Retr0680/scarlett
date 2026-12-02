@@ -1,6 +1,9 @@
 #include "scarlett/xstorage/xstorage_queue.hpp"
 #include "scarlett/kernelx/sync_primitives.hpp"
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <utility>
 #include <cstdio>
 #include <cstring>
 
@@ -483,15 +486,44 @@ HRESULT SCARLETT_MS_ABI DsF_SetStagingSize(DStorageFactoryImpl*, uint32_t) {
     return S_OK;
 }
 
-const DStorageFactoryVtbl kDsFactoryVtbl = {
-    &DsF_QueryInterface,
-    &DsF_AddRef,
-    &DsF_Release,
-    &DsF_CreateQueue,
-    &DsF_OpenFile,
-    &DsF_CreateStatusArray,
-    &DsF_SetStagingSize
-};
+// The title calls slots beyond the 7 we model (observed: slot 8 with 0x2000000, i.e. a
+// SetStagingBufferSize-style call). Every slot past the known ones is padded with a
+// logging S_OK stub so an out-of-range call can never read into adjacent rodata.
+constexpr size_t kDsFactorySlotCount = 32U;
+constexpr size_t kDsFactoryStagingSlot = 8U;
+
+template <size_t N>
+HRESULT SCARLETT_MS_ABI DsF_UnknownSlot(DStorageFactoryImpl*, uint64_t a1, uint64_t a2, uint64_t a3) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stdout,
+                     "[XCRDAPI] IDStorageFactoryX slot %zu called (a1=0x%llX a2=0x%llX a3=0x%llX) -> S_OK (unmodelled)\n",
+                     N, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                     static_cast<unsigned long long>(a3));
+    }
+    return S_OK;
+}
+
+using DsFnPtr = const void*;
+
+template <size_t... I>
+std::array<DsFnPtr, kDsFactorySlotCount> BuildFactoryVtbl(std::index_sequence<I...>) {
+    std::array<DsFnPtr, kDsFactorySlotCount> t{{reinterpret_cast<DsFnPtr>(&DsF_UnknownSlot<I>)...}};
+    t[0] = reinterpret_cast<DsFnPtr>(&DsF_QueryInterface);
+    t[1] = reinterpret_cast<DsFnPtr>(&DsF_AddRef);
+    t[2] = reinterpret_cast<DsFnPtr>(&DsF_Release);
+    t[3] = reinterpret_cast<DsFnPtr>(&DsF_CreateQueue);
+    t[4] = reinterpret_cast<DsFnPtr>(&DsF_OpenFile);
+    t[5] = reinterpret_cast<DsFnPtr>(&DsF_CreateStatusArray);
+    t[6] = reinterpret_cast<DsFnPtr>(&DsF_SetStagingSize);
+    t[kDsFactoryStagingSlot] = reinterpret_cast<DsFnPtr>(&DsF_SetStagingSize);
+    return t;
+}
+
+const std::array<DsFnPtr, kDsFactorySlotCount>& FactoryVtblTable() {
+    static const auto table = BuildFactoryVtbl(std::make_index_sequence<kDsFactorySlotCount>{});
+    return table;
+}
 
 } // namespace
 
@@ -499,7 +531,7 @@ HRESULT SCARLETT_MS_ABI HLE_DStorageGetFactory(REFIID /*riid*/, void** ppFactory
     if (!ppFactory) return E_POINTER;
     auto* fac = new (std::nothrow) DStorageFactoryImpl();
     if (!fac) return E_OUTOFMEMORY;
-    fac->vtbl = &kDsFactoryVtbl;
+    fac->vtbl = reinterpret_cast<const DStorageFactoryVtbl*>(FactoryVtblTable().data());
     *ppFactory = fac;
     std::fprintf(stdout, "[XCRDAPI] DStorageGetFactory -> IDStorageFactoryX=%p.\n", static_cast<void*>(fac));
     return S_OK;
