@@ -1955,7 +1955,7 @@ struct sigaction          g_prev_sigtrap{};
 constexpr uint32_t kMaxConsecutiveTrapsSameRip = 64U;
 constexpr size_t   kThreadSegvRingSize         = 16U;
 constexpr uint32_t kMaxThreadRingSameRipHits   = 8U;
-constexpr uint32_t kMaxTotalSegvSkips          = 256U;
+constexpr uint32_t kMaxTotalSegvSkips          = 512U;
 constexpr size_t   kUniqueLogSlots             = 32U;
 
 std::atomic<uint64_t> g_logged_segv_rips[kUniqueLogSlots]{};
@@ -2489,7 +2489,7 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
     }
     if (sig == SIGSEGV &&
         (segv_ring_hits >= kMaxThreadRingSameRipHits || segv_total_skips > kMaxTotalSegvSkips)) {
-        SafeWriteStr("SegvGuard  : Aborting after multi-instruction loop (>=8 hits in 16-entry ring) or >256 total SIGSEGV skips.\n");
+        SafeWriteStr("SegvGuard  : Aborting after multi-instruction loop (>=8 hits in 16-entry ring) or >512 total SIGSEGV skips.\n");
     }
     if (sig == SIGSEGV && segv_unwind_failed) {
         SafeWriteStr("SegvRecover: Cannot unwind from null-page fault (unmapped/zero RSP or no valid return address).\n");

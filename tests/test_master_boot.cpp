@@ -3961,7 +3961,59 @@ int main() {
         const uint8_t vex3_prefixed[6] = {0x66U, 0xC4U, 0xE2U, 0x7DU, 0x58U, 0x00U};
         assert(scarlett::cpu::ComputeX64InsnLength(vex3_prefixed, sizeof(vex3_prefixed)) == 6U);
 
-        // 2. 4-instruction backward-branching VEX loop stops via 16-entry ring guard (>=8 hits)
+        // 2. Real 0x14489c2f..0x14489c45 loop (RCX=0x10, RDX=0x220, R10=0) completes in 2 skips
+        std::fflush(nullptr);
+        int vex_ok_pipe[2]{-1, -1};
+        assert(::pipe(vex_ok_pipe) == 0);
+        const pid_t vex_ok_pid = ::fork();
+        assert(vex_ok_pid >= 0);
+        if (vex_ok_pid == 0) {
+            ::close(vex_ok_pipe[0]);
+            ::dup2(vex_ok_pipe[1], STDERR_FILENO);
+            ::close(vex_ok_pipe[1]);
+            void* mem = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) ::_exit(220);
+            // movl $0x10, %ecx; movl $0x220, %edx; xorl %r10d, %r10d;
+            // vmovdqa %xmm0, 0x10(%rcx,%r10); addq $0x110, %r10; cmpq %r10, %rdx; jne -19;
+            // movl %r10d, %eax; retq
+            const uint8_t ok_code[35] = {
+                0xB9U, 0x10U, 0x00U, 0x00U, 0x00U,
+                0xBAU, 0x20U, 0x02U, 0x00U, 0x00U,
+                0x45U, 0x31U, 0xD2U,
+                0xC4U, 0xA1U, 0x79U, 0x7FU, 0x44U, 0x11U, 0x10U,
+                0x49U, 0x81U, 0xC2U, 0x10U, 0x01U, 0x00U, 0x00U,
+                0x4CU, 0x39U, 0xD2U,
+                0x75U, 0xEDU,
+                0x44U, 0x89U, 0xD0U};
+            uint8_t full_code[36]{};
+            std::memcpy(full_code, ok_code, sizeof(ok_code));
+            full_code[35] = 0xC3U; // retq
+            std::memcpy(mem, full_code, sizeof(full_code));
+            ::setenv("SCARLETT_CONTINUE_ON_SEGV", "1", 1);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            const uint32_t final_r10 = reinterpret_cast<uint32_t (*)()>(mem)();
+            scarlett::cpu::UninstallGuestFaultHandlers();
+            ::munmap(mem, 4096U);
+            ::_exit(final_r10 == 0x220U ? 42 : 221);
+        }
+        ::close(vex_ok_pipe[1]);
+        std::string vex_ok_log;
+        {
+            char chunk[256]{};
+            for (;;) {
+                const ssize_t n = ::read(vex_ok_pipe[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                vex_ok_log.append(chunk, static_cast<size_t>(n));
+            }
+        }
+        ::close(vex_ok_pipe[0]);
+        int vex_ok_status = 0;
+        assert(::waitpid(vex_ok_pid, &vex_ok_status, 0) == vex_ok_pid);
+        assert(WIFEXITED(vex_ok_status) && WEXITSTATUS(vex_ok_status) == 42);
+        assert(vex_ok_log.find("[GUEST_SEGV_SKIP] Fault at RIP=") != std::string::npos);
+
+        // 3. 4-instruction backward-branching VEX loop with zero increment stops via 16-entry ring guard (>=8 hits)
         //    and logs [GUEST_SEGV_SKIP] at most once for that unique RIP
         std::fflush(nullptr);
         int vex_loop_pipe[2]{-1, -1};
@@ -3977,15 +4029,15 @@ int main() {
             if (mem == MAP_FAILED) ::_exit(218);
             // +0:  xorq %rcx, %rcx
             // +3:  xorl %r10d, %r10d
-            // +6:  vmovdqa %xmm0, 0x10(%rcx, %r10)   [7 bytes -> Fault Addr = 0x10 + r10]
-            // +13: addq $0x10, %r10                   [4 bytes]
+            // +6:  vmovdqa %xmm0, 0x10(%rcx, %r10)   [7 bytes -> Fault Addr = 0x10]
+            // +13: addq $0x0, %r10                    [4 bytes -> zero increment]
             // +17: cmpq $0x400, %r10                  [7 bytes]
             // +24: jne -20 (+6)                       [2 bytes]
             const uint8_t loop_code[26] = {
                 0x48U, 0x31U, 0xC9U,
                 0x45U, 0x31U, 0xD2U,
                 0xC4U, 0xA1U, 0x79U, 0x7FU, 0x44U, 0x11U, 0x10U,
-                0x49U, 0x83U, 0xC2U, 0x10U,
+                0x49U, 0x83U, 0xC2U, 0x00U,
                 0x49U, 0x81U, 0xFAU, 0x00U, 0x04U, 0x00U, 0x00U,
                 0x75U, 0xECU};
             std::memcpy(mem, loop_code, sizeof(loop_code));
