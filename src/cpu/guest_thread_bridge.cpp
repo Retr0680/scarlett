@@ -20,6 +20,7 @@
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1955,17 +1956,26 @@ struct sigaction          g_prev_sigtrap{};
 constexpr uint32_t kMaxConsecutiveTrapsSameRip = 64U;
 constexpr size_t   kThreadSegvRingSize         = 16U;
 constexpr uint32_t kMaxThreadRingSameRipHits   = 8U;
-constexpr uint32_t kMaxTotalSegvSkips          = 512U;
+constexpr uint32_t kMaxTotalSegvSkips          = 2048U;
 constexpr size_t   kUniqueLogSlots             = 32U;
+
+std::mutex                g_rage_alloc_mtx;
+std::unordered_set<void*> g_rage_alloc_ptrs;
 
 std::atomic<uint64_t> g_logged_segv_rips[kUniqueLogSlots]{};
 std::atomic<bool>     g_segv_suppressed_logged{false};
 std::atomic<uint64_t> g_logged_trap_rips[kUniqueLogSlots]{};
 std::atomic<bool>     g_trap_suppressed_logged{false};
 
-thread_local uint64_t tl_segv_rip_ring[kThreadSegvRingSize]{};
-thread_local uint32_t tl_segv_rip_ring_idx = 0U;
-thread_local uint64_t tl_segv_rip_ring_gen = 0ULL;
+struct ThreadSegvEntry {
+    uint64_t rip        = 0ULL;
+    uint64_t fault_addr = 0ULL;
+    bool     valid      = false;
+};
+
+thread_local ThreadSegvEntry tl_segv_ring[kThreadSegvRingSize]{};
+thread_local uint32_t        tl_segv_rip_ring_idx = 0U;
+thread_local uint64_t        tl_segv_rip_ring_gen = 0ULL;
 
 void ResetFaultContinuationCounters() noexcept {
     g_last_trap_rip.store(0ULL, std::memory_order_release);
@@ -1980,22 +1990,23 @@ void ResetFaultContinuationCounters() noexcept {
     g_fault_reset_gen.fetch_add(1ULL, std::memory_order_acq_rel);
 }
 
-uint32_t RecordThreadSegvRipAndCount(uint64_t rip) noexcept {
-    const uint64_t key = (rip == 0ULL) ? 0xFFFFFFFFFFFFFFFFULL : rip;
+uint32_t RecordThreadSegvFaultAndCount(uint64_t rip, uint64_t fault_addr) noexcept {
     const uint64_t gen = g_fault_reset_gen.load(std::memory_order_acquire);
     if (tl_segv_rip_ring_gen != gen) {
         for (size_t i = 0U; i < kThreadSegvRingSize; ++i) {
-            tl_segv_rip_ring[i] = 0ULL;
+            tl_segv_ring[i] = ThreadSegvEntry{};
         }
         tl_segv_rip_ring_idx = 0U;
         tl_segv_rip_ring_gen = gen;
     }
-    tl_segv_rip_ring[tl_segv_rip_ring_idx % kThreadSegvRingSize] = key;
+    tl_segv_ring[tl_segv_rip_ring_idx % kThreadSegvRingSize] = ThreadSegvEntry{rip, fault_addr, true};
     tl_segv_rip_ring_idx = (tl_segv_rip_ring_idx + 1U) % static_cast<uint32_t>(kThreadSegvRingSize);
 
     uint32_t count = 0U;
     for (size_t i = 0U; i < kThreadSegvRingSize; ++i) {
-        if (tl_segv_rip_ring[i] == key) {
+        if (tl_segv_ring[i].valid &&
+            tl_segv_ring[i].rip == rip &&
+            tl_segv_ring[i].fault_addr == fault_addr) {
             ++count;
         }
     }
@@ -2402,7 +2413,7 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
         }
     } else if (sig == SIGSEGV && (is_null_page_fault || is_nonexec_rip_fault) &&
                IsSegvContinuationEnabled()) {
-        segv_ring_hits   = RecordThreadSegvRipAndCount(rip);
+        segv_ring_hits   = RecordThreadSegvFaultAndCount(rip, fault_addr);
         segv_total_skips = g_total_segv_skips.fetch_add(1U, std::memory_order_acq_rel) + 1U;
         if (segv_ring_hits < kMaxThreadRingSameRipHits && segv_total_skips <= kMaxTotalSegvSkips) {
             const LogDecision segv_log = TryMarkUniqueRipLogged(
@@ -2491,7 +2502,7 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
     }
     if (sig == SIGSEGV &&
         (segv_ring_hits >= kMaxThreadRingSameRipHits || segv_total_skips > kMaxTotalSegvSkips)) {
-        SafeWriteStr("SegvGuard  : Aborting after multi-instruction loop (>=8 hits in 16-entry ring) or >512 total SIGSEGV skips.\n");
+        SafeWriteStr("SegvGuard  : Aborting after stuck (RIP, addr) loop (>=8 hits in 16-entry ring) or >2048 total SIGSEGV skips.\n");
     }
     if (sig == SIGSEGV && segv_unwind_failed) {
         SafeWriteStr("SegvRecover: Cannot unwind from null-page fault (unmapped/zero RSP or no valid return address).\n");
@@ -2535,6 +2546,93 @@ size_t ComputeX64InsnLength(const uint8_t* insn, size_t max_bytes) noexcept {
     (void)insn;
     (void)max_bytes;
     return 1U;
+#endif
+}
+
+extern "C" __attribute__((ms_abi)) void* HleMsAbi_RageAlignedAlloc(uint64_t align, uint64_t size) noexcept {
+    const size_t req_size = (size == 0ULL) ? 64U : static_cast<size_t>(std::min<uint64_t>(size, 256ULL * 1024ULL * 1024ULL));
+    size_t eff_align = 16U;
+    if (align > eff_align && align <= 65536ULL) {
+        size_t pow2 = 16U;
+        while (pow2 < static_cast<size_t>(align)) pow2 <<= 1U;
+        eff_align = pow2;
+    }
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, eff_align, req_size) != 0 || !ptr) {
+        return nullptr;
+    }
+    std::memset(ptr, 0, req_size);
+    {
+        std::scoped_lock lock(g_rage_alloc_mtx);
+        g_rage_alloc_ptrs.insert(ptr);
+    }
+    return ptr;
+}
+
+extern "C" __attribute__((ms_abi)) void HleMsAbi_RageAlignedFree(void* ptr) noexcept {
+    if (!ptr) return;
+    bool owned = false;
+    {
+        std::scoped_lock lock(g_rage_alloc_mtx);
+        owned = (g_rage_alloc_ptrs.erase(ptr) > 0U);
+    }
+    if (owned) {
+        std::free(ptr);
+    }
+}
+
+bool InstallRageAllocatorHooksIfPresent(uint64_t image_base, uint64_t image_size) noexcept {
+#if defined(__linux__) && defined(__x86_64__)
+    constexpr uint64_t kFreeRva  = 0x04D9C130ULL;
+    constexpr uint64_t kAllocRva = 0x04D9C140ULL;
+    if (image_base == 0ULL || image_size < kAllocRva + 16ULL) {
+        return false;
+    }
+    if (!IsMappedAddressRange(image_base + kFreeRva, 0x20U)) {
+        return false;
+    }
+    auto* p_free  = reinterpret_cast<uint8_t*>(image_base + kFreeRva);
+    auto* p_alloc = reinterpret_cast<uint8_t*>(image_base + kAllocRva);
+
+    static constexpr uint8_t kExpectedFreeSig[5]   = {0xE9U, 0x1BU, 0x00U, 0x00U, 0x00U};
+    static constexpr uint8_t kExpectedAllocSig[14] = {
+        0x48U, 0x89U, 0xC8U, 0x48U, 0x89U, 0xD1U, 0x48U, 0x89U, 0xC2U,
+        0xE9U, 0x12U, 0x00U, 0x00U, 0x00U};
+    if (std::memcmp(p_free, kExpectedFreeSig, sizeof(kExpectedFreeSig)) != 0 ||
+        std::memcmp(p_alloc, kExpectedAllocSig, sizeof(kExpectedAllocSig)) != 0) {
+        return false;
+    }
+
+    const uintptr_t page_start = (reinterpret_cast<uintptr_t>(p_free)) & ~uintptr_t{0xFFFU};
+    const uintptr_t page_end   = (reinterpret_cast<uintptr_t>(p_alloc) + 15U) & ~uintptr_t{0xFFFU};
+    const size_t    page_len   = static_cast<size_t>((page_end - page_start) + 4096U);
+    if (::mprotect(reinterpret_cast<void*>(page_start), page_len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        return false;
+    }
+
+    auto write_jmp = [](uint8_t* dst, uint64_t target) {
+        dst[0] = 0x48U;
+        dst[1] = 0xB8U;
+        std::memcpy(dst + 2, &target, sizeof(target));
+        dst[10] = 0xFFU;
+        dst[11] = 0xE0U;
+        dst[12] = 0xCCU;
+        dst[13] = 0xCCU;
+        dst[14] = 0xCCU;
+        dst[15] = 0xCCU;
+    };
+    write_jmp(p_free, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&HleMsAbi_RageAlignedFree)));
+    write_jmp(p_alloc, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&HleMsAbi_RageAlignedAlloc)));
+    __builtin___clear_cache(reinterpret_cast<char*>(p_free), reinterpret_cast<char*>(p_alloc + 16));
+    (void)::mprotect(reinterpret_cast<void*>(page_start), page_len, PROT_READ | PROT_EXEC);
+
+    std::fprintf(stdout,
+                 "[RAGE_ALLOC] Hooked uninitialized guest allocator @ RVA +0x04D9C140 & free @ RVA +0x04D9C130.\n");
+    return true;
+#else
+    (void)image_base;
+    (void)image_size;
+    return false;
 #endif
 }
 
