@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <mutex>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -2019,6 +2020,86 @@ bool IsMappedAddressRange(uint64_t addr, size_t len) noexcept {
     return ::mincore(reinterpret_cast<void*>(first_page), num_pages * 4096U, vec) == 0;
 }
 
+bool QueryProcMapsPerms(uint64_t addr, bool& out_mapped, bool& out_exec) noexcept {
+    out_mapped = false;
+    out_exec   = false;
+    if (addr < 0x10000ULL || addr > 0x00007FFFFFFFFFFFULL) {
+        return false;
+    }
+    const int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+
+    char buf[2048]{};
+    size_t carry = 0U;
+
+    for (;;) {
+        const ssize_t n = ::read(fd, buf + carry, sizeof(buf) - 1U - carry);
+        if (n <= 0 && carry == 0U) break;
+        const size_t total = carry + (n > 0 ? static_cast<size_t>(n) : 0U);
+        buf[total] = '\0';
+
+        size_t line_start = 0U;
+        for (size_t i = 0U; i < total; ++i) {
+            if (buf[i] == '\n' || (n <= 0 && i + 1U == total)) {
+                const size_t line_end = (buf[i] == '\n') ? i : (i + 1U);
+                uint64_t s = 0ULL;
+                uint64_t e = 0ULL;
+                size_t p = line_start;
+                while (p < line_end && buf[p] != '-') {
+                    const char c = buf[p++];
+                    s <<= 4U;
+                    if (c >= '0' && c <= '9') s |= static_cast<uint64_t>(c - '0');
+                    else if (c >= 'a' && c <= 'f') s |= static_cast<uint64_t>(c - 'a' + 10);
+                    else if (c >= 'A' && c <= 'F') s |= static_cast<uint64_t>(c - 'A' + 10);
+                }
+                if (p < line_end && buf[p] == '-') ++p;
+                while (p < line_end && buf[p] != ' ') {
+                    const char c = buf[p++];
+                    e <<= 4U;
+                    if (c >= '0' && c <= '9') e |= static_cast<uint64_t>(c - '0');
+                    else if (c >= 'a' && c <= 'f') e |= static_cast<uint64_t>(c - 'a' + 10);
+                    else if (c >= 'A' && c <= 'F') e |= static_cast<uint64_t>(c - 'A' + 10);
+                }
+                while (p < line_end && buf[p] == ' ') ++p;
+                if (p + 3U <= line_end && addr >= s && addr < e) {
+                    out_mapped = true;
+                    out_exec   = (buf[p + 2U] == 'x');
+                    ::close(fd);
+                    return true;
+                }
+                if (s > addr) {
+                    ::close(fd);
+                    return false;
+                }
+                line_start = i + 1U;
+            }
+        }
+        carry = total - line_start;
+        if (carry > 0U && line_start > 0U) {
+            std::memmove(buf, buf + line_start, carry);
+        }
+        if (carry >= sizeof(buf) - 1U) {
+            carry = 0U;
+        }
+        if (n <= 0) break;
+    }
+
+    ::close(fd);
+    return false;
+}
+
+bool IsValidExecutableReturnTarget(uint64_t ret) noexcept {
+    if (ret < 0x10000ULL || ret > 0x00007FFFFFFFFFFFULL) {
+        return false;
+    }
+    bool mapped = false;
+    bool exec   = false;
+    if (QueryProcMapsPerms(ret, mapped, exec) && mapped) {
+        return exec;
+    }
+    return (ret >= 0x020100000000ULL && ret < 0x020120000000ULL);
+}
+
 size_t ComputeX64InsnLength(const uint8_t* p, size_t max_bytes) noexcept {
     if (!p || max_bytes == 0U) return 1U;
     const size_t limit = (max_bytes < 15U) ? max_bytes : 15U;
@@ -2171,6 +2252,10 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
     uint32_t consecutive_same_rip_hits = 0U;
     uint32_t segv_rip_hits = 0U;
     bool segv_unwind_failed = false;
+    const bool is_null_page_fault = (fault_addr < 0x10000ULL) && (!info || info->si_code > 0);
+    const bool is_nonexec_rip_fault =
+        (info != nullptr && info->si_code == SEGV_ACCERR && rip == fault_addr && rip >= 0x10000ULL);
+
     if (sig == SIGTRAP && resume_rip != 0ULL && IsTrapContinuationEnabled()) {
         const uint64_t prev_rip = g_last_trap_rip.exchange(rip, std::memory_order_acq_rel);
         if (prev_rip == rip) {
@@ -2202,7 +2287,7 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
             }
 #endif
         }
-    } else if (sig == SIGSEGV && fault_addr < 0x10000ULL && (!info || info->si_code > 0) &&
+    } else if (sig == SIGSEGV && (is_null_page_fault || is_nonexec_rip_fault) &&
                IsSegvContinuationEnabled()) {
         segv_rip_hits = IncrementSegvRipHits(rip);
         if (segv_rip_hits <= kMaxConsecutiveTrapsSameRip) {
@@ -2223,8 +2308,9 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
 #if defined(__linux__) && defined(__x86_64__)
             if (uc) {
                 const bool rip_mapped = IsMappedAddressRange(rip, 1U);
-                const bool is_retq = rip_mapped && (*reinterpret_cast<const uint8_t*>(rip) == 0xC3U);
-                if (rip < 0x10000ULL || is_retq) {
+                const bool is_retq =
+                    !is_nonexec_rip_fault && rip_mapped && (*reinterpret_cast<const uint8_t*>(rip) == 0xC3U);
+                if (is_nonexec_rip_fault || rip < 0x10000ULL || is_retq) {
                     uint64_t cur_rsp = rsp;
                     uint64_t found_ret = 0ULL;
                     bool skipped_zero_slot = false;
@@ -2239,7 +2325,7 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
                             skipped_zero_slot = true;
                             continue;
                         }
-                        if (candidate >= 0x10000ULL && candidate <= 0x00007FFFFFFFFFFFULL) {
+                        if (IsValidExecutableReturnTarget(candidate)) {
                             found_ret = candidate;
                             break;
                         }

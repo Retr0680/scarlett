@@ -194,7 +194,32 @@ HRESULT DispatchApiVtableSlot(
             *reinterpret_cast<uint32_t*>(a1) = scarlett::kernelx::HLE_XSystemGetDeviceType();
             return S_OK;
         }
-        if (a2 >= 16ULL && a2 <= 512ULL && IsWritableGuestRange(a1, static_cast<size_t>(a2))) {
+        // Treat {37E56907-2F10-41E8-B72F-36EDB185331A} Slot=15 strictly as a 16-byte struct
+        // (`struct { uint64_t value; uint32_t reserved; uint8_t flag; }`) because callers pass
+        // a 16-byte stack frame (&rsp[0x40] with saved %rsi at +0x10 and return RIP at +0x18)
+        // and may leave stale register garbage in R8/R9.
+        if (GuidEquals(&obj->api_guid, kGuidXSystemRuntimeApi) && slot == 15U) {
+            if (IsWritableGuestRange(a1, 16U)) {
+                uint64_t base_qword = 0ULL;
+                std::memcpy(&base_qword, reinterpret_cast<const void*>(a1), sizeof(base_qword));
+                if (base_qword == 0ULL) {
+                    base_qword = 0x000000010000100FULL;
+                    std::memcpy(reinterpret_cast<void*>(a1), &base_qword, sizeof(base_qword));
+                }
+                reinterpret_cast<uint8_t*>(a1)[0x0CU] = 1U;
+                std::fprintf(stdout,
+                             "[XGR] QueryApiImpl(%s, Slot=15) populated 16B struct (arg1=0x%012llX, flag@+0x0C=1)\n",
+                             obj->guid_str.c_str(),
+                             static_cast<unsigned long long>(base_qword));
+            }
+            return S_OK;
+        }
+        // Only write >16-byte char buffers on other XSystem slots when dst is verified non-stack
+        // (< 0x700000000000ULL or inside 64 GB guest arena) and paired with a valid out-length ptr.
+        const bool is_non_stack_dst =
+            (a1 >= 0x020000000000ULL && a1 < 0x021000000000ULL) || (a1 < 0x700000000000ULL);
+        if (is_non_stack_dst && a2 >= 16ULL && a2 <= 512ULL &&
+            IsWritableGuestRange(a1, static_cast<size_t>(a2)) && IsWritableOutQword(a3)) {
             static constexpr char kDefaultIdStr[] = "00000000.00000000.00000000.00000000.00";
             const size_t max_chars = static_cast<size_t>(a2) - 1U;
             const size_t copy_len = std::min(max_chars, sizeof(kDefaultIdStr) - 1U);
@@ -202,27 +227,10 @@ HRESULT DispatchApiVtableSlot(
             std::memcpy(dst, kDefaultIdStr, copy_len);
             dst[copy_len] = '\0';
             const size_t written_len = copy_len + 1U;
-            if (IsWritableOutQword(a3)) {
-                *reinterpret_cast<size_t*>(a3) = written_len;
-            }
+            *reinterpret_cast<size_t*>(a3) = written_len;
             std::fprintf(stdout,
                          "[XGR] QueryApiImpl(%s, Slot=%u) populated string=\"%s\" (len=%zu)\n",
                          obj->guid_str.c_str(), slot, dst, written_len);
-            return S_OK;
-        }
-        if (GuidEquals(&obj->api_guid, kGuidXSystemRuntimeApi) && slot == 15U &&
-            (a2 < 16ULL || a2 > 512ULL) && IsWritableGuestRange(a1, 0x18U)) {
-            uint64_t base_qword = 0ULL;
-            std::memcpy(&base_qword, reinterpret_cast<const void*>(a1), sizeof(base_qword));
-            if (base_qword == 0ULL) {
-                base_qword = 0x000000010000100FULL;
-                std::memcpy(reinterpret_cast<void*>(a1), &base_qword, sizeof(base_qword));
-            }
-            reinterpret_cast<uint8_t*>(a1)[0x0CU] = 1U;
-            std::fprintf(stdout,
-                         "[XGR] QueryApiImpl(%s, Slot=15) populated struct (arg1=0x%012llX, flag@+0x0C=1)\n",
-                         obj->guid_str.c_str(),
-                         static_cast<unsigned long long>(base_qword));
             return S_OK;
         }
         const uint64_t args[4] = {a1, a2, a3, a4};

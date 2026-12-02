@@ -3353,7 +3353,7 @@ int main() {
         assert(HLE_VirtualFree(heap_xmem_flag, 0U, MEM_RELEASE) == TRUE);
         assert(HLE_VirtualFree(heap_multi_gb, 0U, MEM_RELEASE) == TRUE);
 
-        // 2. {37E56907-2F10-41E8-B72F-36EDB185331A} Slot=15 string buffer detection
+        // 2. Non-stack XSystem Slot=16 string buffer detection (non-stack dst + out length)
         const HMODULE xgr_mod = HLE_LoadLibraryExW(u"xgameruntime.dll", nullptr, 0x800U);
         auto* pfn_query_api = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(const GUID*, const GUID*, void**)>(
             scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "QueryApiImpl"));
@@ -3364,10 +3364,12 @@ int main() {
         void* sys_iface = nullptr;
         assert(pfn_query_api(&kSysApiGuid, &kSysApiRiid, &sys_iface) == S_OK && sys_iface != nullptr);
         void* const* sys_vt = *reinterpret_cast<void* const* const*>(sys_iface);
-        auto* pfn_sys_str = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, char*, size_t, size_t*)>(sys_vt[15]);
+        auto* pfn_sys_str = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, char*, size_t, size_t*)>(sys_vt[16]);
 
-        char id_buf[0x31]{};
+        static char id_buf[0x31]{};
+        std::memset(id_buf, 0, sizeof(id_buf));
         size_t id_used = 0U;
+        assert(reinterpret_cast<uintptr_t>(id_buf) < 0x700000000000ULL);
         const HRESULT hr_str = pfn_sys_str(sys_iface, id_buf, sizeof(id_buf), &id_used);
         assert(hr_str == S_OK);
         assert(id_used > 0U && id_used <= sizeof(id_buf));
@@ -3523,8 +3525,12 @@ int main() {
             scarlett::cpu::InstallGuestFaultHandlers();
             struct sigaction cur_sa{};
             if (::sigaction(SIGSEGV, nullptr, &cur_sa) != 0 || !cur_sa.sa_sigaction) ::_exit(204);
+            void* exec_target = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (exec_target == MAP_FAILED) ::_exit(212);
+            const uint64_t expected_ret = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(exec_target));
             uint8_t retq_insn = 0xC3U;
-            uint64_t fake_stack[2] = {0x020001801234ULL, 0ULL};
+            uint64_t fake_stack[2] = {expected_ret, 0ULL};
             siginfo_t fake_si{};
             fake_si.si_signo = SIGSEGV;
             fake_si.si_code  = SEGV_MAPERR;
@@ -3535,11 +3541,12 @@ int main() {
             fake_uc.uc_mcontext.gregs[REG_RAX] = 99;
             cur_sa.sa_sigaction(SIGSEGV, &fake_si, &fake_uc);
             const bool ok =
-                static_cast<uint64_t>(fake_uc.uc_mcontext.gregs[REG_RIP]) == 0x020001801234ULL &&
+                static_cast<uint64_t>(fake_uc.uc_mcontext.gregs[REG_RIP]) == expected_ret &&
                 static_cast<uint64_t>(fake_uc.uc_mcontext.gregs[REG_RSP]) ==
                     reinterpret_cast<uintptr_t>(&fake_stack[1]) &&
                 fake_uc.uc_mcontext.gregs[REG_RAX] == 0;
             scarlett::cpu::UninstallGuestFaultHandlers();
+            ::munmap(exec_target, 4096U);
             ::_exit(ok ? 0 : 205);
         }
         ::close(retq_pipe[1]);
@@ -3617,8 +3624,9 @@ int main() {
             // Verify retq (0xC3) skips leading 0 slot on stack
             struct sigaction cur_sa{};
             if (::sigaction(SIGSEGV, nullptr, &cur_sa) != 0 || !cur_sa.sa_sigaction) ::_exit(208);
+            const uint64_t expected_zret_target = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base + 16));
             uint8_t retq_insn = 0xC3U;
-            uint64_t zero_ret_stack[2] = {0ULL, 0x020001805678ULL};
+            uint64_t zero_ret_stack[2] = {0ULL, expected_zret_target};
             siginfo_t fake_si{};
             fake_si.si_signo = SIGSEGV;
             fake_si.si_code  = SEGV_MAPERR;
@@ -3628,7 +3636,7 @@ int main() {
             fake_uc.uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(reinterpret_cast<uintptr_t>(&zero_ret_stack[0]));
             cur_sa.sa_sigaction(SIGSEGV, &fake_si, &fake_uc);
             const bool retq_zero_ok =
-                static_cast<uint64_t>(fake_uc.uc_mcontext.gregs[REG_RIP]) == 0x020001805678ULL &&
+                static_cast<uint64_t>(fake_uc.uc_mcontext.gregs[REG_RIP]) == expected_zret_target &&
                 static_cast<uint64_t>(fake_uc.uc_mcontext.gregs[REG_RSP]) ==
                     reinterpret_cast<uintptr_t>(&zero_ret_stack[2]);
 
@@ -3703,6 +3711,108 @@ int main() {
         std::fprintf(stdout,
                      "[TEST] Stage 27 64GB-CommitCap, QueryApiImpl StringBuf (CapMB=65536, Id='%s', Used=%zu) & SIGTRAP/SIGSEGV Resume/Guard Verified.\n\n",
                      id_buf, id_used);
+    }
+
+    // =========================================================================
+    // STAGE 28: Slot=15 Stack-Safe 16B Struct Guard & SEGV_ACCERR Non-Exec Unwind
+    // =========================================================================
+    {
+        using namespace scarlett::kernelx;
+
+        // 1. Slot=15 strictly writes 16 bytes even with stale R8=0x31 and preserves stack canary @ +0x18
+        const HMODULE xgr_mod = HLE_LoadLibraryExW(u"xgameruntime.dll", nullptr, 0x800U);
+        auto* pfn_query_api = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(const GUID*, const GUID*, void**)>(
+            scarlett::cpu::HleMsAbi_GetProcAddress(xgr_mod, "QueryApiImpl"));
+        assert(pfn_query_api != nullptr);
+
+        constexpr GUID kSysApiGuid{0x37E56907, 0x2F10, 0x41E8, {0xB7, 0x2F, 0x36, 0xED, 0xB1, 0x85, 0x33, 0x1A}};
+        constexpr GUID kSysApiRiid{0xBF2346B2, 0x39AF, 0x4658, {0xB5, 0xEA, 0x44, 0x71, 0x3C, 0x7E, 0x83, 0xB3}};
+        void* sys_iface = nullptr;
+        assert(pfn_query_api(&kSysApiGuid, &kSysApiRiid, &sys_iface) == S_OK && sys_iface != nullptr);
+        void* const* sys_vt = *reinterpret_cast<void* const* const*>(sys_iface);
+        auto* pfn_slot15_stale = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, void*, uint64_t, uint64_t)>(sys_vt[15]);
+
+        alignas(16) uint8_t stack_frame[48]{};
+        std::memset(stack_frame + 16, 0xA5, 32);
+        const HRESULT hr15 = pfn_slot15_stale(
+            sys_iface, stack_frame, 0x31ULL, reinterpret_cast<uintptr_t>(stack_frame + 24));
+        assert(hr15 == S_OK);
+        uint64_t v0 = 0ULL;
+        std::memcpy(&v0, stack_frame, sizeof(v0));
+        assert(v0 == 0x000000010000100FULL);
+        assert(stack_frame[0x0CU] == 1U);
+        for (size_t k = 16U; k < sizeof(stack_frame); ++k) {
+            assert(stack_frame[k] == 0xA5U);
+        }
+        (void)hr15;
+
+        // Audit check: another XSystem slot must NOT write >16B string onto host stack even when a2=0x31
+        auto* pfn_slot16_stack = reinterpret_cast<HRESULT(SCARLETT_MS_ABI*)(void*, void*, uint64_t, void*)>(sys_vt[16]);
+        alignas(16) uint8_t stack_str[48]{};
+        std::memset(stack_str + 16, 0x5AU, 32);
+        size_t dummy_used = 0U;
+        assert(reinterpret_cast<uintptr_t>(stack_str) >= 0x700000000000ULL);
+        assert(pfn_slot16_stack(sys_iface, stack_str, 0x31ULL, &dummy_used) == S_OK);
+        for (size_t k = 16U; k < sizeof(stack_str); ++k) {
+            assert(stack_str[k] == 0x5AU);
+        }
+
+        // 2. SEGV_ACCERR non-executable RIP recovery skips rw-p stack data ptr and unwinds to exec return
+        std::fflush(nullptr);
+        int accerr_pipe[2]{-1, -1};
+        assert(::pipe(accerr_pipe) == 0);
+        const pid_t accerr_pid = ::fork();
+        assert(accerr_pid >= 0);
+        if (accerr_pid == 0) {
+            ::close(accerr_pipe[0]);
+            ::dup2(accerr_pipe[1], STDERR_FILENO);
+            ::close(accerr_pipe[1]);
+            void* rwx_mem = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            void* nonexec_mem = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (rwx_mem == MAP_FAILED || nonexec_mem == MAP_FAILED) ::_exit(211);
+            const uint64_t nonexec_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(nonexec_mem));
+            auto* base = static_cast<uint8_t*>(rwx_mem);
+            // +0: movabsq nonexec_addr, %rax; pushq %rax (non-exec junk); jmpq *%rax (SEGV_ACCERR)
+            base[0] = 0x48U;
+            base[1] = 0xB8U;
+            std::memcpy(base + 2, &nonexec_addr, sizeof(nonexec_addr));
+            base[10] = 0x50U;
+            base[11] = 0xFFU;
+            base[12] = 0xE0U;
+            // +32: callq -37; movl $91, %eax; retq
+            const uint8_t caller_code[11] = {
+                0xE8U, 0xDBU, 0xFFU, 0xFFU, 0xFFU, 0xB8U, 0x5BU, 0x00U, 0x00U, 0x00U, 0xC3U};
+            std::memcpy(base + 32, caller_code, sizeof(caller_code));
+
+            scarlett::cpu::SetGuestTrapContinuationEnabled(true);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            const int rc = reinterpret_cast<int (*)()>(base + 32)();
+            scarlett::cpu::UninstallGuestFaultHandlers();
+            scarlett::cpu::SetGuestTrapContinuationEnabled(false);
+            ::munmap(nonexec_mem, 4096U);
+            ::munmap(rwx_mem, 4096U);
+            ::_exit(rc);
+        }
+        ::close(accerr_pipe[1]);
+        std::string accerr_log;
+        {
+            char chunk[256]{};
+            for (;;) {
+                const ssize_t n = ::read(accerr_pipe[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                accerr_log.append(chunk, static_cast<size_t>(n));
+            }
+        }
+        ::close(accerr_pipe[0]);
+        int accerr_status = 0;
+        assert(::waitpid(accerr_pid, &accerr_status, 0) == accerr_pid);
+        assert(WIFEXITED(accerr_status) && WEXITSTATUS(accerr_status) == 91);
+        assert(accerr_log.find("[GUEST_SEGV_SKIP]") != std::string::npos);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 28 Slot=15 16B-Struct Guard (Canary=0xA5 Intact) & SEGV_ACCERR Exec Unwind Verified.\n\n");
     }
 
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
