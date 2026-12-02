@@ -2339,7 +2339,9 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
     uint32_t segv_ring_hits = 0U;
     uint32_t segv_total_skips = 0U;
     bool segv_unwind_failed = false;
-    const bool is_null_page_fault = (fault_addr < 0x100000ULL) && (!info || info->si_code > 0);
+    const bool is_null_page_fault =
+        ((fault_addr < 0x100000ULL) || (fault_addr >= 0xFFFFFFFFFFFF0000ULL)) &&
+        (!info || info->si_code > 0);
     const bool is_nonexec_rip_fault =
         (info != nullptr && info->si_code == SEGV_ACCERR && rip == fault_addr && rip >= 0x10000ULL);
 

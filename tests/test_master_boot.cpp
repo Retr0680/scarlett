@@ -4121,6 +4121,59 @@ int main() {
                      skip_log_count);
     }
 
+    // =========================================================================
+    // STAGE 31: Negative NULL-Pointer Offset SEGV Recovery (>= 0xFFFFFFFFFFFF0000)
+    // =========================================================================
+    {
+        const uint8_t neg_mov[7] = {0xC7U, 0x40U, 0xA0U, 0x00U, 0x00U, 0x00U, 0x00U};
+        assert(scarlett::cpu::ComputeX64InsnLength(neg_mov, sizeof(neg_mov)) == 7U);
+
+        std::fflush(nullptr);
+        int neg_pipe[2]{-1, -1};
+        assert(::pipe(neg_pipe) == 0);
+        const pid_t neg_pid = ::fork();
+        assert(neg_pid >= 0);
+        if (neg_pid == 0) {
+            ::close(neg_pipe[0]);
+            ::dup2(neg_pipe[1], STDERR_FILENO);
+            ::close(neg_pipe[1]);
+            void* mem = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) ::_exit(222);
+            // xor eax, eax; movl $0x0, -0x60(%rax); movl $61, %eax; retq
+            const uint8_t code[15] = {
+                0x31U, 0xC0U,
+                0xC7U, 0x40U, 0xA0U, 0x00U, 0x00U, 0x00U, 0x00U,
+                0xB8U, 0x3DU, 0x00U, 0x00U, 0x00U,
+                0xC3U};
+            std::memcpy(mem, code, sizeof(code));
+            ::setenv("SCARLETT_CONTINUE_ON_SEGV", "1", 1);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            const int rc = reinterpret_cast<int (*)()>(mem)();
+            scarlett::cpu::UninstallGuestFaultHandlers();
+            ::munmap(mem, 4096U);
+            ::_exit(rc);
+        }
+        ::close(neg_pipe[1]);
+        std::string neg_log;
+        {
+            char chunk[256]{};
+            for (;;) {
+                const ssize_t n = ::read(neg_pipe[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                neg_log.append(chunk, static_cast<size_t>(n));
+            }
+        }
+        ::close(neg_pipe[0]);
+        int neg_status = 0;
+        assert(::waitpid(neg_pid, &neg_status, 0) == neg_pid);
+        assert(WIFEXITED(neg_status) && WEXITSTATUS(neg_status) == 61);
+        assert(neg_log.find("addr=0xFFFFFFFFFFFFFFA0") != std::string::npos);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 31 Negative-NULL SEGV Recovery (addr=0xFFFFFFFFFFFFFFA0, Len=7) Verified.\n\n");
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }
