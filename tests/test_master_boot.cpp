@@ -36,6 +36,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <thread>
+#include <ucontext.h>
 #include <unistd.h>
 #include <vector>
 
@@ -3461,8 +3462,135 @@ int main() {
         assert(WIFEXITED(guard_status) && WEXITSTATUS(guard_status) == (128 + SIGTRAP));
         assert(guard_log.find("TrapGuard") != std::string::npos);
 
+        // 4. Null-page SIGSEGV continuation, retq unwind & 64-repeat guard
+        // Case C: Real CPU null-call + null-deref resume cleanly under SetGuestTrapContinuationEnabled(true)
+        std::fflush(nullptr);
+        int segv_ok_pipe[2]{-1, -1};
+        assert(::pipe(segv_ok_pipe) == 0);
+        const pid_t segv_ok_pid = ::fork();
+        assert(segv_ok_pid >= 0);
+        if (segv_ok_pid == 0) {
+            ::close(segv_ok_pipe[0]);
+            ::dup2(segv_ok_pipe[1], STDERR_FILENO);
+            ::close(segv_ok_pipe[1]);
+            void* mem = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) ::_exit(202);
+            auto* base = static_cast<uint8_t*>(mem);
+            // Stub 1 at +0: xor eax, eax; call rax; mov eax, 21; ret
+            const uint8_t stub1[10] = {0x31U, 0xC0U, 0xFFU, 0xD0U, 0xB8U, 0x15U, 0x00U, 0x00U, 0x00U, 0xC3U};
+            // Stub 2 at +64: xor eax, eax; mov (%rax), %eax; add eax, 34; ret
+            const uint8_t stub2[8]  = {0x31U, 0xC0U, 0x8BU, 0x00U, 0x83U, 0xC0U, 0x22U, 0xC3U};
+            std::memcpy(base, stub1, sizeof(stub1));
+            std::memcpy(base + 64, stub2, sizeof(stub2));
+
+            scarlett::cpu::SetGuestTrapContinuationEnabled(true);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            const int r1 = reinterpret_cast<int (*)()>(base)();
+            const int r2 = reinterpret_cast<int (*)()>(base + 64)();
+            scarlett::cpu::UninstallGuestFaultHandlers();
+            scarlett::cpu::SetGuestTrapContinuationEnabled(false);
+            ::munmap(mem, 4096U);
+            ::_exit((r1 == 21 && r2 == 34) ? 55 : 203);
+        }
+        ::close(segv_ok_pipe[1]);
+        std::string segv_ok_log;
+        {
+            char chunk[256]{};
+            for (;;) {
+                const ssize_t n = ::read(segv_ok_pipe[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                segv_ok_log.append(chunk, static_cast<size_t>(n));
+            }
+        }
+        ::close(segv_ok_pipe[0]);
+        int segv_ok_status = 0;
+        assert(::waitpid(segv_ok_pid, &segv_ok_status, 0) == segv_ok_pid);
+        assert(WIFEXITED(segv_ok_status) && WEXITSTATUS(segv_ok_status) == 55);
+        assert(segv_ok_log.find("[GUEST_SEGV_SKIP]") != std::string::npos);
+
+        // Case D: retq (0xC3) stack-unwind path pops [RSP] into RIP and sets RAX = 0
+        std::fflush(nullptr);
+        int retq_pipe[2]{-1, -1};
+        assert(::pipe(retq_pipe) == 0);
+        const pid_t retq_pid = ::fork();
+        assert(retq_pid >= 0);
+        if (retq_pid == 0) {
+            ::close(retq_pipe[0]);
+            ::dup2(retq_pipe[1], STDERR_FILENO);
+            ::close(retq_pipe[1]);
+            ::setenv("SCARLETT_CONTINUE_ON_SEGV", "1", 1);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            struct sigaction cur_sa{};
+            if (::sigaction(SIGSEGV, nullptr, &cur_sa) != 0 || !cur_sa.sa_sigaction) ::_exit(204);
+            uint8_t retq_insn = 0xC3U;
+            uint64_t fake_stack[2] = {0x020001801234ULL, 0ULL};
+            siginfo_t fake_si{};
+            fake_si.si_signo = SIGSEGV;
+            fake_si.si_code  = SEGV_MAPERR;
+            fake_si.si_addr  = nullptr;
+            ucontext_t fake_uc{};
+            fake_uc.uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(reinterpret_cast<uintptr_t>(&retq_insn));
+            fake_uc.uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(reinterpret_cast<uintptr_t>(&fake_stack[0]));
+            fake_uc.uc_mcontext.gregs[REG_RAX] = 99;
+            cur_sa.sa_sigaction(SIGSEGV, &fake_si, &fake_uc);
+            const bool ok =
+                static_cast<uint64_t>(fake_uc.uc_mcontext.gregs[REG_RIP]) == 0x020001801234ULL &&
+                static_cast<uint64_t>(fake_uc.uc_mcontext.gregs[REG_RSP]) ==
+                    reinterpret_cast<uintptr_t>(&fake_stack[1]) &&
+                fake_uc.uc_mcontext.gregs[REG_RAX] == 0;
+            scarlett::cpu::UninstallGuestFaultHandlers();
+            ::_exit(ok ? 0 : 205);
+        }
+        ::close(retq_pipe[1]);
+        {
+            char chunk[256]{};
+            while (::read(retq_pipe[0], chunk, sizeof(chunk)) > 0) {}
+        }
+        ::close(retq_pipe[0]);
+        int retq_status = 0;
+        assert(::waitpid(retq_pid, &retq_status, 0) == retq_pid);
+        assert(WIFEXITED(retq_status) && WEXITSTATUS(retq_status) == 0);
+
+        // Case E: >64 SIGSEGV hits at identical RIP triggers SegvGuard and exits 128 + SIGSEGV
+        std::fflush(nullptr);
+        int segv_guard_pipe[2]{-1, -1};
+        assert(::pipe(segv_guard_pipe) == 0);
+        const pid_t segv_guard_pid = ::fork();
+        assert(segv_guard_pid >= 0);
+        if (segv_guard_pid == 0) {
+            ::close(segv_guard_pipe[0]);
+            ::dup2(segv_guard_pipe[1], STDERR_FILENO);
+            ::close(segv_guard_pipe[1]);
+            void* loop_mem = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (loop_mem == MAP_FAILED) ::_exit(206);
+            // xor eax, eax; mov (%rax), %eax; jmp $-4 (loops to mov (%rax), %eax)
+            const uint8_t loop_code[6] = {0x31U, 0xC0U, 0x8BU, 0x00U, 0xEBU, 0xFCU};
+            std::memcpy(loop_mem, loop_code, sizeof(loop_code));
+            ::setenv("SCARLETT_CONTINUE_ON_SEGV", "1", 1);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            reinterpret_cast<void (*)()>(loop_mem)();
+            ::_exit(0);
+        }
+        ::close(segv_guard_pipe[1]);
+        std::string segv_guard_log;
+        {
+            char chunk[512]{};
+            for (;;) {
+                const ssize_t n = ::read(segv_guard_pipe[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                segv_guard_log.append(chunk, static_cast<size_t>(n));
+            }
+        }
+        ::close(segv_guard_pipe[0]);
+        int segv_guard_status = 0;
+        assert(::waitpid(segv_guard_pid, &segv_guard_status, 0) == segv_guard_pid);
+        assert(WIFEXITED(segv_guard_status) && WEXITSTATUS(segv_guard_status) == (128 + SIGSEGV));
+        assert(segv_guard_log.find("SegvGuard") != std::string::npos);
+
         std::fprintf(stdout,
-                     "[TEST] Stage 27 64GB-CommitCap, QueryApiImpl StringBuf (CapMB=65536, Id='%s', Used=%zu) & SIGTRAP Resume/Guard Verified.\n\n",
+                     "[TEST] Stage 27 64GB-CommitCap, QueryApiImpl StringBuf (CapMB=65536, Id='%s', Used=%zu) & SIGTRAP/SIGSEGV Resume/Guard Verified.\n\n",
                      id_buf, id_used);
     }
 

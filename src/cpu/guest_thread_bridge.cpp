@@ -1935,8 +1935,11 @@ std::atomic<uint64_t>     g_guest_img_base{0ULL};
 std::atomic<uint64_t>     g_guest_img_size{0ULL};
 std::atomic<bool>         g_guest_trap_continue{false};
 std::atomic<bool>         g_env_trap_continue{false};
+std::atomic<bool>         g_env_segv_continue{false};
 std::atomic<uint64_t>     g_last_trap_rip{0ULL};
 std::atomic<uint32_t>     g_last_trap_hits{0U};
+std::atomic<uint64_t>     g_last_segv_rip{0ULL};
+std::atomic<uint32_t>     g_last_segv_hits{0U};
 std::mutex                g_fault_sig_mtx;
 uint32_t                  g_fault_handler_depth = 0U;
 struct sigaction          g_prev_sigsegv{};
@@ -1944,11 +1947,148 @@ struct sigaction          g_prev_sigill{};
 struct sigaction          g_prev_sigtrap{};
 
 constexpr uint32_t kMaxConsecutiveTrapsSameRip = 64U;
+constexpr size_t   kSegvCountSlots = 32U;
+
+struct SegvFaultCountSlot {
+    std::atomic<uint64_t> rip{0ULL};
+    std::atomic<uint32_t> hits{0U};
+};
+
+SegvFaultCountSlot g_segv_rip_counts[kSegvCountSlots]{};
+
+void ResetFaultContinuationCounters() noexcept {
+    g_last_trap_rip.store(0ULL, std::memory_order_release);
+    g_last_trap_hits.store(0U, std::memory_order_release);
+    g_last_segv_rip.store(0ULL, std::memory_order_release);
+    g_last_segv_hits.store(0U, std::memory_order_release);
+    for (size_t i = 0U; i < kSegvCountSlots; ++i) {
+        g_segv_rip_counts[i].rip.store(0ULL, std::memory_order_release);
+        g_segv_rip_counts[i].hits.store(0U, std::memory_order_release);
+    }
+}
+
+uint32_t IncrementSegvRipHits(uint64_t rip) noexcept {
+    for (size_t i = 0U; i < kSegvCountSlots; ++i) {
+        const uint64_t cur = g_segv_rip_counts[i].rip.load(std::memory_order_acquire);
+        if (cur == rip) {
+            return g_segv_rip_counts[i].hits.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+        }
+        uint64_t expected = 0ULL;
+        if (cur == 0ULL &&
+            g_segv_rip_counts[i].rip.compare_exchange_strong(expected, rip, std::memory_order_acq_rel)) {
+            return g_segv_rip_counts[i].hits.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+        }
+    }
+    const uint64_t prev_rip = g_last_segv_rip.exchange(rip, std::memory_order_acq_rel);
+    if (prev_rip == rip) {
+        return g_last_segv_hits.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+    }
+    g_last_segv_hits.store(1U, std::memory_order_release);
+    return 1U;
+}
 
 bool IsTrapContinuationEnabled() noexcept {
     return g_guest_trap_continue.load(std::memory_order_acquire) ||
            g_env_trap_continue.load(std::memory_order_acquire);
 }
+
+bool IsSegvContinuationEnabled() noexcept {
+    return g_guest_trap_continue.load(std::memory_order_acquire) ||
+           g_env_segv_continue.load(std::memory_order_acquire);
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+size_t ComputeX64InsnLength(const uint8_t* p) noexcept {
+    if (!p) return 1U;
+    size_t i = 0U;
+    bool has_66 = false;
+    bool has_67 = false;
+    while (i < 4U) {
+        const uint8_t b = p[i];
+        if (b == 0x66U) {
+            has_66 = true;
+            ++i;
+        } else if (b == 0x67U) {
+            has_67 = true;
+            ++i;
+        } else if (b == 0xF0U || b == 0xF2U || b == 0xF3U ||
+                   b == 0x26U || b == 0x2EU || b == 0x36U || b == 0x3EU ||
+                   b == 0x64U || b == 0x65U) {
+            ++i;
+        } else {
+            break;
+        }
+    }
+    if (i < 14U && (p[i] & 0xF0U) == 0x40U) {
+        ++i; // REX prefix
+    }
+    if (i >= 15U) return 1U;
+
+    const uint8_t op = p[i++];
+    bool has_modrm = false;
+    size_t imm_bytes = 0U;
+
+    if (op == 0x0FU) {
+        if (i >= 15U) return 1U;
+        const uint8_t op2 = p[i++];
+        if ((op2 >= 0x10U && op2 <= 0x1FU) || (op2 >= 0x28U && op2 <= 0x2FU) ||
+            (op2 >= 0x40U && op2 <= 0x7FU) || (op2 >= 0xA3U && op2 <= 0xC7U)) {
+            has_modrm = true;
+            if (op2 == 0xA4U || op2 == 0xACU || op2 == 0xBAU ||
+                op2 == 0xC2U || (op2 >= 0xC4U && op2 <= 0xC6U) ||
+                (op2 >= 0x70U && op2 <= 0x73U)) {
+                imm_bytes = 1U;
+            }
+        } else {
+            return 1U;
+        }
+    } else if (((op <= 0x3BU) && ((op & 0x07U) < 4U)) ||
+               op == 0x63U || op == 0x69U || op == 0x6BU ||
+               (op >= 0x80U && op <= 0x8FU) ||
+               op == 0xC0U || op == 0xC1U || op == 0xC6U || op == 0xC7U ||
+               (op >= 0xD0U && op <= 0xD3U) ||
+               op == 0xF6U || op == 0xF7U || op == 0xFEU || op == 0xFFU) {
+        has_modrm = true;
+        if (op == 0x6BU || op == 0x80U || op == 0x83U ||
+            op == 0xC0U || op == 0xC1U || op == 0xC6U) {
+            imm_bytes = 1U;
+        } else if (op == 0x69U || op == 0x81U || op == 0xC7U) {
+            imm_bytes = has_66 ? 2U : 4U;
+        }
+    } else if (op >= 0xA0U && op <= 0xA3U) {
+        return i + (has_67 ? 4U : 8U);
+    } else if (op >= 0xA4U && op <= 0xAFU) {
+        return i;
+    } else {
+        return 1U;
+    }
+
+    if (has_modrm) {
+        if (i >= 15U) return 1U;
+        const uint8_t modrm = p[i++];
+        if (op == 0xF6U && (((modrm >> 3U) & 7U) <= 1U)) imm_bytes = 1U;
+        if (op == 0xF7U && (((modrm >> 3U) & 7U) <= 1U)) imm_bytes = has_66 ? 2U : 4U;
+        const uint8_t mod = (modrm >> 6U) & 3U;
+        const uint8_t rm  = modrm & 7U;
+        if (mod != 3U) {
+            uint8_t base = rm;
+            if (rm == 4U) {
+                if (i >= 15U) return 1U;
+                base = p[i++] & 7U;
+            }
+            if (mod == 0U && ((rm == 5U) || (rm == 4U && base == 5U))) {
+                i += 4U;
+            } else if (mod == 1U) {
+                i += 1U;
+            } else if (mod == 2U) {
+                i += 4U;
+            }
+        }
+    }
+    i += imm_bytes;
+    return (i >= 1U && i <= 15U) ? i : 1U;
+}
+#endif
 
 void SafeWriteStr(const char* s) noexcept {
     if (!s) return;
@@ -2006,6 +2146,7 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
 #endif
 
     uint32_t consecutive_same_rip_hits = 0U;
+    uint32_t segv_rip_hits = 0U;
     if (sig == SIGTRAP && resume_rip != 0ULL && IsTrapContinuationEnabled()) {
         const uint64_t prev_rip = g_last_trap_rip.exchange(rip, std::memory_order_acq_rel);
         if (prev_rip == rip) {
@@ -2037,6 +2178,46 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
             }
 #endif
         }
+    } else if (sig == SIGSEGV && fault_addr < 0x10000ULL && (!info || info->si_code > 0) &&
+               IsSegvContinuationEnabled()) {
+        segv_rip_hits = IncrementSegvRipHits(rip);
+        if (segv_rip_hits <= kMaxConsecutiveTrapsSameRip) {
+            if (segv_rip_hits <= 4U || (segv_rip_hits & (segv_rip_hits - 1U)) == 0U) {
+                SafeWriteStr("[GUEST_SEGV_SKIP] Fault at RIP=");
+                SafeWriteHex64(rip);
+                if (img_base != 0ULL && rip >= img_base && (img_size == 0ULL || rip < img_base + img_size)) {
+                    SafeWriteStr(" (RVA +");
+                    SafeWriteHex64(rip - img_base);
+                    SafeWriteStr(")");
+                }
+                SafeWriteStr(", addr="); SafeWriteHex64(fault_addr);
+                SafeWriteStr(", RAX=");  SafeWriteHex64(rax);
+                SafeWriteStr(", RCX=");  SafeWriteHex64(rcx);
+                SafeWriteStr(", RDX=");  SafeWriteHex64(rdx);
+                SafeWriteStr("\n");
+            }
+#if defined(__linux__) && defined(__x86_64__)
+            if (uc) {
+                if (rip < 0x10000ULL || *reinterpret_cast<const uint8_t*>(rip) == 0xC3U) {
+                    if (rsp >= 0x10000ULL && rsp <= 0x00007FFFFFFFFFF8ULL) {
+                        uint64_t ret_ip = 0ULL;
+                        std::memcpy(&ret_ip, reinterpret_cast<const void*>(rsp), sizeof(ret_ip));
+                        if (ret_ip >= 0x10000ULL && ret_ip <= 0x00007FFFFFFFFFFFULL) {
+                            uc->uc_mcontext.gregs[REG_RSP] = static_cast<greg_t>(rsp + 8ULL);
+                            uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(ret_ip);
+                            uc->uc_mcontext.gregs[REG_RAX] = 0;
+                            return;
+                        }
+                    }
+                } else {
+                    const size_t insn_len = ComputeX64InsnLength(reinterpret_cast<const uint8_t*>(rip));
+                    uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(rip + insn_len);
+                    uc->uc_mcontext.gregs[REG_RAX] = 0;
+                    return;
+                }
+            }
+#endif
+        }
     }
 
     SafeWriteStr("\n================ [GUEST FAULT DIAGNOSTIC] ================\n");
@@ -2048,6 +2229,9 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
 
     if (sig == SIGTRAP && consecutive_same_rip_hits > kMaxConsecutiveTrapsSameRip) {
         SafeWriteStr("TrapGuard  : Aborting after >64 consecutive SIGTRAP hits at identical RIP.\n");
+    }
+    if (sig == SIGSEGV && segv_rip_hits > kMaxConsecutiveTrapsSameRip) {
+        SafeWriteStr("SegvGuard  : Aborting after >64 SIGSEGV hits at identical RIP.\n");
     }
 
     SafeWriteStr("ImageBase  : "); SafeWriteHex64(img_base); SafeWriteStr("\n");
@@ -2090,8 +2274,7 @@ void SetActiveGuestImageBase(uint64_t image_base, uint64_t image_size) noexcept 
 
 void SetGuestTrapContinuationEnabled(bool enabled) noexcept {
     g_guest_trap_continue.store(enabled, std::memory_order_release);
-    g_last_trap_rip.store(0ULL, std::memory_order_release);
-    g_last_trap_hits.store(0U, std::memory_order_release);
+    ResetFaultContinuationCounters();
 }
 
 void RecordRecentHleCall(std::string_view dll_name, std::string_view symbol_name, bool is_stub) noexcept {
@@ -2117,22 +2300,24 @@ void InstallGuestFaultHandlers() noexcept {
     const char* env_trap = std::getenv("SCARLETT_CONTINUE_ON_TRAP");
     g_env_trap_continue.store(env_trap && env_trap[0] == '1' && env_trap[1] == '\0',
                               std::memory_order_release);
+    const char* env_segv = std::getenv("SCARLETT_CONTINUE_ON_SEGV");
+    g_env_segv_continue.store(env_segv && env_segv[0] == '1' && env_segv[1] == '\0',
+                              std::memory_order_release);
     if (g_fault_handler_depth == 0U) {
-        g_last_trap_rip.store(0ULL, std::memory_order_release);
-        g_last_trap_hits.store(0U, std::memory_order_release);
+        ResetFaultContinuationCounters();
+
+        struct sigaction sa_resumable{};
+        sigemptyset(&sa_resumable.sa_mask);
+        sa_resumable.sa_sigaction = &GuestFaultSignalHandler;
+        sa_resumable.sa_flags     = SA_SIGINFO | SA_RESTART;
+        (void)::sigaction(SIGSEGV, &sa_resumable, &g_prev_sigsegv);
+        (void)::sigaction(SIGTRAP, &sa_resumable, &g_prev_sigtrap);
 
         struct sigaction sa_fatal{};
         sigemptyset(&sa_fatal.sa_mask);
         sa_fatal.sa_sigaction = &GuestFaultSignalHandler;
         sa_fatal.sa_flags     = SA_SIGINFO | SA_RESETHAND;
-        (void)::sigaction(SIGSEGV, &sa_fatal, &g_prev_sigsegv);
         (void)::sigaction(SIGILL, &sa_fatal, &g_prev_sigill);
-
-        struct sigaction sa_trap{};
-        sigemptyset(&sa_trap.sa_mask);
-        sa_trap.sa_sigaction = &GuestFaultSignalHandler;
-        sa_trap.sa_flags     = SA_SIGINFO | SA_RESTART;
-        (void)::sigaction(SIGTRAP, &sa_trap, &g_prev_sigtrap);
     }
     ++g_fault_handler_depth;
 }
@@ -2143,8 +2328,8 @@ void UninstallGuestFaultHandlers() noexcept {
     --g_fault_handler_depth;
     if (g_fault_handler_depth == 0U) {
         g_env_trap_continue.store(false, std::memory_order_release);
-        g_last_trap_rip.store(0ULL, std::memory_order_release);
-        g_last_trap_hits.store(0U, std::memory_order_release);
+        g_env_segv_continue.store(false, std::memory_order_release);
+        ResetFaultContinuationCounters();
         (void)::sigaction(SIGSEGV, &g_prev_sigsegv, nullptr);
         (void)::sigaction(SIGILL, &g_prev_sigill, nullptr);
         (void)::sigaction(SIGTRAP, &g_prev_sigtrap, nullptr);
