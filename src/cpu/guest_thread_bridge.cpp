@@ -1944,8 +1944,8 @@ std::atomic<bool>         g_env_trap_continue{false};
 std::atomic<bool>         g_env_segv_continue{false};
 std::atomic<uint64_t>     g_last_trap_rip{0ULL};
 std::atomic<uint32_t>     g_last_trap_hits{0U};
-std::atomic<uint64_t>     g_last_segv_rip{0ULL};
-std::atomic<uint32_t>     g_last_segv_hits{0U};
+std::atomic<uint32_t>     g_total_segv_skips{0U};
+std::atomic<uint64_t>     g_fault_reset_gen{1ULL};
 std::mutex                g_fault_sig_mtx;
 uint32_t                  g_fault_handler_depth = 0U;
 struct sigaction          g_prev_sigsegv{};
@@ -1953,44 +1953,86 @@ struct sigaction          g_prev_sigill{};
 struct sigaction          g_prev_sigtrap{};
 
 constexpr uint32_t kMaxConsecutiveTrapsSameRip = 64U;
-constexpr size_t   kSegvCountSlots = 32U;
+constexpr size_t   kThreadSegvRingSize         = 16U;
+constexpr uint32_t kMaxThreadRingSameRipHits   = 8U;
+constexpr uint32_t kMaxTotalSegvSkips          = 256U;
+constexpr size_t   kUniqueLogSlots             = 32U;
 
-struct SegvFaultCountSlot {
-    std::atomic<uint64_t> rip{0ULL};
-    std::atomic<uint32_t> hits{0U};
-};
+std::atomic<uint64_t> g_logged_segv_rips[kUniqueLogSlots]{};
+std::atomic<bool>     g_segv_suppressed_logged{false};
+std::atomic<uint64_t> g_logged_trap_rips[kUniqueLogSlots]{};
+std::atomic<bool>     g_trap_suppressed_logged{false};
 
-SegvFaultCountSlot g_segv_rip_counts[kSegvCountSlots]{};
+thread_local uint64_t tl_segv_rip_ring[kThreadSegvRingSize]{};
+thread_local uint32_t tl_segv_rip_ring_idx = 0U;
+thread_local uint64_t tl_segv_rip_ring_gen = 0ULL;
 
 void ResetFaultContinuationCounters() noexcept {
     g_last_trap_rip.store(0ULL, std::memory_order_release);
     g_last_trap_hits.store(0U, std::memory_order_release);
-    g_last_segv_rip.store(0ULL, std::memory_order_release);
-    g_last_segv_hits.store(0U, std::memory_order_release);
-    for (size_t i = 0U; i < kSegvCountSlots; ++i) {
-        g_segv_rip_counts[i].rip.store(0ULL, std::memory_order_release);
-        g_segv_rip_counts[i].hits.store(0U, std::memory_order_release);
+    g_total_segv_skips.store(0U, std::memory_order_release);
+    g_segv_suppressed_logged.store(false, std::memory_order_release);
+    g_trap_suppressed_logged.store(false, std::memory_order_release);
+    for (size_t i = 0U; i < kUniqueLogSlots; ++i) {
+        g_logged_segv_rips[i].store(0ULL, std::memory_order_release);
+        g_logged_trap_rips[i].store(0ULL, std::memory_order_release);
     }
+    g_fault_reset_gen.fetch_add(1ULL, std::memory_order_acq_rel);
 }
 
-uint32_t IncrementSegvRipHits(uint64_t rip) noexcept {
-    for (size_t i = 0U; i < kSegvCountSlots; ++i) {
-        const uint64_t cur = g_segv_rip_counts[i].rip.load(std::memory_order_acquire);
-        if (cur == rip) {
-            return g_segv_rip_counts[i].hits.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+uint32_t RecordThreadSegvRipAndCount(uint64_t rip) noexcept {
+    const uint64_t key = (rip == 0ULL) ? 0xFFFFFFFFFFFFFFFFULL : rip;
+    const uint64_t gen = g_fault_reset_gen.load(std::memory_order_acquire);
+    if (tl_segv_rip_ring_gen != gen) {
+        for (size_t i = 0U; i < kThreadSegvRingSize; ++i) {
+            tl_segv_rip_ring[i] = 0ULL;
+        }
+        tl_segv_rip_ring_idx = 0U;
+        tl_segv_rip_ring_gen = gen;
+    }
+    tl_segv_rip_ring[tl_segv_rip_ring_idx % kThreadSegvRingSize] = key;
+    tl_segv_rip_ring_idx = (tl_segv_rip_ring_idx + 1U) % static_cast<uint32_t>(kThreadSegvRingSize);
+
+    uint32_t count = 0U;
+    for (size_t i = 0U; i < kThreadSegvRingSize; ++i) {
+        if (tl_segv_rip_ring[i] == key) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+enum class LogDecision : uint8_t {
+    Silent = 0,
+    PrintRip,
+    PrintSuppressed
+};
+
+LogDecision TryMarkUniqueRipLogged(
+    std::atomic<uint64_t>* table,
+    size_t cap,
+    uint64_t rip,
+    std::atomic<bool>& suppressed_logged) noexcept {
+    const uint64_t key = (rip == 0ULL) ? 0xFFFFFFFFFFFFFFFFULL : rip;
+    for (size_t i = 0U; i < cap; ++i) {
+        const uint64_t cur = table[i].load(std::memory_order_acquire);
+        if (cur == key) {
+            return LogDecision::Silent;
         }
         uint64_t expected = 0ULL;
-        if (cur == 0ULL &&
-            g_segv_rip_counts[i].rip.compare_exchange_strong(expected, rip, std::memory_order_acq_rel)) {
-            return g_segv_rip_counts[i].hits.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+        if (cur == 0ULL) {
+            if (table[i].compare_exchange_strong(expected, key, std::memory_order_acq_rel)) {
+                return LogDecision::PrintRip;
+            }
+            if (expected == key) {
+                return LogDecision::Silent;
+            }
         }
     }
-    const uint64_t prev_rip = g_last_segv_rip.exchange(rip, std::memory_order_acq_rel);
-    if (prev_rip == rip) {
-        return g_last_segv_hits.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+    if (!suppressed_logged.exchange(true, std::memory_order_acq_rel)) {
+        return LogDecision::PrintSuppressed;
     }
-    g_last_segv_hits.store(1U, std::memory_order_release);
-    return 1U;
+    return LogDecision::Silent;
 }
 
 bool IsTrapContinuationEnabled() noexcept {
@@ -2100,7 +2142,19 @@ bool IsValidExecutableReturnTarget(uint64_t ret) noexcept {
     return (ret >= 0x020100000000ULL && ret < 0x020120000000ULL);
 }
 
-size_t ComputeX64InsnLength(const uint8_t* p, size_t max_bytes) noexcept {
+size_t VexEvexImmBytes(uint8_t map_select, uint8_t opcode) noexcept {
+    if (map_select == 3U) { // 0F 3A map
+        return 1U;
+    }
+    if (map_select == 1U &&
+        (opcode == 0xC2U || (opcode >= 0xC4U && opcode <= 0xC6U) ||
+         (opcode >= 0x70U && opcode <= 0x73U))) {
+        return 1U;
+    }
+    return 0U;
+}
+
+size_t DecodeX64InsnLength(const uint8_t* p, size_t max_bytes) noexcept {
     if (!p || max_bytes == 0U) return 1U;
     const size_t limit = (max_bytes < 15U) ? max_bytes : 15U;
     size_t i = 0U;
@@ -2122,56 +2176,88 @@ size_t ComputeX64InsnLength(const uint8_t* p, size_t max_bytes) noexcept {
             break;
         }
     }
-    if (i < limit && (p[i] & 0xF0U) == 0x40U) {
-        ++i; // REX prefix
-    }
     if (i >= limit) return 1U;
 
-    const uint8_t op = p[i++];
+    const uint8_t lead = p[i];
+    uint8_t op = 0U;
+    bool is_vex_evex = false;
     bool has_modrm = false;
     size_t imm_bytes = 0U;
 
-    if (op == 0x0FU) {
-        if (i >= limit) return 1U;
-        const uint8_t op2 = p[i++];
-        if ((op2 >= 0x10U && op2 <= 0x1FU) || (op2 >= 0x28U && op2 <= 0x2FU) ||
-            (op2 >= 0x40U && op2 <= 0x7FU) || (op2 >= 0xA3U && op2 <= 0xC7U)) {
-            has_modrm = true;
-            if (op2 == 0xA4U || op2 == 0xACU || op2 == 0xBAU ||
-                op2 == 0xC2U || (op2 >= 0xC4U && op2 <= 0xC6U) ||
-                (op2 >= 0x70U && op2 <= 0x73U)) {
-                imm_bytes = 1U;
+    if (lead == 0xC5U) {
+        // 2-byte VEX: C5 <p1> <opcode> [ModR/M...]
+        if (i + 3U > limit) return 1U;
+        ++i; // 0xC5
+        ++i; // VEX byte 1
+        op = p[i++];
+        is_vex_evex = true;
+        has_modrm   = true;
+        imm_bytes   = VexEvexImmBytes(1U, op);
+    } else if (lead == 0xC4U) {
+        // 3-byte VEX: C4 <p1> <p2> <opcode> [ModR/M...]
+        if (i + 4U > limit) return 1U;
+        ++i; // 0xC4
+        const uint8_t p1 = p[i++];
+        ++i; // p2
+        op = p[i++];
+        is_vex_evex = true;
+        has_modrm   = true;
+        imm_bytes   = VexEvexImmBytes(p1 & 0x1FU, op);
+    } else if (lead == 0x62U) {
+        // 4-byte EVEX: 62 <p0> <p1> <p2> <opcode> [ModR/M...]
+        if (i + 5U > limit) return 1U;
+        ++i; // 0x62
+        const uint8_t p0 = p[i++];
+        ++i; // p1
+        ++i; // p2
+        op = p[i++];
+        is_vex_evex = true;
+        has_modrm   = true;
+        imm_bytes   = VexEvexImmBytes(p0 & 0x07U, op);
+    } else {
+        if ((lead & 0xF0U) == 0x40U) {
+            ++i; // REX prefix
+            if (i >= limit) return 1U;
+        }
+        op = p[i++];
+        if (op == 0x0FU) {
+            if (i >= limit) return 1U;
+            const uint8_t op2 = p[i++];
+            if ((op2 >= 0x10U && op2 <= 0x1FU) || (op2 >= 0x28U && op2 <= 0x2FU) ||
+                (op2 >= 0x40U && op2 <= 0x7FU) || (op2 >= 0xA3U && op2 <= 0xC7U)) {
+                has_modrm = true;
+                imm_bytes = VexEvexImmBytes(1U, op2);
+            } else {
+                return 1U;
             }
+        } else if (((op <= 0x3BU) && ((op & 0x07U) < 4U)) ||
+                   op == 0x63U || op == 0x69U || op == 0x6BU ||
+                   (op >= 0x80U && op <= 0x8FU) ||
+                   op == 0xC0U || op == 0xC1U || op == 0xC6U || op == 0xC7U ||
+                   (op >= 0xD0U && op <= 0xD3U) ||
+                   op == 0xF6U || op == 0xF7U || op == 0xFEU || op == 0xFFU) {
+            has_modrm = true;
+            if (op == 0x6BU || op == 0x80U || op == 0x83U ||
+                op == 0xC0U || op == 0xC1U || op == 0xC6U) {
+                imm_bytes = 1U;
+            } else if (op == 0x69U || op == 0x81U || op == 0xC7U) {
+                imm_bytes = has_66 ? 2U : 4U;
+            }
+        } else if (op >= 0xA0U && op <= 0xA3U) {
+            const size_t total = i + (has_67 ? 4U : 8U);
+            return (total <= limit) ? total : 1U;
+        } else if (op >= 0xA4U && op <= 0xAFU) {
+            return i;
         } else {
             return 1U;
         }
-    } else if (((op <= 0x3BU) && ((op & 0x07U) < 4U)) ||
-               op == 0x63U || op == 0x69U || op == 0x6BU ||
-               (op >= 0x80U && op <= 0x8FU) ||
-               op == 0xC0U || op == 0xC1U || op == 0xC6U || op == 0xC7U ||
-               (op >= 0xD0U && op <= 0xD3U) ||
-               op == 0xF6U || op == 0xF7U || op == 0xFEU || op == 0xFFU) {
-        has_modrm = true;
-        if (op == 0x6BU || op == 0x80U || op == 0x83U ||
-            op == 0xC0U || op == 0xC1U || op == 0xC6U) {
-            imm_bytes = 1U;
-        } else if (op == 0x69U || op == 0x81U || op == 0xC7U) {
-            imm_bytes = has_66 ? 2U : 4U;
-        }
-    } else if (op >= 0xA0U && op <= 0xA3U) {
-        const size_t total = i + (has_67 ? 4U : 8U);
-        return (total <= limit) ? total : 1U;
-    } else if (op >= 0xA4U && op <= 0xAFU) {
-        return i;
-    } else {
-        return 1U;
     }
 
     if (has_modrm) {
         if (i >= limit) return 1U;
         const uint8_t modrm = p[i++];
-        if (op == 0xF6U && (((modrm >> 3U) & 7U) <= 1U)) imm_bytes = 1U;
-        if (op == 0xF7U && (((modrm >> 3U) & 7U) <= 1U)) imm_bytes = has_66 ? 2U : 4U;
+        if (!is_vex_evex && op == 0xF6U && (((modrm >> 3U) & 7U) <= 1U)) imm_bytes = 1U;
+        if (!is_vex_evex && op == 0xF7U && (((modrm >> 3U) & 7U) <= 1U)) imm_bytes = has_66 ? 2U : 4U;
         const uint8_t mod = (modrm >> 6U) & 3U;
         const uint8_t rm  = modrm & 7U;
         if (mod != 3U) {
@@ -2250,7 +2336,8 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
 #endif
 
     uint32_t consecutive_same_rip_hits = 0U;
-    uint32_t segv_rip_hits = 0U;
+    uint32_t segv_ring_hits = 0U;
+    uint32_t segv_total_skips = 0U;
     bool segv_unwind_failed = false;
     const bool is_null_page_fault = (fault_addr < 0x100000ULL) && (!info || info->si_code > 0);
     const bool is_nonexec_rip_fault =
@@ -2287,8 +2374,9 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
                 }
             }
 #endif
-            const uint32_t hits = consecutive_same_rip_hits;
-            if (hits <= 4U || (hits & (hits - 1U)) == 0U) {
+            const LogDecision trap_log = TryMarkUniqueRipLogged(
+                g_logged_trap_rips, kUniqueLogSlots, rip, g_trap_suppressed_logged);
+            if (trap_log == LogDecision::PrintRip) {
                 SafeWriteStr("[GUEST_TRAP] Resuming past int3 at RIP=");
                 SafeWriteHex64(rip);
                 if (img_base != 0ULL && rip >= img_base && (img_size == 0ULL || rip < img_base + img_size)) {
@@ -2300,6 +2388,8 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
                 SafeWriteStr(", RCX="); SafeWriteHex64(rcx);
                 SafeWriteStr(", RDX="); SafeWriteHex64(rdx);
                 SafeWriteStr("\n");
+            } else if (trap_log == LogDecision::PrintSuppressed) {
+                SafeWriteStr("[GUEST_TRAP] (further skip logs suppressed)\n");
             }
 #if defined(__linux__) && defined(__x86_64__)
             if (uc) {
@@ -2310,9 +2400,12 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
         }
     } else if (sig == SIGSEGV && (is_null_page_fault || is_nonexec_rip_fault) &&
                IsSegvContinuationEnabled()) {
-        segv_rip_hits = IncrementSegvRipHits(rip);
-        if (segv_rip_hits <= kMaxConsecutiveTrapsSameRip) {
-            if (segv_rip_hits <= 4U || (segv_rip_hits & (segv_rip_hits - 1U)) == 0U) {
+        segv_ring_hits   = RecordThreadSegvRipAndCount(rip);
+        segv_total_skips = g_total_segv_skips.fetch_add(1U, std::memory_order_acq_rel) + 1U;
+        if (segv_ring_hits < kMaxThreadRingSameRipHits && segv_total_skips <= kMaxTotalSegvSkips) {
+            const LogDecision segv_log = TryMarkUniqueRipLogged(
+                g_logged_segv_rips, kUniqueLogSlots, rip, g_segv_suppressed_logged);
+            if (segv_log == LogDecision::PrintRip) {
                 SafeWriteStr("[GUEST_SEGV_SKIP] Fault at RIP=");
                 SafeWriteHex64(rip);
                 if (img_base != 0ULL && rip >= img_base && (img_size == 0ULL || rip < img_base + img_size)) {
@@ -2325,6 +2418,8 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
                 SafeWriteStr(", RCX=");  SafeWriteHex64(rcx);
                 SafeWriteStr(", RDX=");  SafeWriteHex64(rdx);
                 SafeWriteStr("\n");
+            } else if (segv_log == LogDecision::PrintSuppressed) {
+                SafeWriteStr("[GUEST_SEGV_SKIP] (further skip logs suppressed)\n");
             }
 #if defined(__linux__) && defined(__x86_64__)
             if (uc) {
@@ -2370,7 +2465,7 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
                         (page_rem >= 15ULL || IsMappedAddressRange(rip + page_rem, 1U))
                             ? 15U
                             : static_cast<size_t>(page_rem);
-                    const size_t insn_len = ComputeX64InsnLength(reinterpret_cast<const uint8_t*>(rip), max_bytes);
+                    const size_t insn_len = DecodeX64InsnLength(reinterpret_cast<const uint8_t*>(rip), max_bytes);
                     uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(rip + insn_len);
                     uc->uc_mcontext.gregs[REG_RAX] = 0;
                     return;
@@ -2392,8 +2487,9 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
     if (sig == SIGTRAP && consecutive_same_rip_hits > kMaxConsecutiveTrapsSameRip) {
         SafeWriteStr("TrapGuard  : Aborting after >64 consecutive SIGTRAP hits at identical RIP.\n");
     }
-    if (sig == SIGSEGV && segv_rip_hits > kMaxConsecutiveTrapsSameRip) {
-        SafeWriteStr("SegvGuard  : Aborting after >64 SIGSEGV hits at identical RIP.\n");
+    if (sig == SIGSEGV &&
+        (segv_ring_hits >= kMaxThreadRingSameRipHits || segv_total_skips > kMaxTotalSegvSkips)) {
+        SafeWriteStr("SegvGuard  : Aborting after multi-instruction loop (>=8 hits in 16-entry ring) or >256 total SIGSEGV skips.\n");
     }
     if (sig == SIGSEGV && segv_unwind_failed) {
         SafeWriteStr("SegvRecover: Cannot unwind from null-page fault (unmapped/zero RSP or no valid return address).\n");
@@ -2429,6 +2525,16 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
 }
 
 } // namespace
+
+size_t ComputeX64InsnLength(const uint8_t* insn, size_t max_bytes) noexcept {
+#if defined(__linux__) && defined(__x86_64__)
+    return DecodeX64InsnLength(insn, max_bytes);
+#else
+    (void)insn;
+    (void)max_bytes;
+    return 1U;
+#endif
+}
 
 void SetActiveGuestImageBase(uint64_t image_base, uint64_t image_size) noexcept {
     if (image_base != 0ULL) {

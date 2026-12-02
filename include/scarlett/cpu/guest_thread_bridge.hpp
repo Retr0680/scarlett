@@ -137,6 +137,7 @@ void RecordRecentHleCall(std::string_view dll_name, std::string_view symbol_name
 void InstallGuestFaultHandlers() noexcept;
 void UninstallGuestFaultHandlers() noexcept;
 std::vector<std::string> GetRecentHleCallsSnapshot() noexcept;
+size_t ComputeX64InsnLength(const uint8_t* insn, size_t max_bytes = 15U) noexcept;
 
 class GuestThreadContext {
 public:

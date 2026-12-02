@@ -3944,6 +3944,131 @@ int main() {
                      sysid_len, static_cast<unsigned long long>(rt_out1));
     }
 
+    // =========================================================================
+    // STAGE 30: VEX/EVEX Instruction Length Decoding, Loop Ring Guard & Log Cap
+    // =========================================================================
+    {
+        // 1. Direct VEX/EVEX length checks via ComputeX64InsnLength
+        const uint8_t vex2_vmovdqu[5] = {0xC5U, 0xFEU, 0x7FU, 0x41U, 0x20U};
+        assert(scarlett::cpu::ComputeX64InsnLength(vex2_vmovdqu, sizeof(vex2_vmovdqu)) == 5U);
+
+        const uint8_t vex3_vmovdqa[7] = {0xC4U, 0xA1U, 0x79U, 0x7FU, 0x44U, 0x11U, 0x10U};
+        assert(scarlett::cpu::ComputeX64InsnLength(vex3_vmovdqa, sizeof(vex3_vmovdqa)) == 7U);
+
+        const uint8_t evex_vmovdqu64[7] = {0x62U, 0xF1U, 0xFEU, 0x48U, 0x7FU, 0x41U, 0x01U};
+        assert(scarlett::cpu::ComputeX64InsnLength(evex_vmovdqu64, sizeof(evex_vmovdqu64)) == 7U);
+
+        const uint8_t vex3_prefixed[6] = {0x66U, 0xC4U, 0xE2U, 0x7DU, 0x58U, 0x00U};
+        assert(scarlett::cpu::ComputeX64InsnLength(vex3_prefixed, sizeof(vex3_prefixed)) == 6U);
+
+        // 2. 4-instruction backward-branching VEX loop stops via 16-entry ring guard (>=8 hits)
+        //    and logs [GUEST_SEGV_SKIP] at most once for that unique RIP
+        std::fflush(nullptr);
+        int vex_loop_pipe[2]{-1, -1};
+        assert(::pipe(vex_loop_pipe) == 0);
+        const pid_t vex_loop_pid = ::fork();
+        assert(vex_loop_pid >= 0);
+        if (vex_loop_pid == 0) {
+            ::close(vex_loop_pipe[0]);
+            ::dup2(vex_loop_pipe[1], STDERR_FILENO);
+            ::close(vex_loop_pipe[1]);
+            void* mem = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) ::_exit(218);
+            // +0:  xorq %rcx, %rcx
+            // +3:  xorl %r10d, %r10d
+            // +6:  vmovdqa %xmm0, 0x10(%rcx, %r10)   [7 bytes -> Fault Addr = 0x10 + r10]
+            // +13: addq $0x10, %r10                   [4 bytes]
+            // +17: cmpq $0x400, %r10                  [7 bytes]
+            // +24: jne -20 (+6)                       [2 bytes]
+            const uint8_t loop_code[26] = {
+                0x48U, 0x31U, 0xC9U,
+                0x45U, 0x31U, 0xD2U,
+                0xC4U, 0xA1U, 0x79U, 0x7FU, 0x44U, 0x11U, 0x10U,
+                0x49U, 0x83U, 0xC2U, 0x10U,
+                0x49U, 0x81U, 0xFAU, 0x00U, 0x04U, 0x00U, 0x00U,
+                0x75U, 0xECU};
+            std::memcpy(mem, loop_code, sizeof(loop_code));
+            ::setenv("SCARLETT_CONTINUE_ON_SEGV", "1", 1);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            reinterpret_cast<void (*)()>(mem)();
+            ::_exit(0);
+        }
+        ::close(vex_loop_pipe[1]);
+        std::string vex_loop_log;
+        {
+            char chunk[512]{};
+            for (;;) {
+                const ssize_t n = ::read(vex_loop_pipe[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                vex_loop_log.append(chunk, static_cast<size_t>(n));
+            }
+        }
+        ::close(vex_loop_pipe[0]);
+        int vex_loop_status = 0;
+        assert(::waitpid(vex_loop_pid, &vex_loop_status, 0) == vex_loop_pid);
+        assert(WIFEXITED(vex_loop_status) && WEXITSTATUS(vex_loop_status) == (128 + SIGSEGV));
+        assert(vex_loop_log.find("SegvGuard") != std::string::npos);
+
+        size_t skip_log_count = 0U;
+        size_t search_pos = 0U;
+        for (;;) {
+            const size_t found = vex_loop_log.find("[GUEST_SEGV_SKIP] Fault at RIP=", search_pos);
+            if (found == std::string::npos) break;
+            ++skip_log_count;
+            search_pos = found + 1U;
+        }
+        assert(skip_log_count == 1U);
+
+        // 3. >32 unique faulting RIPs emits suppression notice once
+        std::fflush(nullptr);
+        int sup_pipe[2]{-1, -1};
+        assert(::pipe(sup_pipe) == 0);
+        const pid_t sup_pid = ::fork();
+        assert(sup_pid >= 0);
+        if (sup_pid == 0) {
+            ::close(sup_pipe[0]);
+            ::dup2(sup_pipe[1], STDERR_FILENO);
+            ::close(sup_pipe[1]);
+            void* mem = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mem == MAP_FAILED) ::_exit(219);
+            auto* p = static_cast<uint8_t*>(mem);
+            size_t pos = 0U;
+            // Emit 36 distinct faulting `mov (%rax), %eax` instructions preceded by `xor eax, eax`
+            for (size_t n = 0U; n < 36U; ++n) {
+                p[pos++] = 0x31U; p[pos++] = 0xC0U; // xor eax, eax
+                p[pos++] = 0x8BU; p[pos++] = 0x00U; // mov (%rax), %eax (unique RIP)
+            }
+            p[pos++] = 0xC3U; // ret
+            ::setenv("SCARLETT_CONTINUE_ON_SEGV", "1", 1);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            reinterpret_cast<void (*)()>(mem)();
+            scarlett::cpu::UninstallGuestFaultHandlers();
+            ::munmap(mem, 4096U);
+            ::_exit(0);
+        }
+        ::close(sup_pipe[1]);
+        std::string sup_log;
+        {
+            char chunk[512]{};
+            for (;;) {
+                const ssize_t n = ::read(sup_pipe[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                sup_log.append(chunk, static_cast<size_t>(n));
+            }
+        }
+        ::close(sup_pipe[0]);
+        int sup_status = 0;
+        assert(::waitpid(sup_pid, &sup_status, 0) == sup_pid);
+        assert(WIFEXITED(sup_status) && WEXITSTATUS(sup_status) == 0);
+        assert(sup_log.find("[GUEST_SEGV_SKIP] (further skip logs suppressed)") != std::string::npos);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 30 VEX/EVEX InsnLen, Multi-Insn Loop Guard (Logs=%zu) & Log Suppression Verified.\n\n",
+                     skip_log_count);
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }
