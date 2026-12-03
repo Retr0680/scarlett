@@ -2313,6 +2313,26 @@ void SafeWriteHex64(uint64_t val) noexcept {
     SafeWriteStr(buf);
 }
 
+void SafeWriteDec64(int64_t val) noexcept {
+    char buf[24];
+    int pos = 23;
+    buf[pos] = '\0';
+    const bool neg = val < 0;
+    uint64_t uval = neg ? (static_cast<uint64_t>(-(val + 1)) + 1ULL) : static_cast<uint64_t>(val);
+    if (uval == 0ULL) {
+        buf[--pos] = '0';
+    } else {
+        while (uval > 0ULL && pos > 1) {
+            buf[--pos] = static_cast<char>('0' + (uval % 10ULL));
+            uval /= 10ULL;
+        }
+    }
+    if (neg && pos > 0) {
+        buf[--pos] = '-';
+    }
+    SafeWriteStr(&buf[pos]);
+}
+
 void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
     const uint64_t img_base = g_guest_img_base.load(std::memory_order_relaxed);
     const uint64_t img_size = g_guest_img_size.load(std::memory_order_relaxed);
@@ -2496,6 +2516,11 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
     else if (sig == SIGILL) SafeWriteStr("SIGILL\n");
     else if (sig == SIGTRAP) SafeWriteStr("SIGTRAP\n");
     else SafeWriteStr("UNKNOWN\n");
+
+    const int64_t tid = static_cast<int64_t>(::syscall(SYS_gettid));
+    const int64_t si_code = info ? static_cast<int64_t>(info->si_code) : 0;
+    SafeWriteStr("TID        : "); SafeWriteDec64(tid);
+    SafeWriteStr("  si_code : "); SafeWriteDec64(si_code); SafeWriteStr("\n");
 
     if (sig == SIGTRAP && consecutive_same_rip_hits > kMaxConsecutiveTrapsSameRip) {
         SafeWriteStr("TrapGuard  : Aborting after >64 consecutive SIGTRAP hits at identical RIP.\n");

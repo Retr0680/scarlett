@@ -4307,6 +4307,106 @@ int main() {
                      "[TEST] Stage 32 Strided-SIMD Loop (16 Iters), Stuck-Pair Guard & RAGE Allocator Hook (Size=0x800) Verified.\n\n");
     }
 
+    // =========================================================================
+    // STAGE 34: ID3D12DeviceX Slot 26 (0xD0) MSVC Struct-Return ABI, Slot 8
+    //           (0x40), 98-Slot Vtable Coverage (0x240+), & Unhandled SIGSEGV
+    //           Thread Diagnostics (TID / si_code)
+    // =========================================================================
+    {
+        std::fprintf(stdout, "[STAGE 34] Verifying ID3D12DeviceX VTable Slots 8/26/72 & Worker SIGSEGV Diagnostics...\n");
+
+        void* raw_dev = nullptr;
+        assert(scarlett::gx12::HLE_D3D12XboxCreateDevice(nullptr, nullptr, IID_IUnknown, &raw_dev) == S_OK);
+        assert(raw_dev != nullptr);
+
+        auto* dev_impl = static_cast<scarlett::gx12::XboxDeviceImpl*>(raw_dev);
+        assert(dev_impl->vtbl != nullptr);
+        void* const* vtbl_slots = *reinterpret_cast<void* const* const*>(raw_dev);
+
+        // Ensure all 98 vtable slots (0..97, offsets 0x00..0x308) are populated non-null.
+        for (size_t s = 0U; s < 98U; ++s) {
+            assert(vtbl_slots[s] != nullptr);
+        }
+
+        // Slot 26 (offset 0xD0): GetCustomHeapProperties with MSVC x64 struct-return ABI (RCX=RetVal, RDX=This).
+        using Slot26Fn = D3D12_HEAP_PROPERTIES* (SCARLETT_MS_ABI*)(
+            D3D12_HEAP_PROPERTIES* RetVal, void* This, UINT nodeMask, D3D12_HEAP_TYPE heapType);
+        auto slot26_fn = reinterpret_cast<Slot26Fn>(vtbl_slots[26]);
+        for (uint32_t heap_type = 1U; heap_type <= 3U; ++heap_type) {
+            D3D12_HEAP_PROPERTIES props{};
+            std::memset(&props, 0xCC, sizeof(props));
+            D3D12_HEAP_PROPERTIES* ret = slot26_fn(
+                &props, raw_dev, 1U, static_cast<D3D12_HEAP_TYPE>(heap_type));
+            assert(ret == &props);
+            assert(props.Type == static_cast<D3D12_HEAP_TYPE>(heap_type));
+            assert(props.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_UNKNOWN);
+            assert(props.MemoryPoolPreference == D3D12_MEMORY_POOL_UNKNOWN);
+            assert(props.CreationNodeMask == 1U);
+            assert(props.VisibleNodeMask == 1U);
+        }
+
+        // Slot 8 (offset 0x40): CreateCommandQueue.
+        using Slot8Fn = HRESULT (SCARLETT_MS_ABI*)(
+            void* This, const D3D12_COMMAND_QUEUE_DESC* pDesc, REFIID riid, void** ppCommandQueue);
+        auto slot8_fn = reinterpret_cast<Slot8Fn>(vtbl_slots[8]);
+        D3D12_COMMAND_QUEUE_DESC qdesc{};
+        qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        void* raw_queue = nullptr;
+        assert(slot8_fn(raw_dev, &qdesc, IID_IUnknown, &raw_queue) == S_OK);
+        assert(raw_queue != nullptr);
+        static_cast<ID3D12CommandQueue*>(raw_queue)->Release();
+
+        // High unimplemented Slot 72 (offset 0x240) safe fallback -> S_OK.
+        using UnimplSlotFn = HRESULT (SCARLETT_MS_ABI*)(void* This);
+        auto slot72_fn = reinterpret_cast<UnimplSlotFn>(vtbl_slots[72]);
+        assert(slot72_fn(raw_dev) == S_OK);
+        // Slot 95 (offset 0x2F8) safe fallback -> S_OK.
+        auto slot95_fn = reinterpret_cast<UnimplSlotFn>(vtbl_slots[95]);
+        assert(slot95_fn(raw_dev) == S_OK);
+
+        assert(dev_impl->vtbl->Release(dev_impl) == 0UL);
+
+        // Verify unhandled SIGSEGV on a std::thread worker prints TID and si_code and exits 139.
+        int segv_pipe[2]{-1, -1};
+        assert(::pipe(segv_pipe) == 0);
+        const pid_t segv_pid = ::fork();
+        assert(segv_pid >= 0);
+        if (segv_pid == 0) {
+            ::close(segv_pipe[0]);
+            ::dup2(segv_pipe[1], STDERR_FILENO);
+            ::close(segv_pipe[1]);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            std::thread worker([]() {
+                volatile uint64_t* unmapped_ptr = reinterpret_cast<volatile uint64_t*>(0x00007F0000DEAD00ULL);
+                const uint64_t v = *unmapped_ptr;
+                (void)v;
+            });
+            worker.join();
+            ::_exit(0);
+        }
+        ::close(segv_pipe[1]);
+        std::string segv_log;
+        {
+            char chunk[512]{};
+            for (;;) {
+                const ssize_t n = ::read(segv_pipe[0], chunk, sizeof(chunk));
+                if (n <= 0) break;
+                segv_log.append(chunk, static_cast<size_t>(n));
+            }
+        }
+        ::close(segv_pipe[0]);
+        int segv_status = 0;
+        assert(::waitpid(segv_pid, &segv_status, 0) == segv_pid);
+        assert(WIFEXITED(segv_status) && WEXITSTATUS(segv_status) == 139);
+        assert(segv_log.find("[GUEST FAULT DIAGNOSTIC]") != std::string::npos);
+        assert(segv_log.find("Signal     : SIGSEGV") != std::string::npos);
+        assert(segv_log.find("TID        :") != std::string::npos);
+        assert(segv_log.find("si_code :") != std::string::npos);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 34 ID3D12DeviceX Slots 8/26/72/95 & Worker SIGSEGV Diagnostics Verified.\n\n");
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }

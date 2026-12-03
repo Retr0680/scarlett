@@ -2,6 +2,8 @@
 #include "scarlett/gx12/gx12_device.hpp"
 #include "scarlett/gx12/gx12_display.hpp"
 #include "scarlett/gx12/rdna2_descriptor.hpp"
+#include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace scarlett::gx12 {
@@ -46,7 +48,7 @@ struct ID3D12DeviceXboxVtbl {
         XboxDeviceImpl* This, D3D12_RESOURCE_ALLOCATION_INFO* RetVal, UINT visibleMask, UINT numResourceDescs, const D3D12_RESOURCE_DESC* pResourceDescs);
 
     D3D12_HEAP_PROPERTIES* (__stdcall *GetCustomHeapProperties)(
-        XboxDeviceImpl* This, D3D12_HEAP_PROPERTIES* RetVal, UINT nodeMask, D3D12_HEAP_TYPE heapType);
+        D3D12_HEAP_PROPERTIES* RetVal, XboxDeviceImpl* This, UINT nodeMask, D3D12_HEAP_TYPE heapType);
 
     HRESULT (__stdcall *CreateCommittedResource)(
         XboxDeviceImpl* This, const D3D12_HEAP_PROPERTIES* pHeapProperties, D3D12_HEAP_FLAGS HeapFlags,
@@ -92,6 +94,9 @@ struct ID3D12DeviceXboxVtbl {
         const void* pReserved,
         uint32_t Flags,
         D3D12XBOX_FRAME_PIPELINE_TOKEN* pFramePipelineToken);
+
+    // Slots 34..97 (offsets 0x110..0x308): cover 96+ ID3D12DeviceX/ID3D12Device* vtable slots
+    std::array<void*, 64> ExtraSlots{};
 };
 
 struct XboxDeviceImpl {

@@ -4,9 +4,12 @@
 #include "scarlett/gx12/rdna2_descriptor.hpp"
 #include "scarlett/kernelx/kernelx_mvp.hpp"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <utility>
 
 namespace scarlett::gx12 {
 
@@ -33,6 +36,39 @@ private:
 };
 
 class D3D12XRootSignatureShim final : public detail::LinuxComStubBase<ID3D12RootSignature> {};
+
+class D3D12XCommandQueueShim final : public detail::LinuxComStubBase<ID3D12CommandQueue> {
+public:
+    explicit D3D12XCommandQueueShim(D3D12_COMMAND_LIST_TYPE type) noexcept : type_(type) {}
+
+    void SCARLETT_MS_ABI ExecuteCommandLists(UINT, ID3D12CommandList* const*) override {}
+    HRESULT SCARLETT_MS_ABI Signal(ID3D12Fence* pFence, UINT64 Value) override {
+        return pFence ? pFence->Signal(Value) : S_OK;
+    }
+    HRESULT SCARLETT_MS_ABI Wait(ID3D12Fence*, UINT64) override { return S_OK; }
+
+    [[nodiscard]] D3D12_COMMAND_LIST_TYPE Type() const noexcept { return type_; }
+
+private:
+    D3D12_COMMAND_LIST_TYPE type_{};
+};
+
+class D3D12XCommandAllocatorShim final : public detail::LinuxComStubBase<ID3D12CommandAllocator> {
+public:
+    HRESULT SCARLETT_MS_ABI Reset() override { return S_OK; }
+};
+
+void LogUnimplementedDeviceSlotOnce(size_t slot) noexcept {
+    static std::atomic<bool> logged_slots[98]{};
+    if (slot < std::size(logged_slots) &&
+        !logged_slots[slot].exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "[D3D12.X] Unimplemented ID3D12DeviceX vtable slot %zu (offset 0x%zX) called -> returning S_OK.\n",
+                     slot,
+                     slot * sizeof(void*));
+        std::fflush(stderr);
+    }
+}
 
 class D3D12XDescriptorHeapShim final : public detail::LinuxComStubBase<ID3D12DescriptorHeap> {
 public:
@@ -374,6 +410,159 @@ static HRESULT SCARLETT_MS_ABI Dev_CreateComputePipelineState(
         pDesc, reinterpret_cast<ID3D12PipelineState**>(ppPipelineState));
 }
 
+template <size_t Slot>
+static HRESULT SCARLETT_MS_ABI Dev_UnimplementedSlot(XboxDeviceImpl* /*impl*/) {
+    LogUnimplementedDeviceSlotOnce(Slot);
+    return S_OK;
+}
+
+static HRESULT SCARLETT_MS_ABI Dev_GetPrivateData(
+    XboxDeviceImpl* /*impl*/, REFGUID /*guid*/, UINT* pDataSize, void* /*pData*/) {
+    LogUnimplementedDeviceSlotOnce(3U);
+    if (pDataSize) *pDataSize = 0U;
+    return S_OK;
+}
+
+static HRESULT SCARLETT_MS_ABI Dev_SetPrivateData(
+    XboxDeviceImpl* /*impl*/, REFGUID /*guid*/, UINT /*DataSize*/, const void* /*pData*/) {
+    LogUnimplementedDeviceSlotOnce(4U);
+    return S_OK;
+}
+
+static HRESULT SCARLETT_MS_ABI Dev_SetPrivateDataInterface(
+    XboxDeviceImpl* /*impl*/, REFGUID /*guid*/, const IUnknown* /*pData*/) {
+    LogUnimplementedDeviceSlotOnce(5U);
+    return S_OK;
+}
+
+static HRESULT SCARLETT_MS_ABI Dev_SetName(XboxDeviceImpl* /*impl*/, LPCWSTR /*Name*/) {
+    LogUnimplementedDeviceSlotOnce(6U);
+    return S_OK;
+}
+
+static HRESULT SCARLETT_MS_ABI Dev_CreateCommandQueue(
+    XboxDeviceImpl* impl,
+    const D3D12_COMMAND_QUEUE_DESC* pDesc,
+    REFIID /*riid*/,
+    void** ppCommandQueue) {
+    if (!impl || !pDesc || !ppCommandQueue) return E_INVALIDARG;
+    auto* q = new (std::nothrow) D3D12XCommandQueueShim(pDesc->Type);
+    if (!q) return E_OUTOFMEMORY;
+    *ppCommandQueue = static_cast<ID3D12CommandQueue*>(q);
+    return S_OK;
+}
+
+static HRESULT SCARLETT_MS_ABI Dev_CreateCommandAllocator(
+    XboxDeviceImpl* impl,
+    D3D12_COMMAND_LIST_TYPE /*type*/,
+    REFIID /*riid*/,
+    void** ppCommandAllocator) {
+    LogUnimplementedDeviceSlotOnce(9U);
+    if (!impl || !ppCommandAllocator) return E_INVALIDARG;
+    auto* alloc = new (std::nothrow) D3D12XCommandAllocatorShim();
+    if (!alloc) return E_OUTOFMEMORY;
+    *ppCommandAllocator = static_cast<ID3D12CommandAllocator*>(alloc);
+    return S_OK;
+}
+
+static HRESULT SCARLETT_MS_ABI Dev_CreateCommandList(
+    XboxDeviceImpl* /*impl*/,
+    UINT /*nodeMask*/,
+    D3D12_COMMAND_LIST_TYPE /*type*/,
+    ID3D12CommandAllocator* /*pCommandAllocator*/,
+    ID3D12PipelineState* /*pInitialState*/,
+    REFIID /*riid*/,
+    void** ppCommandList) {
+    LogUnimplementedDeviceSlotOnce(12U);
+    if (ppCommandList) *ppCommandList = nullptr;
+    return S_OK;
+}
+
+static HRESULT SCARLETT_MS_ABI Dev_CheckFeatureSupport(
+    XboxDeviceImpl* /*impl*/,
+    D3D12_FEATURE /*Feature*/,
+    void* /*pFeatureSupportData*/,
+    UINT /*FeatureSupportDataSize*/) {
+    LogUnimplementedDeviceSlotOnce(13U);
+    return S_OK;
+}
+
+static void SCARLETT_MS_ABI Dev_CopyDescriptors(
+    XboxDeviceImpl* /*impl*/,
+    UINT /*NumDestDescriptorRanges*/,
+    const D3D12_CPU_DESCRIPTOR_HANDLE* /*pDestDescriptorRangeStarts*/,
+    const UINT* /*pDestDescriptorRangeSizes*/,
+    UINT /*NumSrcDescriptorRanges*/,
+    const D3D12_CPU_DESCRIPTOR_HANDLE* /*pSrcDescriptorRangeStarts*/,
+    const UINT* /*pSrcDescriptorRangeSizes*/,
+    D3D12_DESCRIPTOR_HEAP_TYPE /*DescriptorHeapsType*/) {
+    LogUnimplementedDeviceSlotOnce(23U);
+}
+
+static void SCARLETT_MS_ABI Dev_CopyDescriptorsSimple(
+    XboxDeviceImpl* /*impl*/,
+    UINT /*NumDescriptors*/,
+    D3D12_CPU_DESCRIPTOR_HANDLE /*DestDescriptorRangeStart*/,
+    D3D12_CPU_DESCRIPTOR_HANDLE /*SrcDescriptorRangeStart*/,
+    D3D12_DESCRIPTOR_HEAP_TYPE /*DescriptorHeapsType*/) {
+    LogUnimplementedDeviceSlotOnce(24U);
+}
+
+static D3D12_RESOURCE_ALLOCATION_INFO* SCARLETT_MS_ABI Dev_GetResourceAllocationInfo(
+    XboxDeviceImpl* /*impl*/,
+    D3D12_RESOURCE_ALLOCATION_INFO* RetVal,
+    UINT /*visibleMask*/,
+    UINT /*numResourceDescs*/,
+    const D3D12_RESOURCE_DESC* /*pResourceDescs*/) {
+    LogUnimplementedDeviceSlotOnce(25U);
+    if (RetVal) {
+        RetVal->SizeInBytes = 65536ULL;
+        RetVal->Alignment   = 65536ULL;
+    }
+    return RetVal;
+}
+
+static D3D12_HEAP_PROPERTIES* SCARLETT_MS_ABI Dev_GetCustomHeapProperties(
+    D3D12_HEAP_PROPERTIES* RetVal,
+    XboxDeviceImpl* /*impl*/,
+    UINT nodeMask,
+    D3D12_HEAP_TYPE heapType) {
+    if (!RetVal) return nullptr;
+    const UINT mask = (nodeMask != 0U) ? nodeMask : 1U;
+    RetVal->Type                 = heapType;
+    RetVal->CPUPageProperty      = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+    RetVal->MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+    RetVal->CreationNodeMask     = mask;
+    RetVal->VisibleNodeMask      = mask;
+    return RetVal;
+}
+
+static HRESULT SCARLETT_MS_ABI Dev_CreateHeap(
+    XboxDeviceImpl* /*impl*/, const D3D12_HEAP_DESC* /*pDesc*/, REFIID /*riid*/, void** ppvHeap) {
+    LogUnimplementedDeviceSlotOnce(28U);
+    if (ppvHeap) *ppvHeap = nullptr;
+    return S_OK;
+}
+
+static HRESULT SCARLETT_MS_ABI Dev_CreatePlacedResource(
+    XboxDeviceImpl* /*impl*/,
+    ID3D12Heap* /*pHeap*/,
+    UINT64 /*HeapOffset*/,
+    const D3D12_RESOURCE_DESC* /*pDesc*/,
+    D3D12_RESOURCE_STATES /*InitialState*/,
+    const D3D12_CLEAR_VALUE* /*pOptimizedClearValue*/,
+    REFIID /*riid*/,
+    void** ppvResource) {
+    LogUnimplementedDeviceSlotOnce(29U);
+    if (ppvResource) *ppvResource = nullptr;
+    return S_OK;
+}
+
+template <size_t... Is>
+std::array<void*, sizeof...(Is)> MakeExtraDeviceVtblSlots(std::index_sequence<Is...>) noexcept {
+    return {reinterpret_cast<void*>(&Dev_UnimplementedSlot<34U + Is>)...};
+}
+
 // -----------------------------------------------------------------------------
 // 2. Central XboxDeviceImpl COM VTable Construction
 // -----------------------------------------------------------------------------
@@ -382,14 +571,17 @@ static const ID3D12DeviceXboxVtbl kDeviceVtbl = {
     &Dev_QueryInterface,                  // 0
     &Dev_AddRef,                          // 1
     &Dev_Release,                         // 2
-    nullptr, nullptr, nullptr, nullptr,   // 3..6 ID3D12Object
+    &Dev_GetPrivateData,                  // 3 ID3D12Object::GetPrivateData
+    &Dev_SetPrivateData,                  // 4 ID3D12Object::SetPrivateData
+    &Dev_SetPrivateDataInterface,         // 5 ID3D12Object::SetPrivateDataInterface
+    &Dev_SetName,                         // 6 ID3D12Object::SetName
     &Dev_GetNodeCount,                    // 7
-    nullptr,                              // 8 CreateCommandQueue
-    nullptr,                              // 9 CreateCommandAllocator
+    &Dev_CreateCommandQueue,              // 8 CreateCommandQueue (0x40)
+    &Dev_CreateCommandAllocator,          // 9 CreateCommandAllocator
     &Dev_CreateGraphicsPipelineState,     // 10 CreateGraphicsPipelineState
     &Dev_CreateComputePipelineState,      // 11 CreateComputePipelineState
-    nullptr,                              // 12 CreateCommandList
-    nullptr,                              // 13 CheckFeatureSupport
+    &Dev_CreateCommandList,               // 12 CreateCommandList
+    &Dev_CheckFeatureSupport,             // 13 CheckFeatureSupport
     &Dev_CreateDescriptorHeap,            // 14
     &Dev_GetDescriptorHandleIncrementSize,// 15
     &Dev_CreateRootSignature,             // 16
@@ -399,13 +591,18 @@ static const ID3D12DeviceXboxVtbl kDeviceVtbl = {
     &Dev_CreateRenderTargetView,          // 20
     &Dev_CreateDepthStencilView,          // 21
     &Dev_CreateSampler,                   // 22
-    nullptr, nullptr, nullptr, nullptr,   // 23..26 CopyDescriptors*, GetAllocInfo, GetCustomHeapProps
+    &Dev_CopyDescriptors,                 // 23
+    &Dev_CopyDescriptorsSimple,           // 24
+    &Dev_GetResourceAllocationInfo,       // 25
+    &Dev_GetCustomHeapProperties,         // 26 (0xD0)
     &Dev_CreateCommittedResource,         // 27
-    nullptr, nullptr,                     // 28..29 CreateHeap, CreatePlacedResource
+    &Dev_CreateHeap,                      // 28 CreateHeap
+    &Dev_CreatePlacedResource,            // 29 CreatePlacedResource
     &Dev_CreatePlacementResourceX,        // 30
     &Dev_SetFrameIntervalX,               // 31
     &Dev_ScheduleFrameEventX,             // 32
-    &Dev_WaitFrameEventX                  // 33
+    &Dev_WaitFrameEventX,                 // 33
+    MakeExtraDeviceVtblSlots(std::make_index_sequence<64>{}) // 34..97 (0x110..0x308)
 };
 
 HRESULT SCARLETT_MS_ABI HLE_D3D12XboxCreateDevice(
