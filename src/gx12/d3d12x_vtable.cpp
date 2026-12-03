@@ -3,12 +3,14 @@
 #include "scarlett/gx12/pso_cache.hpp"
 #include "scarlett/gx12/rdna2_descriptor.hpp"
 #include "scarlett/kernelx/kernelx_mvp.hpp"
+#include "scarlett/kernelx/sync_primitives.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <sys/mman.h>
 #include <utility>
 
 namespace scarlett::gx12 {
@@ -53,10 +55,257 @@ private:
     D3D12_COMMAND_LIST_TYPE type_{};
 };
 
-class D3D12XCommandAllocatorShim final : public detail::LinuxComStubBase<ID3D12CommandAllocator> {
-public:
-    HRESULT SCARLETT_MS_ABI Reset() override { return S_OK; }
+struct D3D12XCommandAllocatorShim {
+    const std::array<void*, 16>* vtbl = nullptr;
+    std::atomic<ULONG>           ref_count{1};
+    XboxDeviceImpl*              device = nullptr;
+    D3D12_COMMAND_LIST_TYPE      type   = D3D12_COMMAND_LIST_TYPE_DIRECT;
 };
+
+HRESULT SCARLETT_MS_ABI Alloc_QueryInterface(D3D12XCommandAllocatorShim* This, REFIID, void** ppv) {
+    if (!ppv) return E_POINTER;
+    if (!This) return E_INVALIDARG;
+    *ppv = This;
+    This->ref_count.fetch_add(1, std::memory_order_relaxed);
+    return S_OK;
+}
+
+ULONG SCARLETT_MS_ABI Alloc_AddRef(D3D12XCommandAllocatorShim* This) {
+    return This ? (This->ref_count.fetch_add(1, std::memory_order_relaxed) + 1U) : 0U;
+}
+
+ULONG SCARLETT_MS_ABI Alloc_Release(D3D12XCommandAllocatorShim* This) {
+    if (!This) return 0U;
+    const ULONG rem = This->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1U;
+    if (rem == 0U) delete This;
+    return rem;
+}
+
+HRESULT SCARLETT_MS_ABI Alloc_GetDevice(D3D12XCommandAllocatorShim* This, REFIID riid, void** ppvDevice) {
+    if (!ppvDevice) return E_POINTER;
+    if (!This || !This->device || !This->device->vtbl) {
+        *ppvDevice = nullptr;
+        return E_INVALIDARG;
+    }
+    (void)riid;
+    *ppvDevice = This->device;
+    This->device->vtbl->AddRef(This->device);
+    return S_OK;
+}
+
+HRESULT SCARLETT_MS_ABI Alloc_Reset(D3D12XCommandAllocatorShim* /*This*/) {
+    return S_OK;
+}
+
+HRESULT SCARLETT_MS_ABI Alloc_StubOk(D3D12XCommandAllocatorShim* /*This*/) {
+    return S_OK;
+}
+
+const std::array<void*, 16> kAllocatorVtbl = {
+    reinterpret_cast<void*>(&Alloc_QueryInterface), // 0 (0x00)
+    reinterpret_cast<void*>(&Alloc_AddRef),         // 1 (0x08)
+    reinterpret_cast<void*>(&Alloc_Release),        // 2 (0x10)
+    reinterpret_cast<void*>(&Alloc_StubOk),         // 3 GetPrivateData
+    reinterpret_cast<void*>(&Alloc_StubOk),         // 4 SetPrivateData
+    reinterpret_cast<void*>(&Alloc_StubOk),         // 5 SetPrivateDataInterface
+    reinterpret_cast<void*>(&Alloc_StubOk),         // 6 SetName
+    reinterpret_cast<void*>(&Alloc_GetDevice),      // 7 GetDevice
+    reinterpret_cast<void*>(&Alloc_Reset),          // 8 Reset (0x40)
+    reinterpret_cast<void*>(&Alloc_StubOk),         // 9
+    reinterpret_cast<void*>(&Alloc_StubOk),         // 10
+    reinterpret_cast<void*>(&Alloc_StubOk),         // 11
+    reinterpret_cast<void*>(&Alloc_StubOk),         // 12
+    reinterpret_cast<void*>(&Alloc_StubOk),         // 13
+    reinterpret_cast<void*>(&Alloc_StubOk),         // 14
+    reinterpret_cast<void*>(&Alloc_StubOk)          // 15
+};
+
+struct D3D12XFenceShim {
+    const std::array<void*, 16>* vtbl = nullptr;
+    std::atomic<ULONG>           ref_count{1};
+    XboxDeviceImpl*              device = nullptr;
+    std::atomic<uint64_t>        value{0ULL};
+    UINT                         flags = 0U;
+};
+
+HRESULT SCARLETT_MS_ABI Fence_QueryInterface(D3D12XFenceShim* This, REFIID, void** ppv) {
+    if (!ppv) return E_POINTER;
+    if (!This) return E_INVALIDARG;
+    *ppv = This;
+    This->ref_count.fetch_add(1, std::memory_order_relaxed);
+    return S_OK;
+}
+
+ULONG SCARLETT_MS_ABI Fence_AddRef(D3D12XFenceShim* This) {
+    return This ? (This->ref_count.fetch_add(1, std::memory_order_relaxed) + 1U) : 0U;
+}
+
+ULONG SCARLETT_MS_ABI Fence_Release(D3D12XFenceShim* This) {
+    if (!This) return 0U;
+    const ULONG rem = This->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1U;
+    if (rem == 0U) delete This;
+    return rem;
+}
+
+HRESULT SCARLETT_MS_ABI Fence_GetDevice(D3D12XFenceShim* This, REFIID riid, void** ppvDevice) {
+    if (!ppvDevice) return E_POINTER;
+    if (!This || !This->device || !This->device->vtbl) {
+        *ppvDevice = nullptr;
+        return E_INVALIDARG;
+    }
+    (void)riid;
+    *ppvDevice = This->device;
+    This->device->vtbl->AddRef(This->device);
+    return S_OK;
+}
+
+UINT64 SCARLETT_MS_ABI Fence_GetCompletedValue(D3D12XFenceShim* This) {
+    return This ? This->value.load(std::memory_order_acquire) : 0ULL;
+}
+
+HRESULT SCARLETT_MS_ABI Fence_SetEventOnCompletion(D3D12XFenceShim* This, UINT64 Value, HANDLE hEvent) {
+    if (!This) return E_INVALIDARG;
+    const uint64_t cur = This->value.load(std::memory_order_acquire);
+    if (cur < Value) {
+        This->value.store(Value, std::memory_order_release);
+    }
+    if (hEvent != nullptr) {
+        (void)scarlett::kernelx::HLE_SetEvent(hEvent);
+    }
+    return S_OK;
+}
+
+HRESULT SCARLETT_MS_ABI Fence_Signal(D3D12XFenceShim* This, UINT64 Value) {
+    if (!This) return E_INVALIDARG;
+    This->value.store(Value, std::memory_order_release);
+    return S_OK;
+}
+
+UINT SCARLETT_MS_ABI Fence_GetCreationFlags(D3D12XFenceShim* This) {
+    return This ? This->flags : 0U;
+}
+
+HRESULT SCARLETT_MS_ABI Fence_StubOk(D3D12XFenceShim* /*This*/) {
+    return S_OK;
+}
+
+const std::array<void*, 16> kFenceVtbl = {
+    reinterpret_cast<void*>(&Fence_QueryInterface),       // 0 (0x00)
+    reinterpret_cast<void*>(&Fence_AddRef),               // 1 (0x08)
+    reinterpret_cast<void*>(&Fence_Release),              // 2 (0x10)
+    reinterpret_cast<void*>(&Fence_StubOk),               // 3 GetPrivateData
+    reinterpret_cast<void*>(&Fence_StubOk),               // 4 SetPrivateData
+    reinterpret_cast<void*>(&Fence_StubOk),               // 5 SetPrivateDataInterface
+    reinterpret_cast<void*>(&Fence_StubOk),               // 6 SetName
+    reinterpret_cast<void*>(&Fence_GetDevice),            // 7 GetDevice
+    reinterpret_cast<void*>(&Fence_GetCompletedValue),    // 8 GetCompletedValue (0x40)
+    reinterpret_cast<void*>(&Fence_SetEventOnCompletion), // 9 SetEventOnCompletion (0x48)
+    reinterpret_cast<void*>(&Fence_Signal),               // 10 Signal (0x50)
+    reinterpret_cast<void*>(&Fence_GetCreationFlags),     // 11 GetCreationFlags (0x58)
+    reinterpret_cast<void*>(&Fence_StubOk),               // 12
+    reinterpret_cast<void*>(&Fence_StubOk),               // 13
+    reinterpret_cast<void*>(&Fence_StubOk),               // 14
+    reinterpret_cast<void*>(&Fence_StubOk)                // 15
+};
+
+struct D3D12XGraphicsCommandListShim {
+    const std::array<void*, 144>* vtbl = nullptr;
+    std::atomic<ULONG>            ref_count{1};
+    XboxDeviceImpl*               device = nullptr;
+    D3D12_COMMAND_LIST_TYPE       type   = D3D12_COMMAND_LIST_TYPE_DIRECT;
+};
+
+HRESULT SCARLETT_MS_ABI CmdList_QueryInterface(D3D12XGraphicsCommandListShim* This, REFIID, void** ppv) {
+    if (!ppv) return E_POINTER;
+    if (!This) return E_INVALIDARG;
+    *ppv = This;
+    This->ref_count.fetch_add(1, std::memory_order_relaxed);
+    return S_OK;
+}
+
+ULONG SCARLETT_MS_ABI CmdList_AddRef(D3D12XGraphicsCommandListShim* This) {
+    return This ? (This->ref_count.fetch_add(1, std::memory_order_relaxed) + 1U) : 0U;
+}
+
+ULONG SCARLETT_MS_ABI CmdList_Release(D3D12XGraphicsCommandListShim* This) {
+    if (!This) return 0U;
+    const ULONG rem = This->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1U;
+    if (rem == 0U) delete This;
+    return rem;
+}
+
+HRESULT SCARLETT_MS_ABI CmdList_GetDevice(D3D12XGraphicsCommandListShim* This, REFIID riid, void** ppvDevice) {
+    if (!ppvDevice) return E_POINTER;
+    if (!This || !This->device || !This->device->vtbl) {
+        *ppvDevice = nullptr;
+        return E_INVALIDARG;
+    }
+    (void)riid;
+    *ppvDevice = This->device;
+    This->device->vtbl->AddRef(This->device);
+    return S_OK;
+}
+
+D3D12_COMMAND_LIST_TYPE SCARLETT_MS_ABI CmdList_GetType(D3D12XGraphicsCommandListShim* This) {
+    return This ? This->type : D3D12_COMMAND_LIST_TYPE_DIRECT;
+}
+
+HRESULT SCARLETT_MS_ABI CmdList_Ok(D3D12XGraphicsCommandListShim* /*This*/) {
+    return S_OK;
+}
+
+template <size_t Slot>
+HRESULT SCARLETT_MS_ABI CmdList_UnimplSlot(D3D12XGraphicsCommandListShim* /*This*/) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "[D3D12.X] Stubbed ID3D12GraphicsCommandListX vtable slot %zu (offset 0x%zX) -> S_OK.\n",
+                     Slot,
+                     Slot * sizeof(void*));
+        std::fflush(stderr);
+    }
+    return S_OK;
+}
+
+template <size_t... Is>
+std::array<void*, 144> MakeCmdListVtbl(std::index_sequence<Is...>) noexcept {
+    std::array<void*, 144> v{reinterpret_cast<void*>(&CmdList_UnimplSlot<Is>)...};
+    v[0]  = reinterpret_cast<void*>(&CmdList_QueryInterface);
+    v[1]  = reinterpret_cast<void*>(&CmdList_AddRef);
+    v[2]  = reinterpret_cast<void*>(&CmdList_Release);
+    v[3]  = reinterpret_cast<void*>(&CmdList_Ok);
+    v[4]  = reinterpret_cast<void*>(&CmdList_Ok);
+    v[5]  = reinterpret_cast<void*>(&CmdList_Ok);
+    v[6]  = reinterpret_cast<void*>(&CmdList_Ok);
+    v[7]  = reinterpret_cast<void*>(&CmdList_GetDevice);
+    v[8]  = reinterpret_cast<void*>(&CmdList_GetType);
+    v[9]  = reinterpret_cast<void*>(&CmdList_Ok); // Close() (0x48)
+    v[10] = reinterpret_cast<void*>(&CmdList_Ok); // Reset() (0x50)
+    return v;
+}
+
+const std::array<void*, 144> kCmdListVtbl = MakeCmdListVtbl(std::make_index_sequence<144>{});
+
+bool IsMappedHostRange(uint64_t addr, size_t len) noexcept {
+    if (addr < 0x100000ULL || addr >= 0xFFFFFFFFFFFF0000ULL || len == 0U) return false;
+    const uint64_t first_page = addr & ~0xFFFULL;
+    const uint64_t last_page  = (addr + static_cast<uint64_t>(len) - 1ULL) & ~0xFFFULL;
+    const size_t pages = static_cast<size_t>(((last_page - first_page) / 4096ULL) + 1ULL);
+    if (pages > 16U) return false;
+    unsigned char vec[16]{};
+    return ::mincore(reinterpret_cast<void*>(static_cast<uintptr_t>(first_page)), pages * 4096U, vec) == 0;
+}
+
+bool IsCommandListInterfaceIidPtr(uint64_t ptr_va) noexcept {
+    if (!IsMappedHostRange(ptr_va, sizeof(GUID))) return false;
+    static constexpr GUID kIidGraphicsCmdList{
+        0x5B160D0FU, 0xAC1BU, 0x4185U, {0x8BU, 0xA8U, 0xB3U, 0xAEU, 0x42U, 0xA5U, 0xA4U, 0x55U}};
+    static constexpr GUID kIidXboxCmdList{
+        0xC3827890U, 0x4024U, 0x474CU, {0x98U, 0xCFU, 0x64U, 0x5BU, 0x51U, 0xDCU, 0x48U, 0x74U}};
+    GUID candidate{};
+    std::memcpy(&candidate, reinterpret_cast<const void*>(static_cast<uintptr_t>(ptr_va)), sizeof(GUID));
+    return (candidate == kIidGraphicsCmdList) || (candidate == kIidXboxCmdList);
+}
 
 void LogUnimplementedDeviceSlotOnce(size_t slot) noexcept {
     static std::atomic<bool> logged_slots[98]{};
@@ -454,27 +703,66 @@ static HRESULT SCARLETT_MS_ABI Dev_CreateCommandQueue(
 
 static HRESULT SCARLETT_MS_ABI Dev_CreateCommandAllocator(
     XboxDeviceImpl* impl,
-    D3D12_COMMAND_LIST_TYPE /*type*/,
+    D3D12_COMMAND_LIST_TYPE type,
     REFIID /*riid*/,
     void** ppCommandAllocator) {
-    LogUnimplementedDeviceSlotOnce(9U);
     if (!impl || !ppCommandAllocator) return E_INVALIDARG;
     auto* alloc = new (std::nothrow) D3D12XCommandAllocatorShim();
     if (!alloc) return E_OUTOFMEMORY;
-    *ppCommandAllocator = static_cast<ID3D12CommandAllocator*>(alloc);
+    alloc->vtbl   = &kAllocatorVtbl;
+    alloc->device = impl;
+    alloc->type   = type;
+    *ppCommandAllocator = alloc;
     return S_OK;
 }
 
 static HRESULT SCARLETT_MS_ABI Dev_CreateCommandList(
-    XboxDeviceImpl* /*impl*/,
+    XboxDeviceImpl* impl,
     UINT /*nodeMask*/,
-    D3D12_COMMAND_LIST_TYPE /*type*/,
+    D3D12_COMMAND_LIST_TYPE type,
     ID3D12CommandAllocator* /*pCommandAllocator*/,
     ID3D12PipelineState* /*pInitialState*/,
     REFIID /*riid*/,
     void** ppCommandList) {
-    LogUnimplementedDeviceSlotOnce(12U);
-    if (ppCommandList) *ppCommandList = nullptr;
+    if (!impl || !ppCommandList) return E_INVALIDARG;
+    auto* cl = new (std::nothrow) D3D12XGraphicsCommandListShim();
+    if (!cl) return E_OUTOFMEMORY;
+    cl->vtbl   = &kCmdListVtbl;
+    cl->device = impl;
+    cl->type   = type;
+    *ppCommandList = cl;
+    return S_OK;
+}
+
+static HRESULT SCARLETT_MS_ABI Dev_CreateFenceOrCommandListX(
+    XboxDeviceImpl* impl,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t a4,
+    uint64_t a5,
+    uint64_t a6) {
+    if (!impl) return E_INVALIDARG;
+    // Detect 6-arg CreateCommandListX(This, pDesc, pAllocator, pInitialState, riid, ppCommandList)
+    if ((a4 == 0ULL || IsCommandListInterfaceIidPtr(a5)) && IsMappedHostRange(a6, sizeof(void*))) {
+        auto* cl = new (std::nothrow) D3D12XGraphicsCommandListShim();
+        if (!cl) return E_OUTOFMEMORY;
+        cl->vtbl   = &kCmdListVtbl;
+        cl->device = impl;
+        cl->type   = IsMappedHostRange(a2, sizeof(uint32_t))
+                         ? static_cast<D3D12_COMMAND_LIST_TYPE>(*reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(a2)))
+                         : D3D12_COMMAND_LIST_TYPE_DIRECT;
+        *reinterpret_cast<void**>(static_cast<uintptr_t>(a6)) = cl;
+        return S_OK;
+    }
+    // Otherwise handle 5-arg CreateFence(This, InitialValue, Flags, riid, ppFence)
+    if (!IsMappedHostRange(a5, sizeof(void*))) return E_INVALIDARG;
+    auto* fence = new (std::nothrow) D3D12XFenceShim();
+    if (!fence) return E_OUTOFMEMORY;
+    fence->vtbl   = &kFenceVtbl;
+    fence->device = impl;
+    fence->value.store(a2, std::memory_order_release);
+    fence->flags  = static_cast<UINT>(a3);
+    *reinterpret_cast<void**>(static_cast<uintptr_t>(a5)) = fence;
     return S_OK;
 }
 
@@ -560,7 +848,9 @@ static HRESULT SCARLETT_MS_ABI Dev_CreatePlacedResource(
 
 template <size_t... Is>
 std::array<void*, sizeof...(Is)> MakeExtraDeviceVtblSlots(std::index_sequence<Is...>) noexcept {
-    return {reinterpret_cast<void*>(&Dev_UnimplementedSlot<34U + Is>)...};
+    std::array<void*, sizeof...(Is)> slots{reinterpret_cast<void*>(&Dev_UnimplementedSlot<34U + Is>)...};
+    slots[73U - 34U] = reinterpret_cast<void*>(&Dev_CreateFenceOrCommandListX); // Slot 73 (offset 0x248)
+    return slots;
 }
 
 // -----------------------------------------------------------------------------

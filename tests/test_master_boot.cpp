@@ -4587,6 +4587,81 @@ int main() {
                      "[TEST] Stage 36 PE .tls Template, +0x04D9C170 Allocator Hook & GPR Load Zeroing Verified.\n\n");
     }
 
+    // =========================================================================
+    // STAGE 37: ID3D12DeviceX Slot 73 (0x248, CreateFence & CreateCommandListX),
+    //           ID3D12Fence VTable, & Slot 9 (0x48, CreateCommandAllocator)
+    // =========================================================================
+    {
+        std::fprintf(stdout, "[STAGE 37] Verifying ID3D12DeviceX Slot 73 (CreateFence/CmdList) & Slot 9 (Allocator)...\n");
+
+        void* raw_dev = nullptr;
+        assert(scarlett::gx12::HLE_D3D12XboxCreateDevice(nullptr, nullptr, IID_IUnknown, &raw_dev) == S_OK);
+        assert(raw_dev != nullptr);
+        auto* dev_impl = static_cast<scarlett::gx12::XboxDeviceImpl*>(raw_dev);
+        void* const* dev_vtbl = *reinterpret_cast<void* const* const*>(raw_dev);
+
+        // 1. Slot 9 (0x48): CreateCommandAllocator + Reset at Slot 8 (0x40)
+        using CreateAllocFn = HRESULT (SCARLETT_MS_ABI*)(
+            void* This, D3D12_COMMAND_LIST_TYPE type, REFIID riid, void** ppAllocator);
+        auto create_alloc_fn = reinterpret_cast<CreateAllocFn>(dev_vtbl[9]);
+        void* raw_alloc = nullptr;
+        assert(create_alloc_fn(raw_dev, D3D12_COMMAND_LIST_TYPE_DIRECT, IID_IUnknown, &raw_alloc) == S_OK);
+        assert(raw_alloc != nullptr);
+        void* const* alloc_vtbl = *reinterpret_cast<void* const* const*>(raw_alloc);
+        using AllocResetFn = HRESULT (SCARLETT_MS_ABI*)(void* This);
+        using ComReleaseFn = ULONG (SCARLETT_MS_ABI*)(void* This);
+        assert(reinterpret_cast<AllocResetFn>(alloc_vtbl[8])(raw_alloc) == S_OK);
+        assert(reinterpret_cast<ComReleaseFn>(alloc_vtbl[2])(raw_alloc) == 0UL);
+
+        // 2. Slot 73 (0x248) 5-arg CreateFence: InitialValue=42, Signal(99), SetEventOnCompletion(0x48)
+        using CreateFenceFn = HRESULT (SCARLETT_MS_ABI*)(
+            void* This, uint64_t initialValue, uint32_t flags, REFIID riid, void** ppFence);
+        auto create_fence_fn = reinterpret_cast<CreateFenceFn>(dev_vtbl[73]);
+        void* raw_fence = nullptr;
+        assert(create_fence_fn(raw_dev, 42ULL, 0U, IID_IUnknown, &raw_fence) == S_OK);
+        assert(raw_fence != nullptr);
+        void* const* fence_vtbl = *reinterpret_cast<void* const* const*>(raw_fence);
+        using FenceGetValFn = uint64_t (SCARLETT_MS_ABI*)(void* This);
+        using FenceSetEvtFn = HRESULT (SCARLETT_MS_ABI*)(void* This, uint64_t val, HANDLE hEvent);
+        using FenceSignalFn = HRESULT (SCARLETT_MS_ABI*)(void* This, uint64_t val);
+        using FenceFlagsFn  = UINT (SCARLETT_MS_ABI*)(void* This);
+        assert(reinterpret_cast<FenceGetValFn>(fence_vtbl[8])(raw_fence) == 42ULL);
+        assert(reinterpret_cast<FenceSignalFn>(fence_vtbl[10])(raw_fence, 99ULL) == S_OK);
+        assert(reinterpret_cast<FenceGetValFn>(fence_vtbl[8])(raw_fence) == 99ULL);
+        assert(reinterpret_cast<FenceFlagsFn>(fence_vtbl[11])(raw_fence) == 0U);
+
+        HANDLE fence_ev = scarlett::kernelx::HLE_CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        assert(fence_ev != nullptr);
+        assert(reinterpret_cast<FenceSetEvtFn>(fence_vtbl[9])(raw_fence, 100ULL, fence_ev) == S_OK);
+        assert(scarlett::kernelx::HLE_WaitForSingleObject(fence_ev, 0U) == 0U);
+        assert(scarlett::kernelx::HLE_CloseHandle(fence_ev));
+        assert(reinterpret_cast<ComReleaseFn>(fence_vtbl[2])(raw_fence) == 0UL);
+
+        // 3. Slot 73 (0x248) 6-arg CreateCommandListX (Xbox command list path at +0x017F6D34/+0x02478B71)
+        static constexpr GUID kIidGraphicsCmdList{
+            0x5B160D0FU, 0xAC1BU, 0x4185U, {0x8BU, 0xA8U, 0xB3U, 0xAEU, 0x42U, 0xA5U, 0xA4U, 0x55U}};
+        using CreateCmdListXFn = HRESULT (SCARLETT_MS_ABI*)(
+            void* This, const void* pDesc, void* pAlloc, void* pInitState, REFIID riid, void** ppCmdList);
+        auto create_cl_fn = reinterpret_cast<CreateCmdListXFn>(dev_vtbl[73]);
+        const uint32_t cl_desc[4] = {0U, 6U, 1U, 0U};
+        void* raw_cl = nullptr;
+        assert(create_cl_fn(raw_dev, cl_desc, nullptr, nullptr, kIidGraphicsCmdList, &raw_cl) == S_OK);
+        assert(raw_cl != nullptr);
+        void* const* cl_vtbl = *reinterpret_cast<void* const* const*>(raw_cl);
+        for (size_t s = 0U; s < 144U; ++s) {
+            assert(cl_vtbl[s] != nullptr);
+        }
+        using CmdOkFn = HRESULT (SCARLETT_MS_ABI*)(void* This);
+        assert(reinterpret_cast<CmdOkFn>(cl_vtbl[9])(raw_cl) == S_OK);   // Close() (0x48)
+        assert(reinterpret_cast<CmdOkFn>(cl_vtbl[131])(raw_cl) == S_OK); // 0x418
+        assert(reinterpret_cast<CmdOkFn>(cl_vtbl[132])(raw_cl) == S_OK); // 0x420
+        assert(reinterpret_cast<ComReleaseFn>(cl_vtbl[2])(raw_cl) == 0UL);
+
+        assert(dev_impl->vtbl->Release(dev_impl) == 0UL);
+        std::fprintf(stdout,
+                     "[TEST] Stage 37 ID3D12DeviceX Slot 73 (CreateFence/CmdList) & Slot 9 (Allocator) Verified.\n\n");
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }
