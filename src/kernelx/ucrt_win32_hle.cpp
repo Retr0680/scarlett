@@ -546,43 +546,175 @@ void SCARLETT_MS_ABI HLE_free(void* ptr) noexcept {
     GuestHeapFree(ptr);
 }
 
+namespace {
+
+bool IsMappedGuestRange(const void* ptr, size_t len) noexcept {
+    if (!ptr) return false;
+    const uint64_t addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+    if (addr < 0x100000ULL || addr >= 0xFFFFFFFFFFFF0000ULL) {
+        return false;
+    }
+    const uint64_t eff_len = (len > 0U) ? static_cast<uint64_t>(len) : 1ULL;
+    if ((eff_len - 1ULL) > (std::numeric_limits<uint64_t>::max() - addr)) {
+        return false;
+    }
+    const uint64_t last_byte = addr + (eff_len - 1ULL);
+    if (last_byte >= 0xFFFFFFFFFFFF0000ULL) {
+        return false;
+    }
+
+    constexpr uint64_t kPageSize   = 4096ULL;
+    constexpr uint64_t kPageMask   = kPageSize - 1ULL;
+    constexpr size_t   kChunkPages = 256U;
+    const uint64_t first_page  = addr & ~kPageMask;
+    const uint64_t last_page   = last_byte & ~kPageMask;
+    const size_t   total_pages = static_cast<size_t>(((last_page - first_page) / kPageSize) + 1ULL);
+
+    const int saved_errno = errno;
+    unsigned char vec[kChunkPages];
+    size_t done_pages = 0U;
+    bool all_mapped = true;
+    while (done_pages < total_pages) {
+        const size_t batch = std::min(kChunkPages, total_pages - done_pages);
+        const uint64_t batch_addr = first_page + static_cast<uint64_t>(done_pages) * kPageSize;
+        if (::mincore(reinterpret_cast<void*>(static_cast<uintptr_t>(batch_addr)),
+                      batch * static_cast<size_t>(kPageSize),
+                      vec) != 0) {
+            all_mapped = false;
+            break;
+        }
+        done_pages += batch;
+    }
+    errno = saved_errno;
+    return all_mapped;
+}
+
+bool TrySafeStrLen(const char* s, size_t max_len, size_t& out_len, bool require_nul) noexcept {
+    out_len = 0U;
+    if (!s) return false;
+    size_t scanned = 0U;
+    const char* cur = s;
+    while (scanned < max_len) {
+        if (!IsMappedGuestRange(cur, 1U)) {
+            return false;
+        }
+        const uint64_t cur_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cur));
+        const size_t page_rem   = static_cast<size_t>(4096ULL - (cur_addr & 4095ULL));
+        const size_t chunk      = std::min(page_rem, max_len - scanned);
+        const void* nul         = std::memchr(cur, '\0', chunk);
+        if (nul != nullptr) {
+            out_len = scanned + static_cast<size_t>(static_cast<const char*>(nul) - cur);
+            return true;
+        }
+        cur += chunk;
+        scanned += chunk;
+    }
+    if (!require_nul) {
+        out_len = scanned;
+        return true;
+    }
+    return false;
+}
+
+bool TrySafeWcsLen16(const char16_t* s, size_t& out_elems) noexcept {
+    out_elems = 0U;
+    if (!s) return false;
+    size_t count = 0U;
+    const char16_t* cur = s;
+    for (;;) {
+        if (!IsMappedGuestRange(cur, sizeof(char16_t))) {
+            return false;
+        }
+        if (*cur == u'\0') {
+            out_elems = count;
+            return true;
+        }
+        ++cur;
+        ++count;
+    }
+}
+
+} // namespace
+
 void* SCARLETT_MS_ABI HLE_memcpy(void* dst, const void* src, size_t n) noexcept {
-    return (dst && src && n > 0U) ? std::memcpy(dst, src, n) : dst;
+    if (n == 0U || !IsMappedGuestRange(dst, n) || !IsMappedGuestRange(src, n)) {
+        return dst;
+    }
+    return std::memcpy(dst, src, n);
 }
 
 void* SCARLETT_MS_ABI HLE_memmove(void* dst, const void* src, size_t n) noexcept {
-    return (dst && src && n > 0U) ? std::memmove(dst, src, n) : dst;
+    if (n == 0U || !IsMappedGuestRange(dst, n) || !IsMappedGuestRange(src, n)) {
+        return dst;
+    }
+    return std::memmove(dst, src, n);
 }
 
 void* SCARLETT_MS_ABI HLE_memset(void* dst, int ch, size_t n) noexcept {
-    return (dst && n > 0U) ? std::memset(dst, ch, n) : dst;
+    if (n == 0U || !IsMappedGuestRange(dst, n)) {
+        return dst;
+    }
+    return std::memset(dst, ch, n);
 }
 
 int SCARLETT_MS_ABI HLE_memcmp(const void* a, const void* b, size_t n) noexcept {
-    return (n == 0U || a == b) ? 0 : std::memcmp(a, b, n);
+    if (n == 0U || a == b || !IsMappedGuestRange(a, n) || !IsMappedGuestRange(b, n)) {
+        return 0;
+    }
+    return std::memcmp(a, b, n);
 }
 
 const void* SCARLETT_MS_ABI HLE_memchr(const void* ptr, int ch, size_t n) noexcept {
-    return (ptr && n > 0U) ? std::memchr(ptr, ch, n) : nullptr;
+    if (n == 0U || !ptr) return nullptr;
+    const auto* cur = static_cast<const uint8_t*>(ptr);
+    size_t remaining = n;
+    while (remaining > 0U) {
+        if (!IsMappedGuestRange(cur, 1U)) {
+            return nullptr;
+        }
+        const uint64_t cur_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cur));
+        const size_t page_rem   = static_cast<size_t>(4096ULL - (cur_addr & 4095ULL));
+        const size_t step       = std::min(page_rem, remaining);
+        const void* hit         = std::memchr(cur, ch, step);
+        if (hit != nullptr) return hit;
+        cur += step;
+        remaining -= step;
+    }
+    return nullptr;
 }
 
 size_t SCARLETT_MS_ABI HLE_strlen(const char* s) noexcept {
-    return s ? std::strlen(s) : 0U;
+    size_t len = 0U;
+    return TrySafeStrLen(s, std::numeric_limits<size_t>::max(), len, true) ? len : 0U;
 }
 
 int SCARLETT_MS_ABI HLE_strcmp(const char* a, const char* b) noexcept {
-    if (!a || !b) return (a == b) ? 0 : (a ? 1 : -1);
+    if (a == b) return 0;
+    size_t alen = 0U;
+    size_t blen = 0U;
+    const bool a_ok = TrySafeStrLen(a, std::numeric_limits<size_t>::max(), alen, true);
+    const bool b_ok = TrySafeStrLen(b, std::numeric_limits<size_t>::max(), blen, true);
+    if (!a_ok || !b_ok) return (a_ok == b_ok) ? 0 : (a_ok ? 1 : -1);
     return std::strcmp(a, b);
 }
 
 int SCARLETT_MS_ABI HLE_strncmp(const char* a, const char* b, size_t n) noexcept {
     if (n == 0U || a == b) return 0;
-    if (!a || !b) return a ? 1 : -1;
+    size_t alen = 0U;
+    size_t blen = 0U;
+    const bool a_ok = TrySafeStrLen(a, n, alen, false);
+    const bool b_ok = TrySafeStrLen(b, n, blen, false);
+    if (!a_ok || !b_ok) return (a_ok == b_ok) ? 0 : (a_ok ? 1 : -1);
     return std::strncmp(a, b, n);
 }
 
 int SCARLETT_MS_ABI HLE__stricmp(const char* a, const char* b) noexcept {
-    if (!a || !b) return (a == b) ? 0 : (a ? 1 : -1);
+    if (a == b) return 0;
+    size_t alen = 0U;
+    size_t blen = 0U;
+    const bool a_ok = TrySafeStrLen(a, std::numeric_limits<size_t>::max(), alen, true);
+    const bool b_ok = TrySafeStrLen(b, std::numeric_limits<size_t>::max(), blen, true);
+    if (!a_ok || !b_ok) return (a_ok == b_ok) ? 0 : (a_ok ? 1 : -1);
     while (*a && *b) {
         const int d = std::tolower(static_cast<unsigned char>(*a)) -
                       std::tolower(static_cast<unsigned char>(*b));
@@ -596,7 +728,11 @@ int SCARLETT_MS_ABI HLE__stricmp(const char* a, const char* b) noexcept {
 
 int SCARLETT_MS_ABI HLE__strnicmp(const char* a, const char* b, size_t n) noexcept {
     if (n == 0U || a == b) return 0;
-    if (!a || !b) return a ? 1 : -1;
+    size_t alen = 0U;
+    size_t blen = 0U;
+    const bool a_ok = TrySafeStrLen(a, n, alen, false);
+    const bool b_ok = TrySafeStrLen(b, n, blen, false);
+    if (!a_ok || !b_ok) return (a_ok == b_ok) ? 0 : (a_ok ? 1 : -1);
     while (n-- > 0U) {
         const int d = std::tolower(static_cast<unsigned char>(*a)) -
                       std::tolower(static_cast<unsigned char>(*b));
@@ -608,38 +744,69 @@ int SCARLETT_MS_ABI HLE__strnicmp(const char* a, const char* b, size_t n) noexce
 }
 
 char* SCARLETT_MS_ABI HLE_strcpy(char* dst, const char* src) noexcept {
-    return (dst && src) ? std::strcpy(dst, src) : dst;
+    size_t slen = 0U;
+    if (!TrySafeStrLen(src, std::numeric_limits<size_t>::max(), slen, true)) {
+        return dst;
+    }
+    if (!IsMappedGuestRange(dst, slen + 1U)) {
+        return dst;
+    }
+    std::memcpy(dst, src, slen + 1U);
+    return dst;
 }
 
 int SCARLETT_MS_ABI HLE_strcpy_s(char* dst, size_t dst_sz, const char* src) noexcept {
-    if (!dst || dst_sz == 0U || !src) {
-        if (dst && dst_sz > 0U) dst[0] = '\0';
+    if (!dst || dst_sz == 0U || !IsMappedGuestRange(dst, 1U)) {
         return 22;
     }
-    const size_t slen = std::strlen(src);
+    size_t slen = 0U;
+    if (!TrySafeStrLen(src, std::numeric_limits<size_t>::max(), slen, true)) {
+        dst[0] = '\0';
+        return 22;
+    }
     if (slen + 1U > dst_sz) {
         dst[0] = '\0';
         return 34; // ERANGE
+    }
+    if (!IsMappedGuestRange(dst, slen + 1U)) {
+        dst[0] = '\0';
+        return 22;
     }
     std::memcpy(dst, src, slen + 1U);
     return 0;
 }
 
 char* SCARLETT_MS_ABI HLE_strncpy(char* dst, const char* src, size_t n) noexcept {
-    return (dst && src) ? std::strncpy(dst, src, n) : dst;
+    if (n == 0U) return dst;
+    size_t slen = 0U;
+    if (!TrySafeStrLen(src, n, slen, false) || !IsMappedGuestRange(dst, n)) {
+        return dst;
+    }
+    return std::strncpy(dst, src, n);
 }
 
 int SCARLETT_MS_ABI HLE_strncpy_s(char* dst, size_t dst_sz, const char* src, size_t count) noexcept {
-    if (!dst || dst_sz == 0U || (!src && count > 0U)) return 22;
+    if (!dst || dst_sz == 0U || !IsMappedGuestRange(dst, 1U) || (!src && count > 0U)) {
+        return 22;
+    }
     if (!src || count == 0U) {
         dst[0] = '\0';
         return 0;
     }
-    const size_t slen = std::strlen(src);
+    const size_t scan_lim = (count == kTruncate) ? dst_sz : std::min(count, dst_sz);
+    size_t slen = 0U;
+    if (!TrySafeStrLen(src, scan_lim, slen, false)) {
+        dst[0] = '\0';
+        return 22;
+    }
     size_t copy_len = (count == kTruncate) ? std::min(slen, dst_sz - 1U) : std::min(slen, count);
     if (copy_len + 1U > dst_sz) {
         dst[0] = '\0';
         return 34;
+    }
+    if (!IsMappedGuestRange(dst, copy_len + 1U)) {
+        dst[0] = '\0';
+        return 22;
     }
     std::memcpy(dst, src, copy_len);
     dst[copy_len] = '\0';
@@ -647,56 +814,117 @@ int SCARLETT_MS_ABI HLE_strncpy_s(char* dst, size_t dst_sz, const char* src, siz
 }
 
 char* SCARLETT_MS_ABI HLE_strcat(char* dst, const char* src) noexcept {
-    return (dst && src) ? std::strcat(dst, src) : dst;
+    size_t dlen = 0U;
+    size_t slen = 0U;
+    if (!TrySafeStrLen(dst, std::numeric_limits<size_t>::max(), dlen, true) ||
+        !TrySafeStrLen(src, std::numeric_limits<size_t>::max(), slen, true)) {
+        return dst;
+    }
+    if (slen + 1U > std::numeric_limits<size_t>::max() - dlen ||
+        !IsMappedGuestRange(dst, dlen + slen + 1U)) {
+        return dst;
+    }
+    std::memcpy(dst + dlen, src, slen + 1U);
+    return dst;
 }
 
 int SCARLETT_MS_ABI HLE_strcat_s(char* dst, size_t dst_sz, const char* src) noexcept {
-    if (!dst || dst_sz == 0U || !src) return 22;
-    const size_t dlen = std::strlen(dst);
-    const size_t slen = std::strlen(src);
+    if (!dst || dst_sz == 0U || !IsMappedGuestRange(dst, 1U)) {
+        return 22;
+    }
+    size_t dlen = 0U;
+    size_t slen = 0U;
+    if (!TrySafeStrLen(dst, dst_sz, dlen, true) ||
+        !TrySafeStrLen(src, std::numeric_limits<size_t>::max(), slen, true)) {
+        dst[0] = '\0';
+        return 22;
+    }
     if (dlen + slen + 1U > dst_sz) {
         dst[0] = '\0';
         return 34;
+    }
+    if (!IsMappedGuestRange(dst, dlen + slen + 1U)) {
+        dst[0] = '\0';
+        return 22;
     }
     std::memcpy(dst + dlen, src, slen + 1U);
     return 0;
 }
 
 const char* SCARLETT_MS_ABI HLE_strchr(const char* s, int ch) noexcept {
-    return s ? std::strchr(s, ch) : nullptr;
+    size_t slen = 0U;
+    if (!TrySafeStrLen(s, std::numeric_limits<size_t>::max(), slen, true)) {
+        return nullptr;
+    }
+    return static_cast<const char*>(std::memchr(s, ch, slen + 1U));
 }
 
 const char* SCARLETT_MS_ABI HLE_strrchr(const char* s, int ch) noexcept {
-    return s ? std::strrchr(s, ch) : nullptr;
+    size_t slen = 0U;
+    if (!TrySafeStrLen(s, std::numeric_limits<size_t>::max(), slen, true)) {
+        return nullptr;
+    }
+    return std::strrchr(s, ch);
 }
 
 const char* SCARLETT_MS_ABI HLE_strstr(const char* haystack, const char* needle) noexcept {
-    return (haystack && needle) ? std::strstr(haystack, needle) : nullptr;
+    size_t hlen = 0U;
+    size_t nlen = 0U;
+    if (!TrySafeStrLen(haystack, std::numeric_limits<size_t>::max(), hlen, true) ||
+        !TrySafeStrLen(needle, std::numeric_limits<size_t>::max(), nlen, true)) {
+        return nullptr;
+    }
+    return std::strstr(haystack, needle);
 }
 
 size_t SCARLETT_MS_ABI HLE_wcslen(const char16_t* s) noexcept {
-    return scarlett::utf::Len16(s);
+    size_t len = 0U;
+    return TrySafeWcsLen16(s, len) ? len : 0U;
 }
 
 int SCARLETT_MS_ABI HLE_wcscmp(const char16_t* a, const char16_t* b) noexcept {
+    if (a == b) return 0;
+    size_t alen = 0U;
+    size_t blen = 0U;
+    const bool a_ok = TrySafeWcsLen16(a, alen);
+    const bool b_ok = TrySafeWcsLen16(b, blen);
+    if (!a_ok || !b_ok) return (a_ok == b_ok) ? 0 : (a_ok ? 1 : -1);
     return scarlett::utf::Cmp16(a, b);
 }
 
 char16_t* SCARLETT_MS_ABI HLE_wcsncpy(char16_t* dst, const char16_t* src, size_t n) noexcept {
-    if (!dst || !src || n == 0U) return dst;
+    if (n == 0U || !IsMappedGuestRange(dst, n * sizeof(char16_t))) return dst;
     size_t i = 0U;
-    for (; i < n && src[i] != u'\0'; ++i) dst[i] = src[i];
+    for (; i < n; ++i) {
+        if (!IsMappedGuestRange(src + i, sizeof(char16_t))) return dst;
+        const char16_t ch = src[i];
+        dst[i] = ch;
+        if (ch == u'\0') {
+            ++i;
+            break;
+        }
+    }
     for (; i < n; ++i) dst[i] = u'\0';
     return dst;
 }
 
 int SCARLETT_MS_ABI HLE_wcscat_s(char16_t* dst, size_t dst_elems, const char16_t* src) noexcept {
-    if (!dst || dst_elems == 0U || !src) return 22;
-    const size_t dlen = scarlett::utf::Len16(dst);
-    const size_t slen = scarlett::utf::Len16(src);
+    if (!dst || dst_elems == 0U || !IsMappedGuestRange(dst, sizeof(char16_t))) {
+        return 22;
+    }
+    size_t dlen = 0U;
+    size_t slen = 0U;
+    if (!TrySafeWcsLen16(dst, dlen) || !TrySafeWcsLen16(src, slen)) {
+        dst[0] = u'\0';
+        return 22;
+    }
     if (dlen + slen + 1U > dst_elems) {
         dst[0] = u'\0';
         return 34;
+    }
+    if (!IsMappedGuestRange(dst, (dlen + slen + 1U) * sizeof(char16_t))) {
+        dst[0] = u'\0';
+        return 22;
     }
     std::memcpy(dst + dlen, src, (slen + 1U) * sizeof(char16_t));
     return 0;
@@ -1536,7 +1764,12 @@ BOOL SCARLETT_MS_ABI HLE_XMemIsToolsMemAvailable() noexcept {
 HRESULT SCARLETT_MS_ABI HLE_XMemTransferMemory(void* pDst, const void* pSrc, SIZE_T sizeBytes) noexcept {
     scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemTransferMemory");
     if (!pDst || (!pSrc && sizeBytes > 0U)) return E_INVALIDARG;
-    if (sizeBytes > 0U) std::memmove(pDst, pSrc, sizeBytes);
+    if (sizeBytes > 0U) {
+        if (!IsMappedGuestRange(pDst, sizeBytes) || !IsMappedGuestRange(pSrc, sizeBytes)) {
+            return E_INVALIDARG;
+        }
+        std::memmove(pDst, pSrc, sizeBytes);
+    }
     return S_OK;
 }
 

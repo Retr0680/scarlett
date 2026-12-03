@@ -4407,6 +4407,75 @@ int main() {
                      "[TEST] Stage 34 ID3D12DeviceX Slots 8/26/72/95 & Worker SIGSEGV Diagnostics Verified.\n\n");
     }
 
+    // =========================================================================
+    // STAGE 35: UCRT Memory/String HLE Mapped-Range Guards (Safe No-Op on
+    //           Unmapped / Null-Offset Pointers & Normal Behavior on Valid)
+    // =========================================================================
+    {
+        std::fprintf(stdout, "[STAGE 35] Verifying UCRT Memory/String HLE Mapped-Range Validation...\n");
+
+        alignas(16) char buf[64]{};
+        std::memcpy(buf, "seed_data", 10U);
+        char16_t wbuf[32]{u'A', u'B', u'\0'};
+
+        void* const bad_ptr = reinterpret_cast<void*>(0x20ULL);
+        void* const high_bad_ptr = reinterpret_cast<void*>(0xFFFFFFFFFFFFFFE0ULL);
+
+        assert(scarlett::kernelx::HLE_memcpy(buf, bad_ptr, 0x2660U) == buf);
+        assert(std::strcmp(buf, "seed_data") == 0);
+        assert(scarlett::kernelx::HLE_memcpy(bad_ptr, buf, 0x2660U) == bad_ptr);
+        assert(scarlett::kernelx::HLE_memcpy(buf, high_bad_ptr, 16U) == buf);
+        assert(scarlett::kernelx::HLE_memmove(buf, bad_ptr, 0x2660U) == buf);
+        assert(std::strcmp(buf, "seed_data") == 0);
+        assert(scarlett::kernelx::HLE_memset(bad_ptr, 0, 0x2660U) == bad_ptr);
+        assert(scarlett::kernelx::HLE_memcmp(buf, bad_ptr, 0x2660U) == 0);
+        assert(scarlett::kernelx::HLE_strlen(static_cast<const char*>(bad_ptr)) == 0U);
+        assert(scarlett::kernelx::HLE_strcpy(buf, static_cast<const char*>(bad_ptr)) == buf);
+        assert(std::strcmp(buf, "seed_data") == 0);
+        assert(scarlett::kernelx::HLE_strncpy(buf, static_cast<const char*>(bad_ptr), 16U) == buf);
+        assert(std::strcmp(buf, "seed_data") == 0);
+        assert(scarlett::kernelx::HLE_strcat(buf, static_cast<const char*>(bad_ptr)) == buf);
+        assert(std::strcmp(buf, "seed_data") == 0);
+        assert(scarlett::kernelx::HLE_strcpy_s(buf, sizeof(buf), static_cast<const char*>(bad_ptr)) == 22);
+        assert(scarlett::kernelx::HLE_wcscat_s(wbuf, 32U, static_cast<const char16_t*>(bad_ptr)) == 22);
+        assert(scarlett::kernelx::HLE_XMemTransferMemory(buf, bad_ptr, 0x2660U) == E_INVALIDARG);
+
+        // Cross-page boundary: page 0 mapped, page 1 unmapped -> span [page0+4092, page0+4108) must no-op.
+        void* two_pages = ::mmap(nullptr, 8192U, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(two_pages != MAP_FAILED);
+        assert(::munmap(static_cast<uint8_t*>(two_pages) + 4096U, 4096U) == 0);
+        std::memcpy(static_cast<uint8_t*>(two_pages) + 4092U, "XYZ", 4U);
+        std::memcpy(buf, "keep_me", 8U);
+        assert(scarlett::kernelx::HLE_memcpy(buf, static_cast<uint8_t*>(two_pages) + 4092U, 16U) == buf);
+        assert(std::strcmp(buf, "keep_me") == 0);
+        assert(scarlett::kernelx::HLE_strlen(reinterpret_cast<const char*>(static_cast<uint8_t*>(two_pages) + 4092U)) == 3U);
+        ::munmap(two_pages, 4096U);
+
+        // Valid mapped buffer operations continue working normally.
+        alignas(16) char src_valid[32] = "ScarlettValidPayload";
+        assert(scarlett::kernelx::HLE_memset(buf, 0, sizeof(buf)) == buf);
+        assert(scarlett::kernelx::HLE_memcpy(buf, src_valid, 21U) == buf);
+        assert(scarlett::kernelx::HLE_memcmp(buf, src_valid, 21U) == 0);
+        assert(scarlett::kernelx::HLE_strlen(buf) == 20U);
+        assert(scarlett::kernelx::HLE_memmove(buf + 4, buf, 8U) == buf + 4);
+        assert(scarlett::kernelx::HLE_strcpy(buf, "Hello") == buf);
+        assert(scarlett::kernelx::HLE_strcat(buf, "World") == buf);
+        assert(std::strcmp(buf, "HelloWorld") == 0);
+        assert(scarlett::kernelx::HLE_strcpy_s(buf, sizeof(buf), "SafeCopy") == 0);
+        assert(std::strcmp(buf, "SafeCopy") == 0);
+        assert(scarlett::kernelx::HLE_strncpy(buf, "Trim", 5U) == buf);
+        assert(std::strcmp(buf, "Trim") == 0);
+        wbuf[0] = u'A';
+        wbuf[1] = u'B';
+        wbuf[2] = u'\0';
+        assert(scarlett::kernelx::HLE_wcscat_s(wbuf, 32U, u"CD") == 0);
+        assert(wbuf[0] == u'A' && wbuf[1] == u'B' && wbuf[2] == u'C' && wbuf[3] == u'D' && wbuf[4] == u'\0');
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 35 UCRT Memory/String HLE Mapped-Range Validation Verified.\n\n");
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }
