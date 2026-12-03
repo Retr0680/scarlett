@@ -95,8 +95,8 @@ struct ID3D12DeviceXboxVtbl {
         uint32_t Flags,
         D3D12XBOX_FRAME_PIPELINE_TOKEN* pFramePipelineToken);
 
-    // Slots 34..97 (offsets 0x110..0x308): cover 96+ ID3D12DeviceX/ID3D12Device* vtable slots
-    std::array<void*, 64> ExtraSlots{};
+    // Slots 34..161 (offsets 0x110..0x508): cover 162 ID3D12DeviceX/ID3D12Device* vtable slots
+    std::array<void*, 128> ExtraSlots{};
 };
 
 struct XboxDeviceImpl {

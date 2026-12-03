@@ -308,7 +308,7 @@ bool IsCommandListInterfaceIidPtr(uint64_t ptr_va) noexcept {
 }
 
 void LogUnimplementedDeviceSlotOnce(size_t slot) noexcept {
-    static std::atomic<bool> logged_slots[98]{};
+    static std::atomic<bool> logged_slots[162]{};
     if (slot < std::size(logged_slots) &&
         !logged_slots[slot].exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr,
@@ -319,21 +319,80 @@ void LogUnimplementedDeviceSlotOnce(size_t slot) noexcept {
     }
 }
 
-class D3D12XDescriptorHeapShim final : public detail::LinuxComStubBase<ID3D12DescriptorHeap> {
-public:
-    explicit D3D12XDescriptorHeapShim(const D3D12_DESCRIPTOR_HEAP_DESC& desc) noexcept
-        : desc_(desc), storage_(std::max<size_t>(1U, desc.NumDescriptors) * 64U, 0U) {}
+struct D3D12XDescriptorHeapShim {
+    const std::array<void*, 16>* vtbl = nullptr;
+    std::atomic<ULONG>           ref_count{1};
+    XboxDeviceImpl*              device = nullptr;
+    D3D12_DESCRIPTOR_HEAP_DESC   desc{};
+    std::vector<uint8_t>         storage;
+};
 
-    D3D12_CPU_DESCRIPTOR_HANDLE SCARLETT_MS_ABI GetCPUDescriptorHandleForHeapStart() override {
-        return D3D12_CPU_DESCRIPTOR_HANDLE{reinterpret_cast<SIZE_T>(storage_.data())};
-    }
-    D3D12_GPU_DESCRIPTOR_HANDLE SCARLETT_MS_ABI GetGPUDescriptorHandleForHeapStart() override {
-        return D3D12_GPU_DESCRIPTOR_HANDLE{reinterpret_cast<UINT64>(storage_.data())};
-    }
+HRESULT SCARLETT_MS_ABI Heap_QueryInterface(D3D12XDescriptorHeapShim* This, REFIID, void** ppv) {
+    if (!ppv) return E_POINTER;
+    if (!This) return E_INVALIDARG;
+    *ppv = This;
+    This->ref_count.fetch_add(1, std::memory_order_relaxed);
+    return S_OK;
+}
 
-private:
-    D3D12_DESCRIPTOR_HEAP_DESC desc_{};
-    std::vector<uint8_t>       storage_;
+ULONG SCARLETT_MS_ABI Heap_AddRef(D3D12XDescriptorHeapShim* This) {
+    return This ? (This->ref_count.fetch_add(1, std::memory_order_relaxed) + 1U) : 0U;
+}
+
+ULONG SCARLETT_MS_ABI Heap_Release(D3D12XDescriptorHeapShim* This) {
+    if (!This) return 0U;
+    const ULONG rem = This->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1U;
+    if (rem == 0U) delete This;
+    return rem;
+}
+
+HRESULT SCARLETT_MS_ABI Heap_GetDevice(D3D12XDescriptorHeapShim* This, REFIID riid, void** ppvDevice) {
+    if (!ppvDevice) return E_POINTER;
+    if (!This || !This->device || !This->device->vtbl) {
+        *ppvDevice = nullptr;
+        return E_INVALIDARG;
+    }
+    (void)riid;
+    *ppvDevice = This->device;
+    This->device->vtbl->AddRef(This->device);
+    return S_OK;
+}
+
+D3D12_DESCRIPTOR_HEAP_DESC* SCARLETT_MS_ABI Heap_GetDesc(
+    D3D12_DESCRIPTOR_HEAP_DESC* RetVal, D3D12XDescriptorHeapShim* This) {
+    if (RetVal) *RetVal = This ? This->desc : D3D12_DESCRIPTOR_HEAP_DESC{};
+    return RetVal;
+}
+
+uint64_t SCARLETT_MS_ABI Heap_GetCpuStart(D3D12XDescriptorHeapShim* This) {
+    return This ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(This->storage.data())) : 0ULL;
+}
+
+uint64_t SCARLETT_MS_ABI Heap_GetGpuStart(D3D12XDescriptorHeapShim* This) {
+    return This ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(This->storage.data())) : 0ULL;
+}
+
+HRESULT SCARLETT_MS_ABI Heap_StubOk(D3D12XDescriptorHeapShim* /*This*/) {
+    return S_OK;
+}
+
+const std::array<void*, 16> kDescHeapVtbl = {
+    reinterpret_cast<void*>(&Heap_QueryInterface), // 0 (0x00)
+    reinterpret_cast<void*>(&Heap_AddRef),         // 1 (0x08)
+    reinterpret_cast<void*>(&Heap_Release),        // 2 (0x10)
+    reinterpret_cast<void*>(&Heap_StubOk),         // 3 GetPrivateData
+    reinterpret_cast<void*>(&Heap_StubOk),         // 4 SetPrivateData
+    reinterpret_cast<void*>(&Heap_StubOk),         // 5 SetPrivateDataInterface
+    reinterpret_cast<void*>(&Heap_StubOk),         // 6 SetName
+    reinterpret_cast<void*>(&Heap_GetDevice),      // 7 GetDevice
+    reinterpret_cast<void*>(&Heap_GetDesc),        // 8 GetDesc (0x40)
+    reinterpret_cast<void*>(&Heap_GetCpuStart),    // 9 GetCPUDescriptorHandleForHeapStart (0x48)
+    reinterpret_cast<void*>(&Heap_GetGpuStart),    // 10 GetGPUDescriptorHandleForHeapStart (0x50)
+    reinterpret_cast<void*>(&Heap_StubOk),         // 11
+    reinterpret_cast<void*>(&Heap_StubOk),         // 12
+    reinterpret_cast<void*>(&Heap_StubOk),         // 13
+    reinterpret_cast<void*>(&Heap_StubOk),         // 14
+    reinterpret_cast<void*>(&Heap_StubOk)          // 15
 };
 
 uint64_t HashBlobFnv1a(const void* data, size_t len) noexcept {
@@ -390,19 +449,24 @@ static HRESULT SCARLETT_MS_ABI Dev_CreateDescriptorHeap(
     REFIID,
     void** ppvHeap) {
     if (!impl || !pDesc || !ppvHeap) return E_INVALIDARG;
-    auto* heap = new (std::nothrow) D3D12XDescriptorHeapShim(*pDesc);
+    auto* heap = new (std::nothrow) D3D12XDescriptorHeapShim();
     if (!heap) return E_OUTOFMEMORY;
+    heap->vtbl   = &kDescHeapVtbl;
+    heap->device = impl;
+    heap->desc   = *pDesc;
+    heap->storage.assign(std::max<size_t>(1U, pDesc->NumDescriptors) * 64U, 0U);
+    const uint64_t heap_start = Heap_GetCpuStart(heap);
     if (impl->gx12_ctx) {
         impl->gx12_ctx->RegisterDescriptorHeap(DescriptorHeapRecord{
             .handle_id       = reinterpret_cast<uint64_t>(heap),
             .type            = pDesc->Type,
             .num_descriptors = pDesc->NumDescriptors,
-            .cpu_start       = static_cast<uint64_t>(heap->GetCPUDescriptorHandleForHeapStart().ptr),
-            .gpu_start       = heap->GetGPUDescriptorHandleForHeapStart().ptr,
+            .cpu_start       = heap_start,
+            .gpu_start       = heap_start,
             .increment_size  = 64U
         });
     }
-    *ppvHeap = static_cast<ID3D12DescriptorHeap*>(heap);
+    *ppvHeap = heap;
     return S_OK;
 }
 
@@ -846,10 +910,28 @@ static HRESULT SCARLETT_MS_ABI Dev_CreatePlacedResource(
     return S_OK;
 }
 
+static HRESULT SCARLETT_MS_ABI Dev_Slot133_CreateResourceX(
+    XboxDeviceImpl* impl,
+    uint64_t gpu_va_or_addr,
+    uint64_t /*a3*/,
+    uint64_t /*a4*/,
+    uint64_t /*a5*/,
+    uint64_t /*a6*/,
+    uint64_t ppvResource) {
+    if (!impl) return E_INVALIDARG;
+    if (IsMappedHostRange(ppvResource, sizeof(void*))) {
+        auto* shim = new (std::nothrow) D3D12XResourceShim(gpu_va_or_addr, 65536U);
+        if (!shim) return E_OUTOFMEMORY;
+        *reinterpret_cast<void**>(static_cast<uintptr_t>(ppvResource)) = static_cast<ID3D12Resource*>(shim);
+    }
+    return S_OK;
+}
+
 template <size_t... Is>
 std::array<void*, sizeof...(Is)> MakeExtraDeviceVtblSlots(std::index_sequence<Is...>) noexcept {
     std::array<void*, sizeof...(Is)> slots{reinterpret_cast<void*>(&Dev_UnimplementedSlot<34U + Is>)...};
-    slots[73U - 34U] = reinterpret_cast<void*>(&Dev_CreateFenceOrCommandListX); // Slot 73 (offset 0x248)
+    slots[73U - 34U]  = reinterpret_cast<void*>(&Dev_CreateFenceOrCommandListX); // Slot 73 (offset 0x248)
+    slots[133U - 34U] = reinterpret_cast<void*>(&Dev_Slot133_CreateResourceX);   // Slot 133 (offset 0x428)
     return slots;
 }
 
@@ -892,7 +974,7 @@ static const ID3D12DeviceXboxVtbl kDeviceVtbl = {
     &Dev_SetFrameIntervalX,               // 31
     &Dev_ScheduleFrameEventX,             // 32
     &Dev_WaitFrameEventX,                 // 33
-    MakeExtraDeviceVtblSlots(std::make_index_sequence<64>{}) // 34..97 (0x110..0x308)
+    MakeExtraDeviceVtblSlots(std::make_index_sequence<128>{}) // 34..161 (0x110..0x508)
 };
 
 HRESULT SCARLETT_MS_ABI HLE_D3D12XboxCreateDevice(

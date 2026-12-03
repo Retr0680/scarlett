@@ -226,6 +226,10 @@ HRESULT SCARLETT_MS_ABI HLE_XMemMapPhysicalPages(
     SIZE_T numberOfPages,
     ULONG pageSize,
     const ULONG_PTR* pPageArray) noexcept;
+void* SCARLETT_MS_ABI HLE_XMemMapPhysicalPagesXbox(
+    void* pVirtualAddress,
+    SIZE_T numberOfPages,
+    const ULONG_PTR* pPageArray) noexcept;
 HRESULT SCARLETT_MS_ABI HLE_XMemMapPhysicalPagesScatter(
     void* pVirtualAddress,
     SIZE_T numberOfPages,

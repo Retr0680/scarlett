@@ -4662,6 +4662,105 @@ int main() {
                      "[TEST] Stage 37 ID3D12DeviceX Slot 73 (CreateFence/CmdList) & Slot 9 (Allocator) Verified.\n\n");
     }
 
+    // -------------------------------------------------------------------------
+    // STAGE 38: Xbox XMem Physical Page 3-Arg ABI, DescriptorHeap Slots 9/10 & Device Slot 133
+    // -------------------------------------------------------------------------
+    {
+        using namespace scarlett::kernelx;
+        std::fprintf(stdout, "[TEST] Stage 38: Verifying Xbox XMem 3-arg ABI & D3D12X Heap/Slot 133...\n");
+
+        // Guard checks: unmapped/NULL pointers (like R9=0x20 or addr=0xF53C) must fail safely without SEGV.
+        const auto* bad_pages = reinterpret_cast<const ULONG_PTR*>(0x20ULL);
+        auto* bad_va = reinterpret_cast<void*>(0xF53CULL);
+        assert(HLE_XMemMapPhysicalPages(bad_va, 2U, 0x10000U, bad_pages) == E_INVALIDARG);
+        assert(HLE_XMemMapPhysicalPagesXbox(bad_va, 2U, bad_pages) == nullptr);
+
+        using XboxAllocFn = ULONG(SCARLETT_MS_ABI*)(UINT64, SIZE_T*, ULONG_PTR*);
+        using XboxFreeFn = ULONG(SCARLETT_MS_ABI*)(SIZE_T, const ULONG_PTR*);
+        using VoidFn = void (*)();
+
+        auto xbox_alloc = reinterpret_cast<XboxAllocFn>(reinterpret_cast<VoidFn>(&HLE_XMemAllocatePhysicalPages));
+        auto xbox_map = &HLE_XMemMapPhysicalPagesXbox;
+        auto xbox_free = reinterpret_cast<XboxFreeFn>(reinterpret_cast<VoidFn>(&HLE_XMemFreePhysicalPages));
+
+        SIZE_T bad_num = 2U;
+        assert(xbox_alloc(0x280ULL, &bad_num, reinterpret_cast<ULONG_PTR*>(0x20ULL)) == 0U);
+        assert(xbox_free(2U, bad_pages) == 0U);
+
+        // Allocate and map 2 physical pages using Xbox 3-arg XMem ABI.
+        SIZE_T num_pages = 2U;
+        ULONG_PTR page_array[2] = {0U, 0U};
+        assert(xbox_alloc(0x280ULL, &num_pages, page_array) == 1U);
+        assert(num_pages == 2U);
+        assert(page_array[0] != 0U && page_array[1] != 0U);
+
+        void* reserved_va = HLE_XMemVirtualAlloc(nullptr, 0x20000ULL, 0x2000U /* MEM_RESERVE */, 0x04U);
+        if (reserved_va == nullptr) {
+            reserved_va = HLE_XMemVirtualAlloc(nullptr, 0x20000ULL, 0x3000U /* MEM_RESERVE|MEM_COMMIT */, 0x04U);
+        }
+        assert(reserved_va != nullptr);
+        assert(xbox_map(reserved_va, num_pages, page_array) == reserved_va);
+
+        auto* mapped_words = reinterpret_cast<uint64_t*>(reserved_va);
+        mapped_words[0] = 0x1122334455667788ULL;
+        mapped_words[1] = 0xCAFEBABEDEADBEEFULL;
+        assert(mapped_words[0] == 0x1122334455667788ULL);
+        assert(mapped_words[1] == 0xCAFEBABEDEADBEEFULL);
+
+        assert(xbox_free(num_pages, page_array) == 1U);
+
+        // Verify D3D12.X DescriptorHeap Slot 9 (0x48) / Slot 10 (0x50) and Device Slot 133 (0x428) + 162 vtable slots.
+        void* raw_dev = nullptr;
+        const uint8_t dummy_iid[16] = {};
+        assert(scarlett::gx12::HLE_D3D12XboxCreateDevice(
+                   nullptr, nullptr, *reinterpret_cast<const IID*>(dummy_iid), &raw_dev) == S_OK);
+        assert(raw_dev != nullptr);
+
+        auto** dev_vtbl = *reinterpret_cast<void***>(raw_dev);
+        for (size_t s = 0U; s < 162U; ++s) {
+            assert(dev_vtbl[s] != nullptr);
+        }
+
+        // Slot 14: CreateDescriptorHeap(This, pDesc, riid, ppHeap)
+        struct TestDescHeapDesc {
+            uint32_t Type;
+            uint32_t NumDescriptors;
+            uint32_t Flags;
+            uint32_t NodeMask;
+        } heap_desc{0U, 64U, 1U, 0U};
+
+        using CreateHeapFn = HRESULT(SCARLETT_MS_ABI*)(void*, const TestDescHeapDesc*, const IID*, void**);
+        auto create_heap = reinterpret_cast<CreateHeapFn>(dev_vtbl[14]);
+        void* raw_heap = nullptr;
+        assert(create_heap(raw_dev, &heap_desc, reinterpret_cast<const IID*>(dummy_iid), &raw_heap) == S_OK);
+        assert(raw_heap != nullptr);
+
+        auto** heap_vtbl = *reinterpret_cast<void***>(raw_heap);
+        using GetHandleStartFn = uint64_t(SCARLETT_MS_ABI*)(void*);
+        auto get_cpu_start = reinterpret_cast<GetHandleStartFn>(heap_vtbl[9]);
+        auto get_gpu_start = reinterpret_cast<GetHandleStartFn>(heap_vtbl[10]);
+        const uint64_t cpu_start = get_cpu_start(raw_heap);
+        const uint64_t gpu_start = get_gpu_start(raw_heap);
+        assert(cpu_start >= 0x100000ULL);
+        assert(gpu_start == cpu_start);
+
+        using ReleaseFn = ULONG(SCARLETT_MS_ABI*)(void*);
+        reinterpret_cast<ReleaseFn>(heap_vtbl[2])(raw_heap);
+
+        // Slot 133 (0x428): CreatePlacedResourceX / CreateResourceX
+        using Slot133Fn = HRESULT(SCARLETT_MS_ABI*)(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, void**);
+        auto slot133 = reinterpret_cast<Slot133Fn>(dev_vtbl[133]);
+        void* raw_res = nullptr;
+        assert(slot133(raw_dev, cpu_start, 0ULL, 0ULL, 0ULL, 0ULL, &raw_res) == S_OK);
+        assert(raw_res != nullptr);
+        auto** res_vtbl = *reinterpret_cast<void***>(raw_res);
+        reinterpret_cast<ReleaseFn>(res_vtbl[2])(raw_res);
+
+        assert(reinterpret_cast<ReleaseFn>(dev_vtbl[2])(raw_dev) == 0UL);
+        std::fprintf(stdout,
+                     "[TEST] Stage 38 Xbox XMem 3-Arg ABI, DescriptorHeap Slots 9/10 & Device Slot 133 Verified.\n\n");
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }

@@ -542,10 +542,6 @@ void* SCARLETT_MS_ABI HLE_realloc(void* ptr, size_t new_size) noexcept {
     return GuestHeapRealloc(ptr, new_size);
 }
 
-void SCARLETT_MS_ABI HLE_free(void* ptr) noexcept {
-    GuestHeapFree(ptr);
-}
-
 namespace {
 
 bool IsMappedGuestRange(const void* ptr, size_t len) noexcept {
@@ -588,6 +584,17 @@ bool IsMappedGuestRange(const void* ptr, size_t len) noexcept {
     errno = saved_errno;
     return all_mapped;
 }
+
+bool TrySafeStrLen(const char* s, size_t max_len, size_t& out_len, bool require_nul) noexcept;
+bool TrySafeWcsLen16(const char16_t* s, size_t& out_elems) noexcept;
+
+} // namespace
+
+void SCARLETT_MS_ABI HLE_free(void* ptr) noexcept {
+    GuestHeapFree(ptr);
+}
+
+namespace {
 
 bool TrySafeStrLen(const char* s, size_t max_len, size_t& out_len, bool require_nul) noexcept {
     out_len = 0U;
@@ -1591,19 +1598,23 @@ std::shared_ptr<std::recursive_mutex> GetOrCreateMsvcpMutex(void* key, bool crea
 
 // --- Gen9 xmem.dll Physical Page Management ---
 
-HRESULT SCARLETT_MS_ABI HLE_XMemAllocatePhysicalPages(
-    SIZE_T pageSize,
-    SIZE_T numberOfPages,
-    ULONG_PTR* pPageArray,
-    UINT64 /*dwAllocAttributes*/) noexcept {
-    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemAllocatePhysicalPages");
-    if (numberOfPages == 0U || !pPageArray) return E_INVALIDARG;
+namespace {
 
-    const SIZE_T actual_page_sz = (pageSize == 0U) ? 0x10000U : pageSize;
-    if ((actual_page_sz & 0xFFFULL) != 0ULL) return E_INVALIDARG;
+HRESULT AllocatePhysicalPagesImpl(
+    SIZE_T actual_page_sz, SIZE_T count, ULONG_PTR* pPageArray) noexcept {
+    if (count == 0U || !pPageArray || (actual_page_sz & 0xFFFULL) != 0ULL) {
+        return E_INVALIDARG;
+    }
+    if (count > (std::numeric_limits<size_t>::max() / sizeof(ULONG_PTR)) ||
+        !IsMappedGuestRange(pPageArray, count * sizeof(ULONG_PTR))) {
+        return E_INVALIDARG;
+    }
+    if (count > (std::numeric_limits<size_t>::max() / actual_page_sz)) {
+        return E_INVALIDARG;
+    }
 
     const uint64_t align = (actual_page_sz >= 0x200000U) ? 0x200000ULL : 0x10000ULL;
-    const size_t total_bytes = actual_page_sz * numberOfPages;
+    const size_t total_bytes = actual_page_sz * count;
 
     if (!TryReserveCommitBudget(total_bytes)) {
         return E_OUTOFMEMORY;
@@ -1623,7 +1634,7 @@ HRESULT SCARLETT_MS_ABI HLE_XMemAllocatePhysicalPages(
     auto grp = std::make_shared<PhysFdGroup>();
     grp->fd          = fd;
     grp->total_bytes = total_bytes;
-    grp->active_pages.store(static_cast<uint32_t>(numberOfPages), std::memory_order_relaxed);
+    grp->active_pages.store(static_cast<uint32_t>(count), std::memory_order_relaxed);
 
     uint64_t base_va = 0ULL;
     {
@@ -1651,7 +1662,7 @@ HRESULT SCARLETT_MS_ABI HLE_XMemAllocatePhysicalPages(
         base_va = aligned_cur;
         g_phys_pool_cursor = aligned_cur + total_bytes;
 
-        for (SIZE_T i = 0; i < numberOfPages; ++i) {
+        for (SIZE_T i = 0; i < count; ++i) {
             const uint64_t page_va = base_va + i * actual_page_sz;
             pPageArray[i] = static_cast<ULONG_PTR>(page_va);
             g_phys_pages.emplace(page_va, PhysPageRecord{
@@ -1666,14 +1677,18 @@ HRESULT SCARLETT_MS_ABI HLE_XMemAllocatePhysicalPages(
     return S_OK;
 }
 
-HRESULT SCARLETT_MS_ABI HLE_XMemMapPhysicalPages(
+HRESULT MapPhysicalPagesImpl(
     void* pVirtualAddress,
     SIZE_T numberOfPages,
-    ULONG pageSize,
+    size_t fallback_sz,
     const ULONG_PTR* pPageArray) noexcept {
-    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemMapPhysicalPages");
-    if (!pVirtualAddress || numberOfPages == 0U || !pPageArray) return E_INVALIDARG;
-    const size_t fallback_sz = (pageSize == 0U) ? 0x10000U : static_cast<size_t>(pageSize);
+    if (!IsMappedGuestRange(pVirtualAddress, 1U) || numberOfPages == 0U) {
+        return E_INVALIDARG;
+    }
+    if (numberOfPages > (std::numeric_limits<size_t>::max() / sizeof(ULONG_PTR)) ||
+        !IsMappedGuestRange(pPageArray, numberOfPages * sizeof(ULONG_PTR))) {
+        return E_INVALIDARG;
+    }
 
     std::scoped_lock lock(g_phys_mtx);
     uint8_t* dst_cursor = static_cast<uint8_t*>(pVirtualAddress);
@@ -1698,22 +1713,12 @@ HRESULT SCARLETT_MS_ABI HLE_XMemMapPhysicalPages(
     return S_OK;
 }
 
-HRESULT SCARLETT_MS_ABI HLE_XMemMapPhysicalPagesScatter(
-    void* pVirtualAddress,
-    SIZE_T numberOfPages,
-    ULONG pageSize,
-    const ULONG_PTR* pPageArray) noexcept {
-    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemMapPhysicalPagesScatter");
-    return HLE_XMemMapPhysicalPages(pVirtualAddress, numberOfPages, pageSize, pPageArray);
-}
-
-HRESULT SCARLETT_MS_ABI HLE_XMemFreePhysicalPages(
-    ULONG /*pageSize*/,
-    SIZE_T numberOfPages,
-    const ULONG_PTR* pPageArray) noexcept {
-    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemFreePhysicalPages");
-    if (numberOfPages == 0U || !pPageArray) return E_INVALIDARG;
-
+void FreePhysicalPagesImpl(SIZE_T numberOfPages, const ULONG_PTR* pPageArray) noexcept {
+    if (numberOfPages == 0U ||
+        numberOfPages > (std::numeric_limits<size_t>::max() / sizeof(ULONG_PTR)) ||
+        !IsMappedGuestRange(pPageArray, numberOfPages * sizeof(ULONG_PTR))) {
+        return;
+    }
     std::scoped_lock lock(g_phys_mtx);
     for (SIZE_T i = 0; i < numberOfPages; ++i) {
         const uint64_t key = static_cast<uint64_t>(pPageArray[i]);
@@ -1740,6 +1745,90 @@ HRESULT SCARLETT_MS_ABI HLE_XMemFreePhysicalPages(
             }
         }
     }
+}
+
+} // namespace
+
+HRESULT SCARLETT_MS_ABI HLE_XMemAllocatePhysicalPages(
+    SIZE_T pageSize,
+    SIZE_T numberOfPages,
+    ULONG_PTR* pPageArray,
+    UINT64 /*dwAllocAttributes*/) noexcept {
+    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemAllocatePhysicalPages");
+    // Xbox GDK 3-arg ABI: BOOL XMemAllocatePhysicalPages(UINT flags, INOUT PULONG_PTR pNumPages, OUT PULONG_PTR pPageArray)
+    if (numberOfPages >= 0x100000ULL &&
+        IsMappedGuestRange(reinterpret_cast<const void*>(numberOfPages), sizeof(ULONG_PTR))) {
+        auto* p_num_pages = reinterpret_cast<ULONG_PTR*>(numberOfPages);
+        const SIZE_T req_pages = static_cast<SIZE_T>(*p_num_pages);
+        const HRESULT hr = AllocatePhysicalPagesImpl(0x10000U, req_pages, pPageArray);
+        if (SUCCEEDED(hr)) {
+            *p_num_pages = static_cast<ULONG_PTR>(req_pages);
+            return static_cast<HRESULT>(1); // TRUE
+        }
+        *p_num_pages = 0U;
+        return static_cast<HRESULT>(0); // FALSE
+    }
+
+    const SIZE_T actual_page_sz = (pageSize == 0U) ? 0x10000U : pageSize;
+    return AllocatePhysicalPagesImpl(actual_page_sz, numberOfPages, pPageArray);
+}
+
+HRESULT SCARLETT_MS_ABI HLE_XMemMapPhysicalPages(
+    void* pVirtualAddress,
+    SIZE_T numberOfPages,
+    ULONG pageSize,
+    const ULONG_PTR* pPageArray) noexcept {
+    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemMapPhysicalPages");
+    const size_t fallback_sz = (pageSize == 0U) ? 0x10000U : static_cast<size_t>(pageSize);
+    return MapPhysicalPagesImpl(pVirtualAddress, numberOfPages, fallback_sz, pPageArray);
+}
+
+void* SCARLETT_MS_ABI HLE_XMemMapPhysicalPagesXbox(
+    void* pVirtualAddress,
+    SIZE_T numberOfPages,
+    const ULONG_PTR* pPageArray) noexcept {
+    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemMapPhysicalPages");
+    const HRESULT hr = MapPhysicalPagesImpl(pVirtualAddress, numberOfPages, 0x10000U, pPageArray);
+    return SUCCEEDED(hr) ? pVirtualAddress : nullptr;
+}
+
+HRESULT SCARLETT_MS_ABI HLE_XMemMapPhysicalPagesScatter(
+    void* pVirtualAddress,
+    SIZE_T numberOfPages,
+    ULONG pageSize,
+    const ULONG_PTR* pPageArray) noexcept {
+    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemMapPhysicalPagesScatter");
+    return HLE_XMemMapPhysicalPages(pVirtualAddress, numberOfPages, pageSize, pPageArray);
+}
+
+HRESULT SCARLETT_MS_ABI HLE_XMemFreePhysicalPages(
+    ULONG pageSize,
+    SIZE_T numberOfPages,
+    const ULONG_PTR* pPageArray) noexcept {
+    scarlett::cpu::RecordRecentHleCall("xmem.dll", "XMemFreePhysicalPages");
+    // Xbox GDK 2-arg ABI: BOOL XMemFreePhysicalPages(ULONG_PTR NumberOfPages, CONST ULONG_PTR* PageArray)
+    const bool looks_like_xbox_2arg =
+        (numberOfPages >= 0x100000ULL &&
+         IsMappedGuestRange(reinterpret_cast<const void*>(numberOfPages), sizeof(ULONG_PTR))) ||
+        (pageSize != 0U && (pageSize & 0xFFFU) != 0U);
+    if (looks_like_xbox_2arg) {
+        const SIZE_T count = static_cast<SIZE_T>(pageSize);
+        const auto* arr = reinterpret_cast<const ULONG_PTR*>(numberOfPages);
+        if (count == 0U ||
+            count > (std::numeric_limits<size_t>::max() / sizeof(ULONG_PTR)) ||
+            !IsMappedGuestRange(arr, count * sizeof(ULONG_PTR))) {
+            return static_cast<HRESULT>(0); // FALSE
+        }
+        FreePhysicalPagesImpl(count, arr);
+        return static_cast<HRESULT>(1); // TRUE
+    }
+
+    if (numberOfPages == 0U ||
+        numberOfPages > (std::numeric_limits<size_t>::max() / sizeof(ULONG_PTR)) ||
+        !IsMappedGuestRange(pPageArray, numberOfPages * sizeof(ULONG_PTR))) {
+        return E_INVALIDARG;
+    }
+    FreePhysicalPagesImpl(numberOfPages, pPageArray);
     return S_OK;
 }
 
