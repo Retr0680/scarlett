@@ -553,6 +553,37 @@ bool PeXvcLoader::LoadFromMemory(
         }
     }
 
+    // Parse PE32+ TLS Directory (DataDirectory[9]) after base relocations
+    const DataDirectory tls_dir = opt->data_directories[9];
+    struct TlsDirectory64 {
+        uint64_t start_address_of_raw_data;
+        uint64_t end_address_of_raw_data;
+        uint64_t address_of_index;
+        uint64_t address_of_callbacks;
+        uint32_t size_of_zero_fill;
+        uint32_t characteristics;
+    };
+    static_assert(sizeof(TlsDirectory64) == 40);
+    if (tls_dir.virtual_address != 0 &&
+        tls_dir.size >= sizeof(TlsDirectory64) &&
+        static_cast<uint64_t>(tls_dir.virtual_address) + sizeof(TlsDirectory64) <= opt->size_of_image) {
+        const auto* tls = reinterpret_cast<const TlsDirectory64*>(target_guest_base + tls_dir.virtual_address);
+        const uint64_t image_end = target_guest_base + opt->size_of_image;
+        if (tls->address_of_index >= target_guest_base &&
+            tls->address_of_index + sizeof(uint32_t) <= image_end) {
+            *reinterpret_cast<uint32_t*>(tls->address_of_index) = 0U;
+        }
+        if (tls->start_address_of_raw_data >= target_guest_base &&
+            tls->end_address_of_raw_data >= tls->start_address_of_raw_data &&
+            tls->end_address_of_raw_data <= image_end) {
+            out_image.tls_template_va   = tls->start_address_of_raw_data;
+            out_image.tls_template_size = static_cast<uint32_t>(
+                tls->end_address_of_raw_data - tls->start_address_of_raw_data);
+            out_image.tls_zero_fill     = tls->size_of_zero_fill;
+            out_image.tls_callbacks_va  = tls->address_of_callbacks;
+        }
+    }
+
     // Apply final page protections (.text -> RX, .rdata -> R)
     for (const auto& sec : out_image.sections) {
         const size_t sec_aligned = (static_cast<size_t>(sec.virtual_size) + 0xFFFULL) & ~0xFFFULL;
@@ -582,6 +613,11 @@ bool PeXvcLoader::LoadFromMemory(
             &out_image.exports);
         if (!is_dll) {
             scarlett::cpu::SetActiveGuestImageBase(out_image.mapped_base, out_image.size_of_image);
+            scarlett::cpu::SetActiveGuestTlsTemplate(
+                out_image.tls_template_va,
+                out_image.tls_template_size,
+                out_image.tls_zero_fill,
+                out_image.tls_callbacks_va);
         }
     }
 

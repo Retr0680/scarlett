@@ -35,6 +35,10 @@ struct LoadedImage {
     uint32_t                         relocs_applied   = 0;
     uint32_t                         imports_resolved = 0;
     uint32_t                         unresolved_count = 0;
+    uint64_t                         tls_template_va  = 0;
+    uint32_t                         tls_template_size = 0;
+    uint32_t                         tls_zero_fill    = 0;
+    uint64_t                         tls_callbacks_va = 0;
     std::vector<MappedSectionInfo>   sections;
     std::vector<std::string>         unresolved_imports;
     std::unordered_map<std::string, uint64_t> exports;

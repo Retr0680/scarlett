@@ -4476,6 +4476,117 @@ int main() {
                      "[TEST] Stage 35 UCRT Memory/String HLE Mapped-Range Validation Verified.\n\n");
     }
 
+    // =========================================================================
+    // STAGE 36: PE .tls Template & _Init_thread_epoch (0x80000000), Core RAGE
+    //           Allocator Hook (+0x04D9C170/+0x04D9C150), & GPR Load-Zeroing
+    // =========================================================================
+    {
+        std::fprintf(stdout, "[STAGE 36] Verifying PE .tls Template, +0x04D9C170 Allocator Hook & GPR Load Zeroing...\n");
+
+        // 1. Default _Init_thread_epoch (INT32_MIN = 0x80000000) + .tls template propagation
+        alignas(16) uint8_t mock_tls[0x1480]{};
+        const uint32_t epoch_init = 0x80000000U;
+        const uint64_t singleton_ptr = 0x020109DF8F50ULL;
+        std::memcpy(mock_tls + 0x04, &epoch_init, sizeof(epoch_init));
+        std::memcpy(mock_tls + 0x11D0, &singleton_ptr, sizeof(singleton_ptr));
+
+        scarlett::cpu::SetActiveGuestTlsTemplate(
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mock_tls)),
+            static_cast<uint32_t>(sizeof(mock_tls)),
+            0U,
+            0ULL);
+
+        scarlett::cpu::GuestThreadContext tls_ctx(arena_base + 0x0B000000ULL, &gx12_ctx);
+        assert(tls_ctx.InitializeThreadEnvironment());
+        const uint64_t tls_ptr_va = arena_base + 0x0B004000ULL;
+        const uint64_t tls_slot0 = *reinterpret_cast<const uint64_t*>(tls_ptr_va);
+        assert(tls_slot0 == arena_base + 0x0B005000ULL);
+        assert(*reinterpret_cast<const uint32_t*>(tls_slot0 + 0x04ULL) == 0x80000000U);
+        assert(*reinterpret_cast<const uint64_t*>(tls_slot0 + 0x11D0ULL) == 0x020109DF8F50ULL);
+        scarlett::cpu::SetActiveGuestTlsTemplate(0ULL, 0U, 0U, 0ULL);
+
+        // 2. RAGE Core Size-First Allocator (+0x04D9C170) & Free (+0x04D9C150) Hooks
+        constexpr size_t kImgSize = 0x04D9D000U;
+        void* img = ::mmap(nullptr, kImgSize, PROT_NONE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        assert(img != MAP_FAILED);
+        const uint64_t base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(img));
+        assert(::mprotect(reinterpret_cast<void*>(base + 0x04D9C000ULL),
+                          4096U, PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
+        const uint8_t free_sig[5]       = {0xE9U, 0x1BU, 0x00U, 0x00U, 0x00U};
+        const uint8_t alloc_sig[14]     = {
+            0x48U, 0x89U, 0xC8U, 0x48U, 0x89U, 0xD1U, 0x48U, 0x89U, 0xC2U,
+            0xE9U, 0x12U, 0x00U, 0x00U, 0x00U};
+        const uint8_t free_core_sig[5]  = {0xE9U, 0x5BU, 0x79U, 0x26U, 0xFBU};
+        const uint8_t alloc_core_sig[5] = {0xE9U, 0x9BU, 0x78U, 0x26U, 0xFBU};
+        std::memcpy(reinterpret_cast<void*>(base + 0x04D9C130ULL), free_sig, sizeof(free_sig));
+        std::memcpy(reinterpret_cast<void*>(base + 0x04D9C140ULL), alloc_sig, sizeof(alloc_sig));
+        std::memcpy(reinterpret_cast<void*>(base + 0x04D9C150ULL), free_core_sig, sizeof(free_core_sig));
+        std::memcpy(reinterpret_cast<void*>(base + 0x04D9C170ULL), alloc_core_sig, sizeof(alloc_core_sig));
+
+        assert(scarlett::cpu::InstallRageAllocatorHooksIfPresent(base, kImgSize));
+        auto* core_alloc = reinterpret_cast<void* (SCARLETT_MS_ABI*)(uint64_t size, uint64_t align)>(
+            base + 0x04D9C170ULL);
+        auto* core_free  = reinterpret_cast<void (SCARLETT_MS_ABI*)(void*)>(
+            base + 0x04D9C150ULL);
+        void* core_blk = core_alloc(0x100ULL, 0x10ULL);
+        assert(core_blk != nullptr);
+        assert((reinterpret_cast<uintptr_t>(core_blk) & 0xFULL) == 0ULL);
+        core_free(core_blk);
+        ::munmap(img, kImgSize);
+
+        // 3. Skipped null-page GPR load zeroes actual destination GPR (RBX, R14) without clobbering RAX
+        std::fflush(nullptr);
+        int gpr_pipe[2]{-1, -1};
+        assert(::pipe(gpr_pipe) == 0);
+        const pid_t gpr_pid = ::fork();
+        assert(gpr_pid >= 0);
+        if (gpr_pid == 0) {
+            ::close(gpr_pipe[0]);
+            ::dup2(gpr_pipe[1], STDERR_FILENO);
+            ::close(gpr_pipe[1]);
+            void* code = ::mmap(nullptr, 4096U, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (code == MAP_FAILED) ::_exit(220);
+            // Push callee-saved rbx/r14; set rcx=0, rax=0x12345678, rbx=0xDEAD, r14=0xBEEF;
+            // movq 0x20(%rcx), %rbx  (48 8b 59 20)
+            // movzwl 0x28(%rcx), %r14d (44 0f b7 71 28)
+            // testq %rbx, %rbx; jnz fail; testq %r14, %r14; jnz fail; pop r14; pop rbx; retq
+            const uint8_t insns[] = {
+                0x53U, 0x41U, 0x56U,                                     // push rbx; push r14
+                0x31U, 0xC9U,                                            // xor ecx, ecx
+                0xB8U, 0x78U, 0x56U, 0x34U, 0x12U,                       // mov eax, 0x12345678
+                0xBBU, 0xADU, 0xDEU, 0x00U, 0x00U,                       // mov ebx, 0xDEAD
+                0x41U, 0xBEU, 0xEFU, 0xBEU, 0x00U, 0x00U,                // mov r14d, 0xBEEF
+                0x48U, 0x8BU, 0x59U, 0x20U,                              // mov rbx, [rcx+0x20] (SEGV)
+                0x44U, 0x0FU, 0xB7U, 0x71U, 0x28U,                       // movzx r14d, word ptr [rcx+0x28] (SEGV)
+                0x48U, 0x85U, 0xDBU, 0x75U, 0x0BU,                       // test rbx, rbx; jnz +11
+                0x4DU, 0x85U, 0xF6U, 0x75U, 0x06U,                       // test r14, r14; jnz +6
+                0x41U, 0x5EU, 0x5BU, 0xC3U,                              // pop r14; pop rbx; ret
+                0x31U, 0xC0U, 0x41U, 0x5EU, 0x5BU, 0xC3U                 // fail: xor eax, eax; pop r14; pop rbx; ret
+            };
+            std::memcpy(code, insns, sizeof(insns));
+            ::setenv("SCARLETT_CONTINUE_ON_SEGV", "1", 1);
+            scarlett::cpu::InstallGuestFaultHandlers();
+            const uint32_t res = reinterpret_cast<uint32_t (*)()>(code)();
+            scarlett::cpu::UninstallGuestFaultHandlers();
+            ::munmap(code, 4096U);
+            ::_exit(res == 0x12345678U ? 0 : 221);
+        }
+        ::close(gpr_pipe[1]);
+        {
+            char chunk[256]{};
+            while (::read(gpr_pipe[0], chunk, sizeof(chunk)) > 0) {}
+        }
+        ::close(gpr_pipe[0]);
+        int gpr_status = 0;
+        assert(::waitpid(gpr_pid, &gpr_status, 0) == gpr_pid);
+        assert(WIFEXITED(gpr_status) && WEXITSTATUS(gpr_status) == 0);
+
+        std::fprintf(stdout,
+                     "[TEST] Stage 36 PE .tls Template, +0x04D9C170 Allocator Hook & GPR Load Zeroing Verified.\n\n");
+    }
+
     std::fprintf(stdout, "=== ALL MASTER RUNTIME INTEGRATION CHECKS PASSED ===\n");
     return 0;
 }

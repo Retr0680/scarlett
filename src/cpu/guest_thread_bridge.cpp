@@ -1940,6 +1940,10 @@ struct RecentImportTraceRing {
 RecentImportTraceRing     g_recent_hle_ring{};
 std::atomic<uint64_t>     g_guest_img_base{0ULL};
 std::atomic<uint64_t>     g_guest_img_size{0ULL};
+std::atomic<uint64_t>     g_tls_template_va{0ULL};
+std::atomic<uint32_t>     g_tls_template_size{0U};
+std::atomic<uint32_t>     g_tls_zero_fill{0U};
+std::atomic<uint64_t>     g_tls_callbacks_va{0ULL};
 std::atomic<bool>         g_guest_trap_continue{false};
 std::atomic<bool>         g_env_trap_continue{false};
 std::atomic<bool>         g_env_segv_continue{false};
@@ -2165,7 +2169,8 @@ size_t VexEvexImmBytes(uint8_t map_select, uint8_t opcode) noexcept {
     return 0U;
 }
 
-size_t DecodeX64InsnLength(const uint8_t* p, size_t max_bytes) noexcept {
+size_t DecodeX64InsnAndLoadDst(const uint8_t* p, size_t max_bytes, int* out_load_greg) noexcept {
+    if (out_load_greg) *out_load_greg = -1;
     if (!p || max_bytes == 0U) return 1U;
     const size_t limit = (max_bytes < 15U) ? max_bytes : 15U;
     size_t i = 0U;
@@ -2191,6 +2196,10 @@ size_t DecodeX64InsnLength(const uint8_t* p, size_t max_bytes) noexcept {
 
     const uint8_t lead = p[i];
     uint8_t op = 0U;
+    uint8_t op2 = 0U;
+    uint8_t rex = 0U;
+    bool has_rex = false;
+    bool is_two_byte = false;
     bool is_vex_evex = false;
     bool has_modrm = false;
     size_t imm_bytes = 0U;
@@ -2227,13 +2236,16 @@ size_t DecodeX64InsnLength(const uint8_t* p, size_t max_bytes) noexcept {
         imm_bytes   = VexEvexImmBytes(p0 & 0x07U, op);
     } else {
         if ((lead & 0xF0U) == 0x40U) {
+            rex = lead;
+            has_rex = true;
             ++i; // REX prefix
             if (i >= limit) return 1U;
         }
         op = p[i++];
         if (op == 0x0FU) {
             if (i >= limit) return 1U;
-            const uint8_t op2 = p[i++];
+            op2 = p[i++];
+            is_two_byte = true;
             if ((op2 >= 0x10U && op2 <= 0x1FU) || (op2 >= 0x28U && op2 <= 0x2FU) ||
                 (op2 >= 0x40U && op2 <= 0x7FU) || (op2 >= 0xA3U && op2 <= 0xC7U)) {
                 has_modrm = true;
@@ -2267,11 +2279,26 @@ size_t DecodeX64InsnLength(const uint8_t* p, size_t max_bytes) noexcept {
     if (has_modrm) {
         if (i >= limit) return 1U;
         const uint8_t modrm = p[i++];
-        if (!is_vex_evex && op == 0xF6U && (((modrm >> 3U) & 7U) <= 1U)) imm_bytes = 1U;
-        if (!is_vex_evex && op == 0xF7U && (((modrm >> 3U) & 7U) <= 1U)) imm_bytes = has_66 ? 2U : 4U;
+        if (!is_vex_evex && !is_two_byte && op == 0xF6U && (((modrm >> 3U) & 7U) <= 1U)) imm_bytes = 1U;
+        if (!is_vex_evex && !is_two_byte && op == 0xF7U && (((modrm >> 3U) & 7U) <= 1U)) imm_bytes = has_66 ? 2U : 4U;
         const uint8_t mod = (modrm >> 6U) & 3U;
         const uint8_t rm  = modrm & 7U;
         if (mod != 3U) {
+            if (out_load_greg && !is_vex_evex) {
+                const bool is_gpr_load =
+                    (!is_two_byte && (op == 0x8BU || op == 0x63U || (op == 0x8AU && (has_rex || (((modrm >> 3U) & 7U) < 4U))))) ||
+                    (is_two_byte && (op2 == 0xB6U || op2 == 0xB7U || op2 == 0xBEU || op2 == 0xBFU));
+                if (is_gpr_load) {
+                    const uint8_t reg_idx = static_cast<uint8_t>(
+                        ((modrm >> 3U) & 7U) | ((has_rex && ((rex & 0x04U) != 0U)) ? 8U : 0U));
+                    static constexpr int kX64GprToGreg[16] = {
+                        REG_RAX, REG_RCX, REG_RDX, REG_RBX,
+                        -1,      REG_RBP, REG_RSI, REG_RDI,
+                        REG_R8,  REG_R9,  REG_R10, REG_R11,
+                        REG_R12, REG_R13, REG_R14, REG_R15};
+                    *out_load_greg = kX64GprToGreg[reg_idx];
+                }
+            }
             uint8_t base = rm;
             if (rm == 4U) {
                 if (i >= limit) return 1U;
@@ -2288,6 +2315,10 @@ size_t DecodeX64InsnLength(const uint8_t* p, size_t max_bytes) noexcept {
     }
     i += imm_bytes;
     return (i >= 1U && i <= limit) ? i : 1U;
+}
+
+size_t DecodeX64InsnLength(const uint8_t* p, size_t max_bytes) noexcept {
+    return DecodeX64InsnAndLoadDst(p, max_bytes, nullptr);
 }
 #endif
 
@@ -2498,9 +2529,15 @@ void GuestFaultSignalHandler(int sig, siginfo_t* info, void* uctx) noexcept {
                         (page_rem >= 15ULL || IsMappedAddressRange(rip + page_rem, 1U))
                             ? 15U
                             : static_cast<size_t>(page_rem);
-                    const size_t insn_len = DecodeX64InsnLength(reinterpret_cast<const uint8_t*>(rip), max_bytes);
+                    int dst_greg = -1;
+                    const size_t insn_len = DecodeX64InsnAndLoadDst(
+                        reinterpret_cast<const uint8_t*>(rip), max_bytes, &dst_greg);
                     uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(rip + insn_len);
-                    uc->uc_mcontext.gregs[REG_RAX] = 0;
+                    if (dst_greg >= 0) {
+                        uc->uc_mcontext.gregs[dst_greg] = 0;
+                    } else {
+                        uc->uc_mcontext.gregs[REG_RAX] = 0;
+                    }
                     return;
                 } else {
                     segv_unwind_failed = true;
@@ -2594,6 +2631,10 @@ extern "C" __attribute__((ms_abi)) void* HleMsAbi_RageAlignedAlloc(uint64_t alig
     return ptr;
 }
 
+extern "C" __attribute__((ms_abi)) void* HleMsAbi_RageAllocSizeAlign(uint64_t size, uint64_t align) noexcept {
+    return HleMsAbi_RageAlignedAlloc(align, size);
+}
+
 extern "C" __attribute__((ms_abi)) void HleMsAbi_RageAlignedFree(void* ptr) noexcept {
     if (!ptr) return;
     bool owned = false;
@@ -2608,8 +2649,10 @@ extern "C" __attribute__((ms_abi)) void HleMsAbi_RageAlignedFree(void* ptr) noex
 
 bool InstallRageAllocatorHooksIfPresent(uint64_t image_base, uint64_t image_size) noexcept {
 #if defined(__linux__) && defined(__x86_64__)
-    constexpr uint64_t kFreeRva  = 0x04D9C130ULL;
-    constexpr uint64_t kAllocRva = 0x04D9C140ULL;
+    constexpr uint64_t kFreeRva       = 0x04D9C130ULL;
+    constexpr uint64_t kAllocRva      = 0x04D9C140ULL;
+    constexpr uint64_t kFreeCoreRva   = 0x04D9C150ULL;
+    constexpr uint64_t kAllocCoreRva  = 0x04D9C170ULL;
     if (image_base == 0ULL || image_size < kAllocRva + 16ULL) {
         return false;
     }
@@ -2628,8 +2671,22 @@ bool InstallRageAllocatorHooksIfPresent(uint64_t image_base, uint64_t image_size
         return false;
     }
 
+    bool hook_core_alloc = false;
+    bool hook_core_free  = false;
+    if (image_size >= kAllocCoreRva + 16ULL && IsMappedAddressRange(image_base + kFreeCoreRva, 0x30U)) {
+        static constexpr uint8_t kExpectedFreeCoreSig[5]  = {0xE9U, 0x5BU, 0x79U, 0x26U, 0xFBU};
+        static constexpr uint8_t kExpectedAllocCoreSig[5] = {0xE9U, 0x9BU, 0x78U, 0x26U, 0xFBU};
+        hook_core_free =
+            (std::memcmp(reinterpret_cast<const uint8_t*>(image_base + kFreeCoreRva),
+                         kExpectedFreeCoreSig, sizeof(kExpectedFreeCoreSig)) == 0);
+        hook_core_alloc =
+            (std::memcmp(reinterpret_cast<const uint8_t*>(image_base + kAllocCoreRva),
+                         kExpectedAllocCoreSig, sizeof(kExpectedAllocCoreSig)) == 0);
+    }
+
+    const uint64_t max_end_rva = hook_core_alloc ? (kAllocCoreRva + 15U) : (kAllocRva + 15U);
     const uintptr_t page_start = (reinterpret_cast<uintptr_t>(p_free)) & ~uintptr_t{0xFFFU};
-    const uintptr_t page_end   = (reinterpret_cast<uintptr_t>(p_alloc) + 15U) & ~uintptr_t{0xFFFU};
+    const uintptr_t page_end   = (static_cast<uintptr_t>(image_base + max_end_rva)) & ~uintptr_t{0xFFFU};
     const size_t    page_len   = static_cast<size_t>((page_end - page_start) + 4096U);
     if (::mprotect(reinterpret_cast<void*>(page_start), page_len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
         return false;
@@ -2648,11 +2705,21 @@ bool InstallRageAllocatorHooksIfPresent(uint64_t image_base, uint64_t image_size
     };
     write_jmp(p_free, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&HleMsAbi_RageAlignedFree)));
     write_jmp(p_alloc, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&HleMsAbi_RageAlignedAlloc)));
-    __builtin___clear_cache(reinterpret_cast<char*>(p_free), reinterpret_cast<char*>(p_alloc + 16));
+    if (hook_core_free) {
+        write_jmp(reinterpret_cast<uint8_t*>(image_base + kFreeCoreRva),
+                  static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&HleMsAbi_RageAlignedFree)));
+    }
+    if (hook_core_alloc) {
+        write_jmp(reinterpret_cast<uint8_t*>(image_base + kAllocCoreRva),
+                  static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&HleMsAbi_RageAllocSizeAlign)));
+    }
+    __builtin___clear_cache(reinterpret_cast<char*>(p_free),
+                            reinterpret_cast<char*>(image_base + max_end_rva + 1U));
     (void)::mprotect(reinterpret_cast<void*>(page_start), page_len, PROT_READ | PROT_EXEC);
 
     std::fprintf(stdout,
-                 "[RAGE_ALLOC] Hooked uninitialized guest allocator @ RVA +0x04D9C140 & free @ RVA +0x04D9C130.\n");
+                 "[RAGE_ALLOC] Hooked uninitialized guest allocator @ RVA +0x04D9C140 & free @ RVA +0x04D9C130%s.\n",
+                 hook_core_alloc ? " (+0x04D9C170/+0x04D9C150)" : "");
     return true;
 #else
     (void)image_base;
@@ -2667,6 +2734,51 @@ void SetActiveGuestImageBase(uint64_t image_base, uint64_t image_size) noexcept 
         g_guest_img_size.store(image_size, std::memory_order_release);
     }
 }
+
+void SetActiveGuestTlsTemplate(
+    uint64_t raw_start_va, uint32_t raw_size, uint32_t zero_fill_size, uint64_t callbacks_va) noexcept {
+    g_tls_template_va.store(raw_start_va, std::memory_order_release);
+    g_tls_template_size.store(raw_size, std::memory_order_release);
+    g_tls_zero_fill.store(zero_fill_size, std::memory_order_release);
+    g_tls_callbacks_va.store(callbacks_va, std::memory_order_release);
+}
+
+namespace {
+
+void PopulateThreadTlsSlot0(uint64_t tls_ptr_va, uint64_t default_slot0_va, size_t inline_capacity) noexcept {
+    if (tls_ptr_va == 0ULL || default_slot0_va == 0ULL) return;
+    const uint64_t tpl_va   = g_tls_template_va.load(std::memory_order_acquire);
+    const uint32_t tpl_size = g_tls_template_size.load(std::memory_order_acquire);
+    const uint32_t zfill    = g_tls_zero_fill.load(std::memory_order_acquire);
+    uint64_t target_slot0   = default_slot0_va;
+    const size_t total_need = static_cast<size_t>(tpl_size) + static_cast<size_t>(zfill);
+
+    if (tpl_va != 0ULL && tpl_size > 0U && IsMappedAddressRange(tpl_va, tpl_size)) {
+        if (total_need > inline_capacity) {
+            const size_t map_sz = (total_need + 4095U) & ~size_t{4095U};
+            void* ext = ::mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (ext != MAP_FAILED) {
+                target_slot0 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ext));
+            }
+        }
+        *reinterpret_cast<uint64_t*>(tls_ptr_va) = target_slot0;
+        std::memcpy(reinterpret_cast<void*>(target_slot0),
+                    reinterpret_cast<const void*>(tpl_va),
+                    tpl_size);
+        if (zfill > 0U && (target_slot0 != default_slot0_va || total_need <= inline_capacity)) {
+            std::memset(reinterpret_cast<uint8_t*>(target_slot0) + tpl_size, 0, zfill);
+        }
+        return;
+    }
+
+    *reinterpret_cast<uint64_t*>(tls_ptr_va) = target_slot0;
+    // MSVC CRT _Init_thread_epoch fallback (INT32_MIN) so C++11 static local guards execute.
+    if (inline_capacity >= 8U) {
+        *reinterpret_cast<uint32_t*>(target_slot0 + 0x04ULL) = 0x80000000U;
+    }
+}
+
+} // namespace
 
 void SetGuestTrapContinuationEnabled(bool enabled) noexcept {
     g_guest_trap_continue.store(enabled, std::memory_order_release);
@@ -2774,8 +2886,8 @@ bool GuestThreadContext::InitializeThreadEnvironment() {
     stack_base_va_ = arena_base_ + 0x10000ULL;
     stack_top_va_  = arena_base_ + kThreadRegionBytes - 0x40ULL;
 
-    // Seed TLS slot 0 pointer so _tls_index = 0 accesses via gs:[0x58] never dereference null
-    *reinterpret_cast<uint64_t*>(tls_ptr_va) = tls_slot0_va;
+    // Seed TLS slot 0 pointer & copy PE .tls template (or _Init_thread_epoch = INT32_MIN fallback)
+    PopulateThreadTlsSlot0(tls_ptr_va, tls_slot0_va, static_cast<size_t>(stack_base_va_ - tls_slot0_va));
 
     auto* teb = reinterpret_cast<GuestTeb*>(teb_va_);
     teb->exception_list = 0xFFFFFFFFFFFFFFFFULL;
@@ -2832,11 +2944,12 @@ uint64_t GuestThreadContext::ExecuteEntryPoint(uint64_t entry_point_va, uint64_t
         peb->image_base_address = hinstance_va;
     }
 
-    // Re-sync critical TEB self/thread fields on the executing thread
+    // Re-sync critical TEB self/thread fields & active PE .tls template on the executing thread
     auto* teb = reinterpret_cast<GuestTeb*>(teb_va_);
     teb->self_teb    = teb_va_;
     teb->peb_address = peb_va_;
     teb->thread_id   = static_cast<uint64_t>(GetCurrentThreadId());
+    PopulateThreadTlsSlot0(arena_base_ + 0x4000ULL, arena_base_ + 0x5000ULL, 0xB000U);
 
     struct FaultHandlerGuard {
         FaultHandlerGuard() noexcept { InstallGuestFaultHandlers(); }

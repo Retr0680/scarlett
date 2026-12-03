@@ -132,6 +132,8 @@ extern "C" __attribute__((ms_abi)) LPTOP_LEVEL_EXCEPTION_FILTER HleMsAbi_SetUnha
 extern "C" __attribute__((ms_abi)) void    HleMsAbi_RaiseException(
     DWORD dwExceptionCode, DWORD dwExceptionFlags, DWORD nNumberOfArguments, const ULONG_PTR* lpArguments);
 void SetActiveGuestImageBase(uint64_t image_base, uint64_t image_size = 0) noexcept;
+void SetActiveGuestTlsTemplate(
+    uint64_t raw_start_va, uint32_t raw_size, uint32_t zero_fill_size = 0, uint64_t callbacks_va = 0) noexcept;
 void SetGuestTrapContinuationEnabled(bool enabled) noexcept;
 void RecordRecentHleCall(std::string_view dll_name, std::string_view symbol_name, bool is_stub = false) noexcept;
 void InstallGuestFaultHandlers() noexcept;
@@ -139,6 +141,7 @@ void UninstallGuestFaultHandlers() noexcept;
 std::vector<std::string> GetRecentHleCallsSnapshot() noexcept;
 size_t ComputeX64InsnLength(const uint8_t* insn, size_t max_bytes = 15U) noexcept;
 extern "C" __attribute__((ms_abi)) void* HleMsAbi_RageAlignedAlloc(uint64_t align, uint64_t size) noexcept;
+extern "C" __attribute__((ms_abi)) void* HleMsAbi_RageAllocSizeAlign(uint64_t size, uint64_t align) noexcept;
 extern "C" __attribute__((ms_abi)) void  HleMsAbi_RageAlignedFree(void* ptr) noexcept;
 bool InstallRageAllocatorHooksIfPresent(uint64_t image_base, uint64_t image_size) noexcept;
 
